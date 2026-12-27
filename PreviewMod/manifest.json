@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/beat-saber-modding-group/BSIPA-MetadataFileSchema/master/Schema.json",
+  "id": "AssetBundlePreview",
+  "name": "Asset Bundle Preview",
+  "author": "KivalEvan",
+  "version": "0.1.0",
+  "gameVersion": "1.47.0",
+  "description": "Internal diagnostic preview for compiled shader-program and AssetBundle conversion. Not a gameplay mod.",
+  "dependsOn": {
+    "BSIPA": "^4.3.7"
+  },
+  "files": [
+    "Libs/ShaderConversion.dll",
+    "Libs/ShaderConversion.Core.dll",
+    "Libs/ShaderConversion.Unity.dll",
+    "Libs/AssetsTools.NET.dll",
+    "Libs/K4os.Compression.LZ4.dll"
+  ]
+}

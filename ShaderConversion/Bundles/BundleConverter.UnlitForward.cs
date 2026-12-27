@@ -1,0 +1,537 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AssetsTools.NET;
+using ShaderConversion.Core;
+using static ShaderConversion.ShaderFields;
+
+namespace ShaderConversion
+{
+    public static partial class BundleConverter
+    {
+        private sealed partial class DirectionalLightingPlan
+        {
+            private const string IndirectColor = "unity_IndirectSpecColor";
+            private const string EnvironmentColor = "_GlossyEnvironmentColor";
+
+            private static Dictionary<string, AssetTypeValueField> UnlitProperties(List<AssetTypeValueField> authored)
+            {
+                var fields = new Dictionary<string, AssetTypeValueField>(authored.Count, StringComparer.Ordinal);
+                foreach (var property in authored)
+                {
+                    string key = Text(property, "m_Name");
+                    Require(!fields.ContainsKey(key), "Ambiguous material property");
+                    fields.Add(key, property);
+                }
+                return fields;
+            }
+
+            // Only an untouched, tag-only draw may rely on Unity resolving an unexposed
+            // value. Never create a property, write a global, or mask a later producer.
+            private void RequireUnlitField(Candidate item, RuntimeBufferParameter field,
+                Dictionary<string, AssetTypeValueField> properties, IReadOnlyList<OriginalSpsSourceTexture> textures)
+            {
+                string name = field.Semantic;
+                if (item.AllowUserInputs && !properties.ContainsKey(name) &&
+                    field.NumericType == UnityShaderNumericType.Float32 && field.MatrixRows == 0 && field.ArrayCount == 0 &&
+                    field.ComponentCount >= 1 && field.ComponentCount <= 4 && IsUserGlobal(name))
+                {
+                    item.NativeGlobals = true;
+                    return;
+                }
+                // A captured source may also read an independent stereo pair of
+                // unexposed scalars. The full capture proof bounds every index.
+                if (item.OptionalVolume && preserveUnlitGlobals && !properties.ContainsKey(name) &&
+                    IsUserGlobal(name) && !StereoBlitResult.IsLightVolumeInput(name) && field.MatrixRows == 0 &&
+                    field.NumericType == UnityShaderNumericType.Float32 && field.ComponentCount == 1 &&
+                    field.ArrayCount == 2 && field.ByteOffset % 16 == 0)
+                {
+                    item.NativeGlobals = true;
+                    return;
+                }
+                // Leave these exact material bindings with Unity. Integer ShaderLab
+                // controls use legacy Float storage, but the program declares Int or Bool.
+                if (nativeVariants && field.MatrixRows == 0 && field.ArrayCount == 0)
+                {
+                    if (properties.TryGetValue(name, out var property))
+                    {
+                        long type = Number(property, "m_Type");
+                        if (field.ComponentCount == 1 && type == 2 &&
+                            (field.NumericType == UnityShaderNumericType.Int32 || field.NumericType == UnityShaderNumericType.Bool32))
+                            return;
+                        if (!item.Schema.IsPlayer && field.ComponentCount == 3 && type == 0 && field.NumericType == UnityShaderNumericType.Float32)
+                            return;
+                    }
+                    else if (!item.Schema.IsPlayer && CurrentUrpForwardAdapterProof.IsNativeTextureHdr(
+                        field, properties, textures, allowTexture2D: true)) return;
+                }
+                CurrentUrpForwardAdapterProof.RequireAuthoredField(field, properties, true, textures);
+            }
+
+            private static bool IsUserGlobal(string name)
+                => !string.IsNullOrEmpty(name) && !NativeBindingRequirements.HasGameValue(name) &&
+                    !StereoBlitResult.IsBloomFogInput(name) && !IsOwnedField(name) &&
+                    !name.StartsWith("unity_", StringComparison.Ordinal) && !name.StartsWith("Unity", StringComparison.Ordinal) &&
+                    !name.StartsWith("glstate_", StringComparison.Ordinal) && !name.StartsWith("_BSLOP", StringComparison.Ordinal) &&
+                    !name.EndsWith("_ST", StringComparison.Ordinal) && !name.EndsWith("_TexelSize", StringComparison.Ordinal) &&
+                    !name.EndsWith("_HDR", StringComparison.Ordinal) &&
+                    !name.StartsWith("_SC_", StringComparison.Ordinal) && !name.StartsWith("_Camera", StringComparison.Ordinal) &&
+                    !name.StartsWith("_Shadow", StringComparison.Ordinal) && !name.StartsWith("_Grab", StringComparison.Ordinal) &&
+                    !name.StartsWith("_MainLight", StringComparison.Ordinal) && !name.StartsWith("_AdditionalLight", StringComparison.Ordinal) &&
+                    name is not ("_Time" or "_SinTime" or "_CosTime" or "_TimeParameters" or "_LightColor" or "_SpecColor" or
+                        "_LightShadowData" or "_LightSplitsNear" or "_LightSplitsFar" or "_LightProjectionParams" or
+                        "_LightTexture0" or "_LightTextureB0" or "_WorldSpaceCameraPos" or "_ProjectionParams" or
+                        "_ScreenParams" or "_ZBufferParams" or "_ScreenSize" or "_ScaledScreenParams" or "_LightPositionRange" or
+                        LegacyOriginalAudioTextureProfile.Semantic or "_DitherMask");
+
+            private static void RequireUnlitTexture(Candidate item, OriginalSpsSourceTexture texture,
+                Dictionary<string, AssetTypeValueField> properties, byte[] program, int stage)
+            {
+                string name = texture.BindingName;
+                if (properties.TryGetValue(name, out var property))
+                {
+                    Require(Number(property, "m_Type") == 4 && Number(Field(property, "m_DefTexture"), "m_TexDim") == texture.UnityDimension,
+                        "Unlit texture differs from its declared material property: " + name);
+                    return;
+                }
+                Require(item.AllowUserInputs && !item.SavedAudio && stage == 0 &&
+                    name == LegacyOriginalAudioTextureProfile.Semantic && texture.UnityDimension == 2 &&
+                    !ShaderSerializationSchema.NonModifiableTextures(item.Shader).Any(pair => Text(pair, "first") == name),
+                    "Unlit texture requires an external producer: " + name);
+                try { D3D11OptionalFloatTexture.RequireTexture2D(program, stage, texture.Register); }
+                catch (NotSupportedException e) { throw new UnsupportedShaderException(e.Message); }
+                item.NativeGlobals = true;
+            }
+
+            private void ProvePlayerUnlit(Candidate candidate, List<AssetTypeValueField> properties)
+            {
+                var pass = candidate.Pass;
+                var source = Unity2021ShaderSchema.Inspect(candidate.Shader);
+                Require(source.StageCounts.SequenceEqual(new long[] { 2 }), "Player unlit needs vertex and fragment storage");
+                foreach (string stage in GraphicsStages.Skip(2)) Unity2021OriginalSourceRule.RequireAbsent(Field(pass, stage));
+                if (candidate.Schema.HasPassCompilerPlatforms)
+                {
+                    var platforms = Field(Field(pass, "m_Platforms"), "Array");
+                    Require(platforms.Value.ValueType == AssetValueType.ByteArray && platforms.AsByteArray.SequenceEqual(new byte[] { 4 }),
+                        "Player unlit requires D3D11");
+                }
+                var names = ReadPassNames(pass);
+                var fields = UnlitProperties(properties);
+
+                // The compiled tuples, including disabled authored features, define the cohort.
+                // Keyword masks also include stripped options with no stored programs.
+                var authored = new HashSet<string>(StringComparer.Ordinal);
+                bool probes = false, instances = candidate.Instanced;
+                bool? directional = null;
+                var warmupKeys = candidate.PlayerWarmups == null ? null : new HashSet<string>(StringComparer.Ordinal);
+                var vertices = Stage("progVertex");
+                var pixels = Stage("progFragment");
+                Require(vertices.Count == pixels.Count && authored.Contains("") &&
+                    vertices.Count == authored.Count * (probes ? 2 : 1) * (instances ? 2 : 1) &&
+                    (candidate.PlayerKeywords == null || candidate.PlayerKeywords.IsSubsetOf(authored)),
+                    "Incomplete player unlit forward cohort");
+                if (candidate.PlayerWarmups != null)
+                    Require(candidate.PlayerWarmups.IsSubsetOf(warmupKeys),
+                        "Player warmup does not select a paired forward variant");
+                foreach (var pair in vertices)
+                {
+                    Require(pixels.TryGetValue(pair.Key, out var fragment), "Missing player unlit fragment");
+                    var vertex = pair.Value;
+                    var vs = source.Programs[vertex.ProgramIndex];
+                    var ps = source.Programs[fragment.ProgramIndex];
+                    Require((vs.ProgramType == 15 || vs.ProgramType == 16) && ps.ProgramType == vs.ProgramType + 2 &&
+                        Number(vertex.Record, "m_ShaderRequirements") == Number(fragment.Record, "m_ShaderRequirements"),
+                        "Player unlit models or requirements differ");
+                    bool instanced = vs.Keywords.Contains("INSTANCING_ON");
+                    var v = Layout(vertex, 1, instanced);
+                    var p = Layout(fragment, 0, instanced);
+                    CheckLink(vs, v.Plan, ps, p.Plan);
+                    foreach (var bank in v.Buffers.Where(b => b.BindingName == Lighting || b.BindingName == "UnityInstancing_PerDraw2"))
+                    {
+                        // The linked source proof above has independently checked all dynamic addresses.
+                        var proof = D3D11ProgramRetargeter.ValidateUnobservableVertexBuffer(vs.Dxbc, new[] { ps.Dxbc }, bank.Register, out bool read);
+                        if (!proof.Success)
+                            RequireProgram(proof.RejectionKind, "Player vertex lighting dependency: " + string.Join("; ", proof.Diagnostics));
+                        Require(read, "Player unlit lighting bank has no confirmed read");
+                    }
+                }
+
+                Dictionary<string, Unity2021PlayerVariant> Stage(string stage)
+                {
+                    var common = Field(Field(pass, stage), "m_CommonParameters");
+                    var result = new Dictionary<string, Unity2021PlayerVariant>(StringComparer.Ordinal);
+                    foreach (var variant in source.Variants)
+                    {
+                        if (variant.CommonParameters != common) continue;
+                        var keys = source.Programs[variant.ProgramIndex].Keywords;
+                        directional ??= keys.Contains("DIRECTIONAL");
+                        Require(variant.IsTierIndependent && directional == keys.Contains("DIRECTIONAL") &&
+                            !keys.Any(k => k.Length == 0 || k.Any(char.IsWhiteSpace) || k == "ASSET_PIPELINE_COMPATIBILITY" ||
+                                k.Contains("INSTANCING") &&
+                                k != StereoOnly[0] && k != "INSTANCING_ON" || IsSupportedEngineColorSelector(k) &&
+                                k != "VERTEXLIGHT_ON" && k != "SHADOWS_SCREEN" && !InstancedProbes.Contains(k)),
+                            "Unsupported player unlit keyword or tier");
+                        foreach (var key in keys.Where(IsSupportedEngineColorSelector))
+                            Require(source.KeywordFlags[System.Array.IndexOf(source.KeywordNames, key)] == 0, "Local player engine keyword");
+                        authored.Add(string.Join(" ", keys.Where(k => !IsSupportedEngineColorSelector(k)).OrderBy(k => k, StringComparer.Ordinal)));
+                        probes |= keys.Contains("LIGHTPROBE_SH");
+                        instances |= keys.Contains("INSTANCING_ON");
+                        if (!keys.Contains(StereoOnly[0]) || keys.Contains("VERTEXLIGHT_ON") || keys.Contains("SHADOWS_SCREEN")) continue;
+                        if (warmupKeys != null && stage == "progVertex" &&
+                            !keys.Contains("INSTANCING_ON") && !keys.Contains("LIGHTPROBE_SH"))
+                            warmupKeys.Add(string.Join(" ", keys.Where(k => k != StereoOnly[0]).OrderBy(k => k, StringComparer.Ordinal)));
+                        string keyName = string.Join(" ", keys.OrderBy(k => k, StringComparer.Ordinal));
+                        Require(!result.ContainsKey(keyName), "Duplicate player unlit selector");
+                        result.Add(keyName, variant);
+                    }
+                    return result;
+                }
+
+                Unity2021OriginalPipelineSourceLayout Layout(Unity2021PlayerVariant variant, int stage, bool instanced)
+                {
+                    var program = source.Programs[variant.ProgramIndex];
+                    program.RequireMetadataModel();
+                    // Use the strict declared-field masks, without a preserved raw buffer view.
+                    var layout = Unity2021OriginalPipelineSourceLayout.Read(source.Parameters[variant.ParameterIndex],
+                        variant.CommonParameters, names, stage, true, null, allowMaterialArrays: instanced);
+                    Require((stage == 1 ? layout.Plan.BaseBuffer.HasValue == instanced : !layout.Plan.BaseBuffer.HasValue || instanced) &&
+                        (!instanced || Field(pass, "m_HasInstancingVariant").AsBool), "Player instance ownership differs");
+                    foreach (var bank in layout.Buffers)
+                    {
+                        // UNITY_INSTANCING_BUFFER_START(X) emits X for an ordinary draw and
+                        // UnityInstancing_X containing XArray for the native instanced pair.
+                        bool materialArray = bank.BindingName.StartsWith("UnityInstancing_", StringComparison.Ordinal) &&
+                            !bank.BindingName.StartsWith("UnityInstancing_PerDraw", StringComparison.Ordinal);
+                        if (materialArray || IsUserGlobal(bank.BindingName) && bank.BindingName != "$Globals")
+                        {
+                            Require(instanced == materialArray && bank.Fields.Count > 0 && bank.CommonByteSize == 0,
+                                "Unqualified named material bank");
+                            foreach (var f in bank.Fields)
+                            {
+                                Require(f.Rows == 1 && f.ArrayElements == 0 && f.UnityNumericType == 0 &&
+                                    materialArray == (f.StructureName != null), "Unsupported named property shape");
+                                CurrentUrpForwardAdapterProof.RequireAuthoredField(new RuntimeBufferParameter(f.BindingName,
+                                    f.ByteOffset, f.Columns), fields, true, layout.Textures);
+                            }
+                            continue;
+                        }
+                        if (bank.BindingName != "$Globals")
+                            Require(bank.Fields.All(f => !fields.ContainsKey(f.BindingName)), "Material shadows player engine input");
+                        switch (bank.BindingName)
+                        {
+                            case "UnityStereoGlobals": case "UnityPerCamera": case "UnityPerDraw": break;
+                            case "UnityDrawCallInfo": case "UnityInstancing_PerDraw0":
+                                Require(instanced && (bank.BindingName == "UnityDrawCallInfo" ||
+                                    bank.Fields.Count == 2 && bank.Fields.All(f => f.StructureName == "unity_Builtins0Array")),
+                                    "Player unlit requires the original object array");
+                                break;
+                            case "UnityInstancing_PerDraw2":
+                                Require(stage == 1 && instanced && program.Keywords.Contains("LIGHTPROBE_SH") &&
+                                    bank.Fields.Count == ShFields.Length && bank.Fields.All(f => f.StructureName == "unity_Builtins2Array"),
+                                    "Player unlit requires the original probe array");
+                                break;
+                            case Lighting:
+                                Require(stage == 1 && !instanced && program.Keywords.Contains("LIGHTPROBE_SH") &&
+                                    bank.VariantByteSize == BufferBytes && bank.Fields.All(f => f.UnityNumericType == 0 &&
+                                        f.Rows == 1 && f.Columns == 4 && f.ArrayElements == 0 && f.StructureName == null &&
+                                        f.ByteOffset >= FirstShRow * RowBytes &&
+                                        f.ByteOffset == (FirstShRow + System.Array.IndexOf(ShFields, f.BindingName)) * RowBytes),
+                                    "Player unlit requires another lighting producer");
+                                break;
+                            case "$Globals":
+                                foreach (var f in bank.Fields)
+                                {
+                                    Require(f.Rows == 1 && f.ArrayElements == 0 && f.StructureName == null &&
+                                        (f.UnityNumericType == (int)UnityShaderNumericType.Float32 ||
+                                         f.UnityNumericType == (int)UnityShaderNumericType.Int32), "Unsupported player material field");
+                                    RequireUnlitField(candidate, new RuntimeBufferParameter(f.BindingName,
+                                        f.ByteOffset, f.Columns, numericType: (UnityShaderNumericType)f.UnityNumericType), fields, layout.Textures);
+                                }
+                                break;
+                            default: throw new UnsupportedShaderException("Unowned player buffer: " + bank.BindingName);
+                        }
+                    }
+                    foreach (var texture in layout.Textures)
+                        RequireUnlitTexture(candidate, texture, fields, program.Dxbc, stage);
+                    return layout;
+                }
+            }
+
+            // A tag belongs to the whole pass. Prove each applicable native pair, including
+            // the default variant when the renderer does not request light probes.
+            private void ProveUnlit(Candidate candidate, ShaderProgramLayout layout, Dictionary<long, string> indices,
+                Func<long, string> name, List<AssetTypeValueField> authored, List<byte[]> programs, int[] owners)
+            {
+                var pass = candidate.Pass;
+                var fields = UnlitProperties(authored);
+                int ambientIndex = -1, environmentIndex = -1;
+                bool sampledBloom = false;
+                bool ambient = nativeVariants && allowLighting && indices.ContainsValue(Lighting);
+                if (candidate.NativeFog)
+                    Require(!fields.Keys.Any(StereoBlitResult.IsBloomFogInput) &&
+                        !ShaderSerializationSchema.NonModifiableTextures(candidate.Shader).Any(p => StereoBlitResult.IsBloomFogInput(Text(p, "first"))) &&
+                        !indices.ContainsValue(CurrentUrpForwardAdapterProof.BloomEyeName) &&
+                        !indices.ContainsValue(CurrentUrpForwardAdapterProof.BloomRatioName),
+                        "Ambiguous fog-only global ownership");
+                int nativeEye = candidate.NativeBloom ? PrepareBloomName(candidate, indices, fields) : -1;
+                var names = Items(pass, "m_NameIndices");
+                if (HasName(names, "DIRECTIONAL"))
+                {
+                    Pair(WithoutProbes);
+                    if (HasName(names, "LIGHTPROBE_SH")) Pair(Selector);
+                    if (candidate.Instanced || candidate.HasAuthoredInstancing)
+                    {
+                        Pair(Instanced);
+                        if (HasName(names, "LIGHTPROBE_SH")) Pair(InstancedProbes);
+                    }
+                }
+                else
+                {
+                    Pair(StereoOnly);
+                    if (candidate.Instanced || candidate.HasAuthoredInstancing) Pair(InstancedStereo);
+                    // Mesh, billboard, trail and animated material assignments can
+                    // share a shader. Validate the GPU branch even if dormant now.
+                    if (candidate.Particle == ParticleRoute.Procedural) Pair(ParticleStereo);
+                }
+
+                Require(!candidate.NativeBloom || sampledBloom, "Bloom pass lacks a qualified texture reader");
+                Require(!candidate.NativeFog || candidate.FogField, "Fog pass lacks a qualified field");
+
+                void Pair(string[] selector)
+                {
+                    if (candidate.AuthoredSelectors == null) ProvePair(selector, null);
+                    else foreach (var authored in candidate.AuthoredSelectors)
+                        if (!candidate.SoftParticlesOff || !authored.Global.Contains(SoftParticles))
+                            ProvePair(selector, authored);
+                }
+
+                void ProvePair(string[] selector, AuthoredSelector authored)
+                {
+                    var vertex = ReadStage(candidate, layout, pass, selector, name, "progVertex", 0, authored);
+                    var pixel = ReadStage(candidate, layout, pass, selector, name, "progFragment", (int)vertex.Program.ProgramType + 2, authored);
+                    Require(Number(vertex.Record, "m_ShaderRequirements") == Number(pixel.Record, "m_ShaderRequirements"),
+                        "Unlit pair requires different shader capabilities");
+                    bool instanced = selector == Instanced || selector == InstancedProbes || selector == InstancedStereo;
+                    var vs = Stage(vertex.Record, vertex.Program, 1, instanced);
+                    var ps = Stage(pixel.Record, pixel.Program, 0, instanced);
+                    if (instanced)
+                    {
+                        RequireVertexInstances(vs, nativeVariants && selector == InstancedProbes);
+                        if (selector == InstancedProbes && ps.Arrays.Count != 0) RequireInstances(ps, true);
+                        else Require(ps.Arrays.Count == 0, "Unlit fragment has an instance bank");
+                    }
+                    Require(!candidate.SoftParticlesOff || !ps.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture),
+                        "Non-soft particle selector needs a separate depth owner");
+                    bool corrected = false;
+                    if (candidate.OptionalVolume)
+                        SelectDisabledVolume(candidate, name, vertex.Record, vertex.Program, pixel.Record, pixel.Program, ps);
+                    else if (candidate.DepthCandidate && ps.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture))
+                    {
+                        RequireNativeDepthPair(candidate, vertex.Program, pixel.Program, vs, ps);
+                        candidate.NativeDepth = true;
+                    }
+                    else corrected = CheckForwardLink(candidate, layout, name, vertex.Program, vs,
+                        pixel.Record, pixel.Program, ps);
+                    if (vs.Buffers.Any(b => b.Layout.SourceBufferName == Lighting))
+                    {
+                        Require(selector == Selector, "Unlit vertex SH requires a probe variant");
+                        var bank = Buffer(vs, Lighting);
+                        QualifyLightingBank(bank, vertex.Program, vs, false, false, false, stage: 1);
+                        // Keep the original SH arithmetic only if this complete pair ignores its result.
+                        var proof = D3D11ProgramRetargeter.ValidateUnobservableVertexField(vertex.Program.Dxbc,
+                            new[] { pixel.Program.Dxbc }, bank.Register, FirstShRow * RowBytes, ShFields.Length * RowBytes, out bool read);
+                        if (proof.RejectionKind == ProgramRejectionKind.ResourceLimit)
+                            RequireProgram(proof.RejectionKind, string.Join("; ", proof.Diagnostics));
+                        Require(proof.Success && read, "Unlit vertex SH is not proven unobservable");
+                    }
+                    var lighting = ps.Buffers.SingleOrDefault(b => b.Layout.SourceBufferName == Lighting);
+                    var volume = ps.Buffers.SingleOrDefault(b => b.Layout.SourceBufferName == ProbeVolume);
+                    var proxy = ps.Textures.SingleOrDefault(t => t.BindingName == ProbeTexture);
+                    Require((volume != null) == (proxy != null) &&
+                        (volume == null || ambient && (lighting != null || selector == InstancedProbes && ps.Arrays.Count == 1)),
+                        "A probe volume needs an ambient producer");
+                    if (lighting != null)
+                    {
+                        Require(ambient && lighting.Layout.Members.All(m => ShFields.Contains(m.Parameter.Semantic, StringComparer.Ordinal)),
+                            "Ambient fragment requires a separate lighting producer");
+                        QualifyLightingBank(lighting, pixel.Program, ps, volume != null, false, false);
+                    }
+                    if (volume != null)
+                        pixel.Program.Dxbc = DxbcCurrentNonProxyVolume.Adapt(pixel.Program.Dxbc, ps.Plan,
+                            volume.Register, proxy.Register, out _);
+                    if (lighting != null)
+                    {
+                        if (ambientIndex < 0) ambientIndex = RegisterPassName(candidate, indices, BufferName);
+                        RenameLighting(pixel.Program, pixel.Record, name);
+                        BindLighting(pixel.Record, name, ambientIndex);
+                        candidate.ProbeLighting = true;
+                    }
+                    var frame = ps.Buffers.SingleOrDefault(b => b.Layout.SourceBufferName == "UnityPerFrame"
+                        && b.Layout.Members.Any(m => m.Parameter.Semantic == IndirectColor));
+                    if (frame != null)
+                    {
+                        if (environmentIndex < 0) environmentIndex = RegisterPassName(candidate, indices, EnvironmentColor);
+                        var binding = new BufferBindingEdit { SourceName = "UnityPerFrame", TargetName = "UnityPerFrame",
+                            TargetSize = frame.Layout.ByteSize };
+                        binding.ParameterNames.Add(IndirectColor, EnvironmentColor);
+                        pixel.Program.Bindings = UnityBindings.Rewrite(pixel.Program, pixel.Record, name, new[] { binding }, null);
+                        var group = Items(pixel.Record, "m_ConstantBuffers").Single(b => name(Number(b, "m_NameIndex")) == "UnityPerFrame");
+                        SetNumber(Field(Items(group, "m_VectorParams").Single(), "m_NameIndex"), environmentIndex);
+                    }
+                    if (lighting != null || volume != null || candidate.OptionalVolume || frame != null || corrected)
+                    {
+                        UnityBindings.Validate(pixel.Program, pixel.Record, name);
+                        ps = OriginalSpiPipelineSourceLayout.Read(pixel.Record, name, 0, true, instanced, false, pixel.Program.Dxbc);
+                        // Recheck the complete capture link with the edited bindings before publication.
+                        if (!candidate.OptionalVolume) CheckLink(vertex.Program, vs, pixel.Program, ps);
+                        Store(pixel.Record, pixel.Program.Encode(), layout, programs, owners);
+                    }
+                    if (candidate.NativeBloom && ps.Textures.Any(t => t.BindingName == CurrentUrpForwardAdapterProof.BloomTextureName))
+                    {
+                        PrepareBloomPair(vertex.Record, vertex.Program, pixel.Record, pixel.Program, name, nativeEye);
+                        sampledBloom = true;
+                        var moved = OriginalSpiPipelineSourceLayout.Read(vertex.Record, name, 1, true, false, false, vertex.Program.Dxbc);
+                        CheckLink(vertex.Program, moved, pixel.Program, ps);
+                        Store(vertex.Record, vertex.Program.Encode(), layout, programs, owners);
+                    }
+                    else if (candidate.NativeBloom)
+                        Require(!vs.Buffers.Any(b => b.Layout.Members.Any(m => CurrentUrpForwardAdapterProof.IsBloomFogField(m.Parameter.Semantic))),
+                            "Bloom coordinates without a matching source");
+                }
+
+                OriginalSpiPipelineSourceLayout Stage(AssetTypeValueField record, UnityProgram program, int stage, bool instanced)
+                {
+                    bool procedural = candidate.Particle == ParticleRoute.Procedural && program.Keywords.Contains(ProceduralKeyword);
+                    var source = OriginalSpiPipelineSourceLayout.Read(record, name, stage, true, instanced, procedural, program.Dxbc);
+                    if (procedural && stage == 1)
+                        Require(source.Structured != null && source.Plan.BaseBuffer.HasValue && !fields.ContainsKey("unity_BaseInstanceID"),
+                            "Particle instancing requires an engine-owned base and instance buffer");
+                    ValidateUnlitStage(candidate, record, program, source, stage, instanced, name, fields, ambient);
+                    return source;
+                }
+            }
+
+            private static void RequireNativeDepthPair(Candidate candidate, UnityProgram vertex, UnityProgram pixel,
+                OriginalSpiPipelineSourceLayout vs, OriginalSpiPipelineSourceLayout ps)
+            {
+                var depth = ps.Textures.Single(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture);
+                Require(depth.UnityDimension == 5 && depth.SamplerRegister >= 0 && depth.SamplerRegister < 16 &&
+                    ps.Textures.Any(t => t.BindingName == candidate.CaptureBinding && t.UnityDimension == 5),
+                    "Native depth requires the existing stereo capture and an ordinary sampler");
+                Vector(Buffer(ps, "$Globals"), OriginalSpiCaptureCameraAliasProof.DepthTexelSize);
+                var eye = D3D11NativeCaptureArrayContract.Validate(vertex.Dxbc, pixel.Dxbc, depth.Register, depth.SamplerRegister);
+                RequireProgram(eye.RejectionKind, "Native camera depth eye route: " + string.Join("; ", eye.Diagnostics));
+                // Preserve nonterminal switches using the complete source-control proof.
+                // An omitted hidden guard would need another runtime owner.
+                var link = D3D11OriginalSpiPipelineSource.ValidateOriginalSourceControlLink(
+                    new[] { vertex.Dxbc, pixel.Dxbc }, new[] { vs.Plan, ps.Plan }, out _, out var control);
+                RequireProgram(link.RejectionKind, "Native camera depth source link: " + string.Join("; ", link.Diagnostics));
+                Require(control.UniformExits.Count == 0, "Native depth cannot depend on a hidden camera exit");
+            }
+
+            private void ValidateUnlitStage(Candidate candidate, AssetTypeValueField record, UnityProgram program,
+                OriginalSpiPipelineSourceLayout source, int stage, bool instanced, Func<long, string> name,
+                Dictionary<string, AssetTypeValueField> fields, bool ambient)
+            {
+                foreach (var group in Items(record, "m_ConstantBuffers"))
+                {
+                    string bank = name(Number(group, "m_NameIndex"));
+                    switch (bank)
+                    {
+                        case Lighting:
+                            if (ambient && stage == 0 && !instanced) break;
+                            Require(nativeVariants && stage == 1 && !instanced && !candidate.NativeBloom
+                                && Buffer(source, bank).Layout.Members.All(m => ShFields.Contains(m.Parameter.Semantic, StringComparer.Ordinal)),
+                                "Unlit mesh requires a separate lighting producer");
+                            break;
+                        case "UnityStereoGlobals": break; // Exact paired layout checked by Read.
+                        case "UnityDrawCallInfo" when stage == 0:
+                        case "UnityInstancing_PerDraw2":
+                            Require(instanced && ambient && program.Keywords.Contains("LIGHTPROBE_SH") &&
+                                source.Arrays.Count == (stage == 0 ? 1 : 2), "Unowned per-instance probes");
+                            break;
+                        case "UnityDrawCallInfo" when source.Structured != null:
+                            break;
+                        case "UnityDrawCallInfo":
+                        case "UnityInstancing_PerDraw0":
+                            Require(instanced && stage == 1, "Unlit instance state requires a native vertex instance");
+                            break;
+                        case VolumeBank:
+                            Require(candidate.OptionalVolume && stage == 0 && !instanced, "Unowned light volume");
+                            break;
+                        case ProbeVolume:
+                            Require(ambient && stage == 0, "Unowned proxy volume");
+                            break;
+                        case "UnityReflectionProbes":
+                            Require(nativeVariants && allowLighting && stage == 0, "No native reflection input");
+                            goto case "UnityPerDraw";
+                        case "UnityPerDraw":
+                            var profile = LegacyNativePerDrawProfiles.Create(group, name);
+                            foreach (var field in profile.Fields)
+                                Require(!fields.ContainsKey(field.Source.Semantic), "Material shadows a native per-draw field");
+                            var slot = Buffer(source, bank).Register;
+                            // A declared float4 can carry fewer live lanes, e.g. unity_LODFade.xy.
+                            if (!source.Plan.Buffers.Single(b => b.Register == slot).ReadableMasks.SequenceEqual(profile.SourceReadableMasks))
+                                DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(program.Dxbc, stage, slot,
+                                    profile.SourceReadableMasks, source.Plan.Textures);
+                            break;
+                        case "UnityPerCamera":
+                        case "UnityPerFrame":
+                            if (bank == "UnityPerFrame" && allowEnvironment && !candidate.Schema.IsPlayer &&
+                                candidate.Unlit && stage == 0 && program.Keywords.Contains("_GLOSSYREFLECTIONS_OFF") &&
+                                Items(group, "m_VectorParams").Any(m => name(Number(m, "m_NameIndex")) == IndirectColor))
+                            {
+                                // URP's reflection-disabled path supplies environment RGB. Alpha is different.
+                                var color = Buffer(source, bank);
+                                var member = color.Layout.Members.SingleOrDefault(m => m.Parameter.Semantic == IndirectColor);
+                                Require(!candidate.SavedEnvironment && !fields.ContainsKey(IndirectColor) && !fields.ContainsKey(EnvironmentColor) &&
+                                    !ShaderSerializationSchema.NonModifiableTextures(candidate.Shader).Any(p =>
+                                        Text(p, "first") == EnvironmentColor || Text(p, "first") == IndirectColor) &&
+                                    color.Layout.Members.Count == 1 && member != null && color.Layout.ByteSize == 96 &&
+                                    member.Parameter.NumericType == UnityShaderNumericType.Float32 && member.Parameter.ByteOffset == 64 &&
+                                    member.Parameter.ComponentCount == 4 && member.Parameter.ArrayCount == 0 && member.Parameter.MatrixRows == 0,
+                                    "Unsupported indirect specular frame input");
+                                DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(program.Dxbc, stage, color.Register,
+                                    new[] { 0, 0, 0, 0, 7, 0 }, source.Plan.Textures);
+                            }
+                            else NativeCameraGlobals.Readable(group, name, true, fields);
+                            break;
+                        case "$Globals":
+                            foreach (var field in Buffer(source, bank).Layout.Members)
+                            {
+                                if (source.Structured != null && NativeParticleField(field.Parameter, fields)) continue;
+                                if (candidate.DepthCandidate && stage == 0 && field.Parameter.Semantic == OriginalSpiCaptureCameraAliasProof.DepthTexelSize &&
+                                    source.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == 5)) continue;
+                                if ((candidate.NativeBloom || candidate.NativeFog) && IsNativeBloomScalar(field.Parameter, stage))
+                                    candidate.FogField = true;
+                                else RequireUnlitField(candidate, field.Parameter, fields, source.Textures);
+                            }
+                            break;
+                        case "Props":
+                            Require(nativeVariants && !instanced && !fields.ContainsKey(bank),
+                                "Unexpected instanced or shadowed material group");
+                            foreach (var member in Buffer(source, bank).Layout.Members)
+                            {
+                                Require(fields.ContainsKey(member.Parameter.Semantic), "Unowned material group field");
+                                RequireUnlitField(candidate, member.Parameter, fields, source.Textures);
+                            }
+                            break;
+                        default: throw new UnsupportedShaderException("Unlit mesh requires another producer: " + bank);
+                    }
+                }
+                foreach (var t in source.Textures)
+                {
+                    if (candidate.DepthCandidate && stage == 0 && t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == 5) continue;
+                    if (stage == 0 && (candidate.CaptureBinding != null && t.UnityDimension == 5 && t.BindingName == candidate.CaptureBinding ||
+                        candidate.NativeBloom && t.BindingName == CurrentUrpForwardAdapterProof.BloomTextureName)) continue;
+                    if (stage == 0 && nativeVariants && allowLighting && !fields.ContainsKey(t.BindingName) &&
+                        (t.BindingName == ProbeTexture && t.UnityDimension == 3 ||
+                        LegacyNativePerDrawProfiles.Texture(t.BindingName, t.UnityDimension) != null &&
+                            source.Buffers.Any(b => b.Layout.SourceBufferName == "UnityReflectionProbes"))) continue;
+                    if (stage == 0 && candidate.OptionalVolume && (t.BindingName == VolumeTexture || t.BindingName == VolumePoints)) continue;
+                    RequireUnlitTexture(candidate, t, fields, program.Dxbc, stage);
+                }
+            }
+        }
+    }
+}

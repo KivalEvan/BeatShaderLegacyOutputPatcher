@@ -1,0 +1,106 @@
+# Beat Shader Legacy Output Patcher (BSLOP)
+
+probably the most ambitious vibeslop i've put myself into. a lot of design decision, engineering, and trail & error has to be done. there is no best known approach to this, these are simply proposed solution.
+
+---
+
+Convert supported shaders from Unity's Built-in Render Pipeline (BiRP) for use in Beat Saber's Universal Render Pipeline (URP). The `ShaderConversion` libraries work directly on serialized Shader objects and compiled Direct3D bytecode in UnityFS AssetBundles. You can use them without the original Unity project or shader source.
+
+BSLOP inspects the compiled programs and rewrites the bundle when needed. Some shaders also need live values such as per-eye camera matrices, scene color or depth. Prefab loaders can use the Unity adapter and **Beat Shader Runtime** for these inputs. **Vivify** supplies them through its own renderer. In both cases the consuming mod loads the bundle and owns the scene objects.
+
+**0.1.0 · experimental** · Runtime target **Beat Saber 1.47.0** (build 38915), Unity 6000.3.19f1, URP 17.3 with Render Graph, Windows Direct3D 11. The portable converter runs outside Unity. Shader coverage depends on the compiled programs, serialized layout and available inputs.
+
+[Conversion coverage](docs/COVERAGE.md) · [Architecture](docs/ARCHITECTURE.md) · [Conversion pipeline](docs/CONVERSION.md) · [Rendering pipeline](docs/RENDERING.md) · [Build from source](docs/DEVELOPMENT.md) · [Verification](verification/README.md)
+
+Start with the **portable converter** for an individual bundle. Mod authors can [choose a loading path](#choose-an-integration) based on who owns the objects and cameras. For a Vivify chart, use the [Vivify integration](Integrations/Vivify/README.md) so the converter sees the actual effect order and texture bindings.
+
+The repository contains source and tests. Building the Unity adapter, shared runtime or preview requires the [stereo depth shader setup](ShaderConversion.Unity/README.md#preview-depth-utility). The CLI, managed tests and Vivify integration build independently of that step.
+
+## Try one bundle
+
+From the repository root, use the .NET 10 SDK and a local UnityFS bundle you are allowed to inspect. Replace the input path and choose a new output name.
+
+```fish
+dotnet build ConversionCli -c Release
+dotnet run --project ConversionCli -c Release --no-build -- \
+    "/path/to/input.saber" "/path/to/converted.saber"
+```
+
+The CLI writes JSON to standard output. It refuses to overwrite the input or an existing output. No game, Unity Editor or Python installation is needed for this path.
+
+| Report | What to do next |
+| --- | --- |
+| `Success` is true | Inspect `RuntimeRequirements`, `RuntimeBufferPlans` and `RuntimeBufferPlanConflicts` before loading. Test the selected materials in the target player. |
+| `Success` is false | Read `Diagnostics` and the ordered `RuleAttempts`. A strict run writes no bundle. |
+| `IsPartial` is true with `--allow-partial` | Output contains unchanged shaders. Isolate affected renderer groups before rendering. The CLI can exit successfully with partial output. |
+
+For the exact flags, exit codes and profiling limits see [CLI behavior](docs/DEVELOPMENT.md#convert-from-the-command-line).
+
+## Choose an integration
+
+```mermaid
+flowchart TD
+    Input["Original UnityFS bytes"] --> Tool["Convert for inspection"]
+    Input --> Direct["Try direct loading"]
+    Input --> Prepared["Prepare prefab inputs"]
+    Input --> Chart["Prepare with chart events"]
+    Chart --> Vivify["Vivify loads and schedules effects"]
+    Vivify --> Views["Check each target view"]
+    Tool --> Report["Bytes and diagnostics"]
+    Direct -->|Service-free| Load["Mod loads the archive"]
+    Prepared -->|Prepared| Load
+    Load --> Views
+```
+
+| Goal | Start with |
+| --- | --- |
+| Convert or inspect a bundle in a tool | [`BundleConverter.ConvertAsync`](ShaderConversion/README.md#start-here) and the .NET Standard 2.0 libraries. |
+| Load Windows 2021 Vivify scenes and fullscreen effects in Beat Saber 1.47 | [Vivify integration](Integrations/Vivify/README.md), [stereo preparation contract](docs/VIVIFY.md) and [scene limitations](docs/COVERAGE.md#what-still-blocks-a-load-or-draw). |
+| Load only a complete conversion that needs no extra shader services | [`BundleConverter.ConvertForDirectLoad`](docs/CONVERSION.md#choosing-an-entry-point). A rejection can still qualify for a prepared route. |
+| Handle a bundle without shaders or explicitly strip serialized scripts | [`BundleUpdater`](ShaderConversion/Bundles/BundleUpdater.cs). Script removal is opt-in and cannot recreate the original behavior. |
+| Use live inputs, extra cameras or independent renderer groups | [Integrate a consuming mod](RuntimeMod/README.md#prepared-consumer-flow) with the [Unity adapter](ShaderConversion.Unity/README.md#prepared-compatibility-groups). |
+| Diagnose a specific rendering failure | [Trace one renderer](docs/RENDERING.md#trace-one-renderer) and check the [preview tool](PreviewMod/README.md). |
+
+### Calling the library
+
+Reference `ShaderConversion.dll`, `ShaderConversion.Core.dll` and their [dependencies](ShaderConversion/DEPENDENCY-LICENSES.txt) from the same build. This strict example returns a complete conversion report for the caller to inspect.
+
+```csharp
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using ShaderConversion;
+
+public static class BundleImport
+{
+    public static async Task<BundleConversionResult> ConvertAsync(
+        byte[] original, CancellationToken cancellationToken)
+    {
+        var result = await BundleConverter.ConvertAsync(
+            original, cancellationToken: cancellationToken);
+        foreach (var item in result.Diagnostics)
+            Console.Error.WriteLine($"{item.Code} — {item.Message}");
+        return result;
+    }
+}
+```
+
+Check `result.Success` before using `result.BundleBytes`. If your mod needs a prepared runtime plan, start with the [standalone preparation API](docs/RENDERING.md#prepare-before-loading) on the original bytes. It already runs conversion.
+
+## What the player can show
+
+A **prefab** registration reports **Working**, **Degraded** or **Blocked** for each group of renderers that must share a decision. For example, a blade can keep drawing while a separate unsupported effect is held. `Ready` reports whether the chosen path can run now.
+
+**Vivify** reports a [decision per fullscreen request](docs/VIVIFY.md#read-the-result) and separate scene requirements. Check the [particle passes](docs/VIVIFY.md#particle-renderers), [font materials](docs/VIVIFY.md#textmeshpro-fonts) and camera inputs used by the scene. Verify each effect at its authored time, in both eyes.
+
+## Develop and verify
+
+```fish
+dotnet run --project verification/ShaderConversion.RegressionTests -c Release
+```
+
+The portable checks run without the game. The [development guide](docs/DEVELOPMENT.md) covers the full solution, the optional [pass-routing helper](ShaderConversion.UrpPassRouting/README.md) and game references. See [player checks](verification/release-cases.md) for what needs an actual player.
+
+## License
+
+Original project code and shaders use the [MIT License](LICENSE). Keep the [dependency licenses](ShaderConversion/DEPENDENCY-LICENSES.txt) and the [DirectXShaderCompiler notice](ShaderConversion.Core/THIRD-PARTY-NOTICES.txt) with redistributed copies. The [fallback shader sources](ShaderConversion.Unity/FallbackShaders/README.md) and [depth shader](ShaderConversion.Unity/Assets/PackRawDepthSlice.shader) are included for inspection.

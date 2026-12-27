@@ -1,0 +1,92 @@
+# BSLOP architecture
+
+[Overview](../README.md) · [Conversion](CONVERSION.md) · [Prefab rendering](RENDERING.md) · [Vivify scenes](VIVIFY.md) · [Build instructions](DEVELOPMENT.md)
+
+An AssetBundle carries serialized objects, references and compiled shader variants. A renderer also depends on the state the engine supplies during a draw. BSLOP handles the archive at conversion time and supplies changing inputs at draw time.
+
+Consider a saber with a solid blade, a translucent shell and a trail. The converter can preserve all three materials and their textures. The blade might draw through Unity's normal path, the shell might need a copy of the current camera color, and the trail still needs a mod to generate moving geometry. A single success flag cannot describe all three.
+
+## Why the conversion has two parts
+
+The Built-in Render Pipeline can supply data implicitly. For example, a GrabPass can make the image drawn so far available to a later pass. In URP the correct image depends on the renderer, the camera, the eye and the point in the frame. The converter can identify the read from compiled code. Only the running game can supply that frame's pixels.
+
+For a shell that distorts the scene behind it, a URP opaque image might be a useful approximation. It omits earlier transparent objects. If the effect needs an exact named capture, the consumer needs a matching producer at the right time. The runtime reports which treatment it can actually provide and holds a group when none qualifies.
+
+## System map
+
+```mermaid
+flowchart TD
+    App["Consuming mod or tool"]
+    Chart["Vivify<br/>Chart and effect order"]
+    Plugin["BeatShaderRuntime<br/>Shared host and game inputs"]
+    Adapter["ShaderConversion.Unity<br/>Bindings and passes"]
+    Converter["ShaderConversion<br/>Bundles and rules"]
+    Core["ShaderConversion.Core<br/>Bytecode analysis"]
+    Engine["Unity and URP<br/>Draws and Render Graph"]
+    App -->|Offline conversion| Converter
+    Chart -->|Chart requests| Converter
+    Chart -->|Effects| Engine
+    App -->|Preparation| Adapter
+    Plugin -->|Hosts| Adapter
+    Adapter --> Converter
+    Converter --> Core
+    Adapter -->|Schedules| Engine
+    App -->|Owns scene objects| Engine
+```
+
+The arrows show calls and ownership. The core has no Unity dependency. The [runtime plugin](../RuntimeMod/README.md) publishes a shared provider through the adapter, so a consumer can discover it without referencing the plugin assembly. Tools such as the CLI can stop at portable conversion.
+
+## Pick the smallest route that fits
+
+Vivify owns its scene cameras, effect order and draw calls. It can prepare [native particle passes](VIVIFY.md#particle-renderers) and recover [authored text materials](VIVIFY.md#textmeshpro-fonts) during loading. Its [stereo integration](VIVIFY.md) uses the pure converter and supplies live inputs directly in those camera passes. It does not register the scene with the optional prefab runtime.
+
+| Question | Entry point | Result you must handle |
+| --- | --- | --- |
+| Can this bundle convert without any shader service at runtime? | `BundleConverter.ConvertForDirectLoad` | Complete direct output or a diagnostic. Other routes may still work. |
+| What can the converter transform and what inputs will it need? | `BundleConverter.Convert` or `ConvertAsync` | Byte array, per-shader reports, diagnostics and runtime obligations. |
+| Does the caller own a chart's objects, cameras and fullscreen draws? | [`PrepareStereoRendering` or `PrepareStereoRenderingWithRepairs`](VIVIFY.md#before-the-level) | A chart-specific plan with optional replacement bytes, scene blockers, required inputs and a decision for every requested material and pass. |
+| Does a loader also need to remove scripts or accept a shader-free bundle? | `BundleUpdater.Update` or `UpdateAsync` | An update result with separate script and shader stages. |
+| Can a loader prepare different treatments for different renderers? | `PreparedCurrentUrpForwardBundle.PrepareStandaloneAsset` | A completed update and the optional objects needed to load and bind it. |
+| Can the loader isolate unsupported shaders with verified local references? | `PrepareStandaloneAssetWithLocalShaderRecovery` | An explicit partial result may be available. Affected groups still need to be held. |
+| Are several archives linked by original dependencies? | [Original-content plans](../ShaderConversion.Unity/README.md#experimental-original-content-load-only-ownership) | A distinct experimental graph and lease contract. |
+
+Choose one entry point for the asset. Prepared standalone conversion accepts original bytes and performs the necessary portable work itself. Running a general conversion first duplicates work and can lose the association with the source.
+
+## Ownership across the pipeline
+
+The following lifecycle applies to a **prepared prefab**. In the [Vivify lifecycle](VIVIFY.md#during-rendering), the level retains the chart plan and each camera supplies its own image, eye data and history at the scheduled draw.
+
+| Phase | Owner | What crosses the boundary |
+| --- | --- | --- |
+| Read | Consumer | Original UnityFS bytes, resource limits, optional input policies and cancellation. |
+| [Convert](CONVERSION.md) | Converter and Core | A new archive when eligible, object identities, program and binding reports, diagnostics. |
+| [Prepare](RENDERING.md#prepare-before-loading) | Adapter called by consumer | Native load bytes, object addresses and any required companion archives. CPU work can run before gameplay. |
+| Bind | Consumer on the Unity thread | Exact loaded objects, source prefab, inactive projection, owned scene clone and camera policy. |
+| Register | Consumer's client | Lifetime handles and per-group decisions. The shared host reserves resources across its clients. |
+| Render | Unity, URP and the adapter | View-specific inputs, native draws and any scheduled compatibility passes. |
+| Release | Consumer and host | Registrations and views drain before borrowed assets can be released. |
+
+The [rendering pipeline](RENDERING.md) follows one asset through these transitions. The [consumer guide](../RuntimeMod/README.md#prepared-consumer-flow) shows how to acquire the service and retain the correct handles.
+
+## What each result proves
+
+- **Conversion** answers whether the selected program changes and preservation checks succeeded. A rejected strict bundle can contain useful reports without output bytes.
+- **Loading** resolves serialized objects in Unity. The loader must still match the actual Shader and Material instances to their preparation records.
+- **Prefab registration** selects a path for each independently owned group. `Working`, `Degraded` and `Blocked` describe the treatment. `Ready` tells the caller whether that treatment is available right now.
+- **Chart preparation** reports [fullscreen selector decisions](VIVIFY.md#read-the-result) separately from scene requirements. A retained selector can point at a repaired pixel program. A shared material can still use its original shader.
+- **Rendering** is observed at a particular draw, camera and time. An animated trail needs moving geometry. A fullscreen effect may sample camera color, a named texture, an earlier frame or no texture at all. Check what the selected program reads and verify both eyes. See [player verification](../verification/release-cases.md).
+
+## Source map
+
+| Area | Start reading here |
+| --- | --- |
+| UnityFS and serialized objects | [Bundle entry points](../ShaderConversion/Bundles/), [serialization](../ShaderConversion/Serialization/) |
+| Compiled Direct3D shader bytecode (DXBC) | [Bytecode](../ShaderConversion.Core/Bytecode/), [analysis](../ShaderConversion.Core/Analysis/), [program records](../ShaderConversion/Programs/) |
+| Route selection and preservation | [Rules](../ShaderConversion/Rules/), [proofs](../ShaderConversion/Proofs/), [result types](../ShaderConversion/Bundles/BundleConversionResult.cs) |
+| Vivify scenes and fullscreen effects | [Stereo plan](../ShaderConversion/Bundles/BundleConverter.StereoBlit.cs), [chart loader](../Integrations/Vivify/BSLOP/BlitBundleLoader.cs), [camera inputs](../Integrations/Vivify/BSLOP/SceneInputs.cs) |
+| Prepared Unity assets | [Contracts](../ShaderConversion.Unity/Contracts/), [backend](../ShaderConversion.Unity/Backend/), [fallback shader sources](../ShaderConversion.Unity/FallbackShaders/) |
+| Camera and draw lifetimes | [Runtime](../ShaderConversion.Unity/Runtime/), [input binding](../ShaderConversion.Unity/Inputs/), [render passes](../ShaderConversion.Unity/Rendering/) |
+| Shared services | [BSIPA plugin](../RuntimeMod/Plugin.cs), [provider](../RuntimeMod/RuntimeService.cs) |
+| Local tools | [CLI](../ConversionCli/Program.cs), [preview](../PreviewMod/README.md), [verification](../verification/README.md) |
+
+The [URP pass-routing experiment](../ShaderConversion.UrpPassRouting/README.md) is a standalone project. It can edit a supported pass tag on an already qualified tree. The main converter and adapter do not invoke it by default.

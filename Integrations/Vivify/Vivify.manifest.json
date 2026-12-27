@@ -1,0 +1,16 @@
+{
+  "id": "Vivify",
+  "name": "Vivify",
+  "author": "Aeroluna",
+  "version": "1.1.1+1.47.0.e808fab.bslop",
+  "description": "Vivify for Beat Saber 1.47 with the experimental BSLOP Windows 2021 compatibility integration.",
+  "dependsOn": {
+    "BeatSaberMarkupLanguage": "^1.5.9",
+    "BSIPA": "^4.2.2",
+    "CustomJSONData": "^2.6.3",
+    "Heck": "^1.7.2",
+    "SiraUtil": "^3.0.5",
+    "AssetBundleLoadingTools": "^1.0.0"
+  },
+  "gameVersion": "1.47.0"
+}

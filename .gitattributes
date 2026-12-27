@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# A blank context line in a unified diff must retain its leading space.
+/Integrations/Vivify/Vivify-1.47.patch whitespace=-blank-at-eol

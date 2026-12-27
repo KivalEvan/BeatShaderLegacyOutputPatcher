@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <BeatSaberDir>/absolute/path/to/Beat Saber</BeatSaberDir>
+  </PropertyGroup>
+</Project>

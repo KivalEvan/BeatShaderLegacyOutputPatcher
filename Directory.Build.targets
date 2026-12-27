@@ -1,0 +1,6 @@
+<Project>
+  <!-- Render Graph passes capture CallerFilePath in the assembly, even without symbols. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' And '$(PathMap)' == ''">
+    <PathMap>$(MSBuildThisFileDirectory.Replace('=', '==').Replace(',', ',,'))=./</PathMap>
+  </PropertyGroup>
+</Project>

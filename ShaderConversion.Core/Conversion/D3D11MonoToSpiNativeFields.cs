@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using static ShaderConversion.Core.DxbcFormat;
+
+namespace ShaderConversion.Core
+{
+    /// <summary>An independently qualified original static native matrix or camera bank.</summary>
+    public sealed class MonoNativeStereoField
+    {
+        /// <summary>Creates a field mapping in sixteen-byte rows. Matrices use four rows and four-row eye stride; camera.xyz uses one row and one-row eye stride.</summary>
+        /// <param name="sourceRegister">Original constant-buffer slot, from zero through fourteen.</param>
+        /// <param name="sourceRow">Nonnegative original row; the complete field must fit within 4,096 rows.</param>
+        /// <param name="rows">Four rows for a matrix, or one row for camera.xyz.</param>
+        /// <param name="targetRow">Matrix bank start at row zero, eight, sixteen, twenty-four or thirty-two; camera bank start at row sixty-four.</param>
+        /// <exception cref="ArgumentOutOfRangeException">A source slot, extent or target bank is unsupported.</exception>
+        public MonoNativeStereoField(int sourceRegister, int sourceRow, int rows, int targetRow)
+        {
+            if (sourceRegister < 0 || sourceRegister >= 15 || sourceRow < 0 || (long)sourceRow + rows > 4096
+                || !(rows == 4 && (targetRow == 0 || targetRow == 8 || targetRow == 16 || targetRow == 24 || targetRow == 32) || rows == 1 && targetRow == 64))
+                throw new ArgumentOutOfRangeException();
+            SourceRegister = sourceRegister; SourceRow = sourceRow; Rows = rows; TargetRow = targetRow;
+        }
+        /// <summary>Original buffer register.</summary>
+        public int SourceRegister { get; }
+        /// <summary>First original row.</summary>
+        public int SourceRow { get; }
+        /// <summary>Original field row count and target eye stride.</summary>
+        public int Rows { get; }
+        /// <summary>First target eye row in the native 66-row stereo buffer.</summary>
+        public int TargetRow { get; }
+    }
+
+    public static partial class D3D11MonoToSpiRetargeter
+    {
+        /// <summary>Proves the generated vertex-layer and fragment-eye semantic link. Stage-local signature register numbers may differ.</summary>
+        /// <param name="vertex">Complete converted vertex DXBC, copied before reading.</param>
+        /// <param name="fragment">Complete converted fragment DXBC, copied before reading.</param>
+        /// <returns>Typed structural evidence. This does not prove a native draw or OPTIONS3 support.</returns>
+        /// <exception cref="ArgumentNullException">A vertex or fragment program is null.</exception>
+        public static ProgramValidationResult ValidateNativeFieldEyeLink(byte[] vertex, byte[] fragment)
+        {
+            if (vertex == null) throw new ArgumentNullException(nameof(vertex));
+            if (fragment == null) throw new ArgumentNullException(nameof(fragment));
+            try
+            {
+                SignatureElement Eye(byte[] data, bool output)
+                {
+                    var sections = ParseContainer((byte[])data.Clone());
+                    var signature = DecodeSignature(sections.Single(s => s.Tag == (output ? "OSGN" : "ISGN")).Data);
+                    var elements = signature.Where(s => s.SystemValue == RenderTargetArrayIndex).ToArray();
+                    Require(elements.Length == 1 && elements[0].Name.Equals("SV_RenderTargetArrayIndex", StringComparison.OrdinalIgnoreCase)
+                        && elements[0].SemanticIndex == 0 && elements[0].ComponentType == 1 && elements[0].Mask == 1
+                        && elements[0].UsedMask == (output ? 14 : 1), "Generated native-field eye signature differs from the UInt32 rasterizer layer contract");
+                    return elements[0];
+                }
+                Eye(vertex, true); Eye(fragment, false);
+                return new ProgramValidationResult(ProgramRejectionKind.None, new string[0]);
+            }
+            catch (UnsupportedProgramException error) { return new ProgramValidationResult(error.Kind, new[] { error.Message }); }
+        }
+
+        /// <summary>Adds SPI mechanics and relocates only independently proved static native view/projection/camera reads.</summary>
+        /// <param name="program">Original complete SM4 or SM5 DXBC; copied and never modified or retained.</param>
+        /// <param name="sourcePlan">Complete original buffer/resource metadata, with stereo disabled and no instance descriptors.</param>
+        /// <param name="fields">Original native field locations and exact pinned target banks, copied before rewriting.</param>
+        /// <param name="targetRegister">A previously unused buffer register, carrying native UnityStereoViewBuffer/1056.</param>
+        /// <param name="eyeLocations">Independently qualified original Int32 unity_StereoEyeIndex locations.</param>
+        /// <returns>Caller-owned DXBC and exact instruction evidence, or typed rejection without partial output.</returns>
+        /// <remarks>Original groups, unread fields, padding, resources, arithmetic and control flow remain intact. Only static native field operands gain
+        /// the generated rasterizer-eye address, and only requested original eye reads become that eye. The caller must prove every source stage link,
+        /// pass role, metadata/envelope agreement and native field semantics. Same-eye matrices/camera/layer, original full-group values/precedence,
+        /// equal unchanged camera scalars across both eyes, OPTIONS3 and draw scheduling remain unfulfilled runtime obligations. This supplies no values,
+        /// aliases, resource producer or runtime admission. Calls share no mutable state; do not mutate inputs during their copies.</remarks>
+        /// <exception cref="ArgumentNullException">A program, source plan, field sequence or eye-location sequence is null.</exception>
+        public static StageConversionResult ConvertNativeFields(byte[] program, ProgramRetargetingPlan sourcePlan,
+            IEnumerable<MonoNativeStereoField> fields, int targetRegister, IEnumerable<BufferScalarLocation> eyeLocations)
+        {
+            if (program == null) throw new ArgumentNullException(nameof(program));
+            if (sourcePlan == null) throw new ArgumentNullException(nameof(sourcePlan));
+            if (fields == null) throw new ArgumentNullException(nameof(fields));
+            if (eyeLocations == null) throw new ArgumentNullException(nameof(eyeLocations));
+            try { return RewriteNativeFields((byte[])program.Clone(), sourcePlan, fields.ToArray(), targetRegister, eyeLocations.ToArray(), null); }
+            catch (UnsupportedProgramException error) { return new StageConversionResult(null, null, new[] { error.Message }, error.Kind); }
+        }
+
+        /// <summary>Relocates qualified native fields and samples one original full-view capture as a physical-eye array.</summary>
+        /// <param name="program">Complete original pixel DXBC, copied before inspection.</param>
+        /// <param name="sourcePlan">Complete original static MONO metadata with unchanged Texture2D declarations.</param>
+        /// <param name="fields">Independently qualified native fields.</param>
+        /// <param name="targetRegister">Fresh native stereo-buffer slot.</param>
+        /// <param name="eyeLocations">Qualified original eye-index fields.</param>
+        /// <param name="captureTextureRegister">Exact original non-multisampled FLOAT Texture2D capture register.</param>
+        /// <returns>Converted DXBC and instruction evidence, or a typed rejection.</returns>
+        /// <remarks>Original XY coordinates, modifiers, derivatives, bias and sampling arithmetic remain unchanged; only the resource dimension and
+        /// appended array layer change. The caller must establish capture identity, complete source links, absent or separately proved texel-size
+        /// dependencies, and a full-view resource for each physical eye with matching dimensions, orientation, sampler and lifetime. This supplies no producer.</remarks>
+        /// <exception cref="ArgumentNullException">An input is null.</exception>
+        public static StageConversionResult ConvertNativeCaptureFields(byte[] program, ProgramRetargetingPlan sourcePlan,
+            IEnumerable<MonoNativeStereoField> fields, int targetRegister, IEnumerable<BufferScalarLocation> eyeLocations, int captureTextureRegister)
+        {
+            if (program == null || sourcePlan == null || fields == null || eyeLocations == null) throw new ArgumentNullException();
+            try { return RewriteNativeFields((byte[])program.Clone(), sourcePlan, fields.ToArray(), targetRegister, eyeLocations.ToArray(), captureTextureRegister); }
+            catch (UnsupportedProgramException error) { return new StageConversionResult(null, null, new[] { error.Message }, error.Kind); }
+        }
+
+        private static StageConversionResult RewriteNativeFields(byte[] data, ProgramRetargetingPlan sourcePlan,
+            MonoNativeStereoField[] fields, int targetRegister, BufferScalarLocation[] eyeLocations, int? captureTextureRegister)
+        {
+            RequireValid((sourcePlan.Stage == 0 || sourcePlan.Stage == 1) && !sourcePlan.StereoInstancing && !sourcePlan.ForwardEye
+                && sourcePlan.StereoBuffer == null && sourcePlan.StereoRows.Count == 0 && sourcePlan.EyeLocations.Count == 0
+                && sourcePlan.ObjectInstancing == null && sourcePlan.InstanceStage == null && sourcePlan.ProceduralParticle == null
+                && sourcePlan.PerEyeScalarTail == null && sourcePlan.SignedScalarInputRanges.Count == 0
+                && sourcePlan.Textures.All(t => !t.StereoArray), "Native-field source plan must preserve original static MONO inputs");
+            RequireValid(!captureTextureRegister.HasValue || sourcePlan.Stage == 0 && sourcePlan.Textures.Count(texture =>
+                texture.Register == captureTextureRegister.Value && texture.Dimension == 3) == 1,
+                "Native capture conversion requires one exact original pixel Texture2D");
+            RequireValid(fields.All(f => f != null) && targetRegister >= 0 && targetRegister < 15
+                && !sourcePlan.Buffers.Any(b => b.Register == targetRegister), "Native-field target must be a fresh source-free slot");
+            RequireValid(fields.SelectMany(f => Enumerable.Range(f.SourceRow, f.Rows).Select(r => Tuple.Create(f.SourceRegister, r))).Distinct().Count()
+                == fields.Sum(f => f.Rows) && fields.Select(f => f.TargetRow).Distinct().Count() == fields.Length,
+                "Overlapping native-field banks");
+            foreach (var f in fields)
+            {
+                var buffer = sourcePlan.Buffers.SingleOrDefault(b => b.Register == f.SourceRegister);
+                RequireValid(buffer != null && buffer.ReadableMasks != null && f.SourceRow + f.Rows <= buffer.Rows
+                    && Enumerable.Range(f.SourceRow, f.Rows).All(r => buffer.ReadableMasks[r] == (f.Rows == 4 ? 15 : 7)),
+                    "Native-field bank is not independently defined by original metadata");
+            }
+            var sourceSections = ParseContainer(data); var original = DecodeShader(DxbcProgramModel.ShaderSection(sourceSections).Data);
+            Require((original.Version >> 16) == sourcePlan.Stage && ((original.Version & 0xffffu) == 0x40u || (original.Version & 0xffffu) == 0x50u),
+                "Native-field conversion requires original SM4 or SM5 stages");
+            Require(original.Instructions.All(i => i.Operands.SelectMany(o => o.Walk()).All(o => o.Indices.All(x => x.Relative == null))),
+                "Native-field conversion requires static original indices");
+            foreach (var field in fields.Where(f => sourcePlan.Stage == 1 && f.TargetRow == 32))
+                Require(Enumerable.Range(field.SourceRow, 4).All(row => original.Instructions.Where(i => !IsDeclaration(i.Opcode)).SelectMany(i => i.Operands)
+                    .Any(o => o.Kind == Cb && o.Indices[0].Immediate == field.SourceRegister && o.Indices[1].Immediate == row)),
+                    "Viewer native VP must retain all four original compiled matrix-row reads");
+            var textures = sourcePlan.Textures.Select(texture => captureTextureRegister == texture.Register
+                ? new TextureSlot(texture.Register, texture.Dimension, stereoArray: true) : texture).ToArray();
+            var spi = new ProgramRetargetingPlan(sourcePlan.Stage, sourcePlan.Buffers, textures, sourcePlan.Samplers,
+                eyeLocations, null, new StereoRowMapping[0], forwardEye: true);
+            var converted = D3D11ProgramRetargeter.Convert(data, spi);
+            if (!converted.Success) return converted;
+            var sections = ParseContainer(converted.Program); var code = DxbcProgramModel.ShaderSection(sections);
+            var shader = DecodeShader(code.Data);
+            uint temporary = shader.Instructions.Single(i => i.Opcode == DclTemps).Suffix[0] - (captureTextureRegister.HasValue ? 2u : 1u);
+            var changed = new HashSet<int>(converted.Report.ChangedOriginalInstructionOffsets);
+            foreach (var i in original.Instructions.Where(i => !IsDeclaration(i.Opcode)))
+                if (i.Operands.Any(o => o.Kind == Cb && fields.Any(f => o.Indices[0].Immediate == f.SourceRegister
+                    && o.Indices[1].Immediate >= f.SourceRow && o.Indices[1].Immediate < f.SourceRow + f.Rows))) changed.Add(i.Offset);
+            var output = new List<Instruction>(); bool declarationInserted = fields.Length == 0, strideInserted = false;
+            foreach (var instruction in shader.Instructions)
+            {
+                if (!declarationInserted && !IsDeclaration(instruction.Opcode))
+                {
+                    output.Add(DecodeInstruction(new uint[] { 0x04000859u, 0x00208e46u, (uint)targetRegister, 66 }));
+                    declarationInserted = true;
+                }
+                var words = DxbcSampleExtensions.CopyPrefix(instruction.Words, instruction); bool edited = false;
+                foreach (var operand in instruction.Operands)
+                {
+                    var mapping = !IsDeclaration(instruction.Opcode) && operand.Kind == Cb
+                        ? fields.SingleOrDefault(f => operand.Indices[0].Immediate == f.SourceRegister
+                            && operand.Indices[1].Immediate >= f.SourceRow && operand.Indices[1].Immediate < f.SourceRow + f.Rows) : null;
+                    if (mapping == null) { words.AddRange(operand.Words); continue; }
+                    var address = operand.Words.ToList(); address[0] |= 3u << 25;
+                    address[operand.Indices[0].WordOffset - operand.Start] = (uint)targetRegister;
+                    address[operand.Indices[1].WordOffset - operand.Start] = (uint)(mapping.TargetRow + operand.Indices[1].Immediate - mapping.SourceRow);
+                    address.AddRange(mapping.Rows == 4 ? new uint[] { 0x10001au, temporary } : Register(Temp, temporary, false));
+                    words.AddRange(address); edited = true;
+                }
+                words.AddRange(instruction.Suffix);
+                if (edited) words[0] = words[0] & 0x80ffffffu | (uint)words.Count << 24;
+                output.Add(edited ? DecodeInstruction(words.ToArray()) : instruction);
+                if (!strideInserted && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, temporary))
+                {
+                    if (fields.Any(f => f.Rows == 4)) output.Add(NewInstruction(Ishl, new[] { new uint[] { 0x100022u, temporary },
+                        Register(Temp, temporary, false), new uint[] { 0x4001, 2 } }));
+                    strideInserted = true;
+                }
+            }
+            RequireValid(declarationInserted && strideInserted, "Missing generated native-field declaration or eye initialization");
+            var bytes = SerializeContainer(sections.Select(s => s == code ? new Section(s.Tag, EncodeShader(shader.Version, output)) : s).ToArray());
+            var validation = D3D11ProgramValidator.Validate(bytes);
+            if (!validation.Success) return new StageConversionResult(null, null, validation.Diagnostics.ToArray(), validation.RejectionKind);
+            validation = D3D11ProgramRetargeter.ValidateConstantBufferAccesses(bytes);
+            if (!validation.Success) return new StageConversionResult(null, null, validation.Diagnostics.ToArray(), validation.RejectionKind);
+            foreach (var operand in output.Where(i => !IsDeclaration(i.Opcode)).SelectMany(i => i.Operands).Where(o => o.Kind == Cb && o.Indices[0].Immediate == targetRegister))
+            {
+                var row = operand.Indices[1].Immediate; var mapping = fields.SingleOrDefault(f => row >= f.TargetRow && row < f.TargetRow + f.Rows);
+                var relative = operand.Indices[1].Relative;
+                RequireValid(mapping != null && relative != null && IsRegister(relative, Temp, temporary) && relative.Selection == 2
+                    && relative.Components == (mapping.Rows == 4 ? 1 : 0) && row + mapping.Rows < 66,
+                    "Final native-field address does not cover the exact two-eye bank");
+            }
+            var report = converted.Report; report.InsertedInstructionCount += (fields.Length == 0 ? 0 : 1) + (fields.Any(f => f.Rows == 4) ? 1 : 0);
+            report.ChangedOriginalInstructionOffsets = Array.AsReadOnly(changed.OrderBy(o => o).ToArray());
+            report.UnchangedOriginalInstructionCount = original.Instructions.Length - changed.Count;
+            RequireValid(output.Count == report.OriginalInstructionCount + report.InsertedInstructionCount,
+                "Native-field report differs from final instruction count");
+            return new StageConversionResult(bytes, report, new string[0]);
+        }
+    }
+}

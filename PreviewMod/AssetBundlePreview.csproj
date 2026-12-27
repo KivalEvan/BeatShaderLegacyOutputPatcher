@@ -1,0 +1,89 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="AssetBundlePreview.csproj.user" Condition="Exists('AssetBundlePreview.csproj.user')" />
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>AssetBundlePreview</AssemblyName>
+    <RootNamespace>AssetBundlePreview</RootNamespace>
+    <GameManagedDir Condition="'$(GameManagedDir)' == ''">$(BeatSaberDir)/Beat Saber_Data/Managed</GameManagedDir>
+    <AnimationModulePath Condition="'$(AnimationModulePath)' == ''">$(GameManagedDir)/UnityEngine.AnimationModule.dll</AnimationModulePath>
+    <NewtonsoftPath Condition="'$(NewtonsoftPath)' == ''">$(BeatSaberDir)/Libs/Newtonsoft.Json.dll</NewtonsoftPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Keep prior local generated sources out of isolated-output builds. -->
+    <Compile Remove="obj/**;bin/**" />
+    <!-- Reuse the bounded metadata reader without changing the converter's internal/public contracts. -->
+    <Compile Include="../ShaderConversion/Serialization/SerializedMemberValidation.cs" Link="SerializedMemberValidation.cs" />
+    <Compile Include="../ShaderConversion/Serialization/SerializedNoGeometryRendererProof.cs" Link="SerializedNoGeometryRendererProof.cs" />
+    <Compile Include="../ShaderConversion/Serialization/SerializedTextRendererProof.cs" Link="SerializedTextRendererProof.cs" />
+    <ProjectReference Include="../ShaderConversion/ShaderConversion.csproj" Condition="'$(ShaderConversionAssemblyPath)' == ''" />
+    <Reference Include="ShaderConversion" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$(ShaderConversionAssemblyPath)</HintPath><Private>true</Private></Reference>
+    <Reference Include="ShaderConversion.Core" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/ShaderConversion.Core.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="AssetsTools.NET" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/AssetsTools.NET.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="K4os.Compression.LZ4" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/K4os.Compression.LZ4.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="System.Buffers" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/System.Buffers.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="System.Memory" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/System.Memory.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="System.Numerics.Vectors" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/System.Numerics.Vectors.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="System.Runtime.CompilerServices.Unsafe" Condition="'$(ShaderConversionAssemblyPath)' != ''"><HintPath>$([System.IO.Path]::GetDirectoryName('$(ShaderConversionAssemblyPath)'))/System.Runtime.CompilerServices.Unsafe.dll</HintPath><Private>true</Private></Reference>
+    <ProjectReference Include="../ShaderConversion.Unity/ShaderConversion.Unity.csproj" Condition="'$(ShaderConversionUnityAssemblyPath)' == ''" AdditionalProperties="GameManagedDir=$(GameManagedDir)" />
+    <Reference Include="ShaderConversion.Unity" Condition="'$(ShaderConversionUnityAssemblyPath)' != ''"><HintPath>$(ShaderConversionUnityAssemblyPath)</HintPath><Private>true</Private></Reference>
+    <PackageReference Include="BeatSaberModdingTools.Tasks" Version="2.0.0-beta7" PrivateAssets="all" IncludeAssets="build" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="IPA.Loader"><HintPath>$(GameManagedDir)/IPA.Loader.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="IPA.Injector"><HintPath>$(GameManagedDir)/IPA.Injector.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="netstandard"><HintPath>$(GameManagedDir)/netstandard.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>$(NewtonsoftPath)</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(BeatSaberDir)/Libs/0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.RenderPipelines.Core.Runtime"><HintPath>$(GameManagedDir)/Unity.RenderPipelines.Core.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.RenderPipelines.Universal.Runtime"><HintPath>$(GameManagedDir)/Unity.RenderPipelines.Universal.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="UnityEngine"><HintPath>$(GameManagedDir)/UnityEngine.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.AnimationModule"><HintPath>$(AnimationModulePath)</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)/UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.InputSystem"><HintPath>$(GameManagedDir)/Unity.InputSystem.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.SharedInternalsModule"><HintPath>$(GameManagedDir)/UnityEngine.SharedInternalsModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.AssetBundleModule"><HintPath>$(GameManagedDir)/UnityEngine.AssetBundleModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.PhysicsModule"><HintPath>$(GameManagedDir)/UnityEngine.PhysicsModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ParticleSystemModule"><HintPath>$(GameManagedDir)/UnityEngine.ParticleSystemModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ClothModule"><HintPath>$(GameManagedDir)/UnityEngine.ClothModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ScreenCaptureModule"><HintPath>$(GameManagedDir)/UnityEngine.ScreenCaptureModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.XRModule"><HintPath>$(GameManagedDir)/UnityEngine.XRModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.VRModule"><HintPath>$(GameManagedDir)/UnityEngine.VRModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.TextMeshPro"><HintPath>$(GameManagedDir)/Unity.TextMeshPro.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(GameManagedDir)/UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UIModule"><HintPath>$(GameManagedDir)/UnityEngine.UIModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Main"><HintPath>$(GameManagedDir)/Main.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="HMUI"><HintPath>$(GameManagedDir)/HMUI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BeatSaber.ViewSystem"><HintPath>$(GameManagedDir)/BeatSaber.ViewSystem.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.TextRenderingModule"><HintPath>$(GameManagedDir)/UnityEngine.TextRenderingModule.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <Target Name="ExcludeHostAssembliesFromOutput" AfterTargets="ResolveReferences">
+    <ItemGroup>
+      <_PreviewOwnedReference Include="@(Reference)" Condition="'%(Reference.Private)' == 'true'" />
+      <_PreviewHostReference Include="$(GameManagedDir)/*.dll;$(BeatSaberDir)/Libs/*.dll;$(NewtonsoftPath);$(AnimationModulePath)"
+          Exclude="@(_PreviewOwnedReference->'%(HintPath)')" />
+      <ReferenceCopyLocalPaths Remove="@(_PreviewHostReference)" MatchOnMetadata="FullPath" MatchOnMetadataOptions="PathLike" />
+    </ItemGroup>
+  </Target>
+  <Target Name="GeneratePreviewManifest" BeforeTargets="PrepareForBuild;GetAssemblyVersion;GenerateAssemblyInfo">
+    <PropertyGroup>
+      <PreviewManifestOutput>$(IntermediateOutputPath)AssetBundlePreview/manifest.json</PreviewManifestOutput>
+    </PropertyGroup>
+    <BeatSaberModdingTools.Tasks.GenerateManifest BaseManifestPath="$(MSBuildProjectDirectory)/manifest.json"
+        TargetPath="$(PreviewManifestOutput)" RequiresBsipa="true">
+      <Output TaskParameter="PluginVersion" PropertyName="Version" />
+    </BeatSaberModdingTools.Tasks.GenerateManifest>
+    <ItemGroup>
+      <EmbeddedResource Include="$(PreviewManifestOutput)" LogicalName="AssetBundlePreview.manifest.json" />
+      <None Include="$(PreviewManifestOutput)" Link="manifest.json" TargetPath="manifest.json" CopyToOutputDirectory="PreserveNewest" />
+      <FileWrites Include="$(PreviewManifestOutput)" />
+    </ItemGroup>
+  </Target>
+  <Target Name="ValidateLocalReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(GameManagedDir)/UnityEngine.CoreModule.dll')" Text="Set BeatSaberDir in AssetBundlePreview.csproj.user or pass -p:BeatSaberDir to the local installation." />
+    <Error Condition="!Exists('$(GameManagedDir)/IPA.Loader.dll')" Text="Installed BSIPA IPA.Loader.dll is missing." />
+    <Error Condition="!Exists('$(NewtonsoftPath)')" Text="Set NewtonsoftPath to the installed Newtonsoft.Json.dll." />
+    <Error Condition="!Exists('$(BeatSaberDir)/Libs/0Harmony.dll')" Text="Installed BSIPA 0Harmony.dll is required for read-only game bloom observation." />
+    <Error Condition="!Exists('$(GameManagedDir)/Unity.TextMeshPro.dll')" Text="Installed Unity.TextMeshPro.dll is required for gallery labels." />
+  </Target>
+</Project>

@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <GameManagedDir>/absolute/path/to/Beat Saber/Beat Saber_Data/Managed</GameManagedDir>
+  </PropertyGroup>
+</Project>

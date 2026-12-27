@@ -1,0 +1,54 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.Core", "ShaderConversion.Core\ShaderConversion.Core.csproj", "{0334558F-B46F-5003-B27D-ACE021620270}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion", "ShaderConversion\ShaderConversion.csproj", "{A6CB236A-1EF7-522D-9255-3FD9ACD78235}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.Unity", "ShaderConversion.Unity\ShaderConversion.Unity.csproj", "{35BC4364-C573-50AF-9534-EE00055DC759}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ConversionCli", "ConversionCli\ConversionCli.csproj", "{A323FD49-FA9C-5983-B255-3FF303852832}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "AssetBundlePreview", "PreviewMod\AssetBundlePreview.csproj", "{087C2EFE-1419-5484-8E4F-675969CCC072}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.RegressionTests", "verification\ShaderConversion.RegressionTests\ShaderConversion.RegressionTests.csproj", "{3CFAB2EF-802D-5228-B024-3702099E9287}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "BeatShaderRuntime", "RuntimeMod\BeatShaderRuntime.csproj", "{765CAFCB-8E21-4247-9211-5992DD10FB11}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Release|Any CPU.Build.0 = Release|Any CPU
+		{0334558F-B46F-5003-B27D-ACE021620270}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{0334558F-B46F-5003-B27D-ACE021620270}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{0334558F-B46F-5003-B27D-ACE021620270}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{0334558F-B46F-5003-B27D-ACE021620270}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A6CB236A-1EF7-522D-9255-3FD9ACD78235}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A6CB236A-1EF7-522D-9255-3FD9ACD78235}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A6CB236A-1EF7-522D-9255-3FD9ACD78235}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A6CB236A-1EF7-522D-9255-3FD9ACD78235}.Release|Any CPU.Build.0 = Release|Any CPU
+		{35BC4364-C573-50AF-9534-EE00055DC759}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{35BC4364-C573-50AF-9534-EE00055DC759}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{35BC4364-C573-50AF-9534-EE00055DC759}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{35BC4364-C573-50AF-9534-EE00055DC759}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A323FD49-FA9C-5983-B255-3FF303852832}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A323FD49-FA9C-5983-B255-3FF303852832}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A323FD49-FA9C-5983-B255-3FF303852832}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A323FD49-FA9C-5983-B255-3FF303852832}.Release|Any CPU.Build.0 = Release|Any CPU
+		{087C2EFE-1419-5484-8E4F-675969CCC072}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{087C2EFE-1419-5484-8E4F-675969CCC072}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{087C2EFE-1419-5484-8E4F-675969CCC072}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{087C2EFE-1419-5484-8E4F-675969CCC072}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3CFAB2EF-802D-5228-B024-3702099E9287}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3CFAB2EF-802D-5228-B024-3702099E9287}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3CFAB2EF-802D-5228-B024-3702099E9287}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3CFAB2EF-802D-5228-B024-3702099E9287}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

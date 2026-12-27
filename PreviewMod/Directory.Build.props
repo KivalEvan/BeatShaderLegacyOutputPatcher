@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <BSMTProjectType>BSIPA</BSMTProjectType>
+    <!-- Use the template manifest task; controlled test runners own staging and packaging. -->
+    <ImportBSMTTargets>false</ImportBSMTTargets>
+    <DisableCopyToGame>true</DisableCopyToGame>
+    <DisableZipRelease>true</DisableZipRelease>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+</Project>

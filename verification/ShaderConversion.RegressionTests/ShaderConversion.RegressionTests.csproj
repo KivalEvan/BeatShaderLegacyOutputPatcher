@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(BackendReferenceDir)' == ''">
+    <ProjectReference Include="../../ShaderConversion/ShaderConversion.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BackendReferenceDir)' != ''">
+    <Reference Include="ShaderConversion"><HintPath>$(BackendReferenceDir)/ShaderConversion.dll</HintPath></Reference>
+    <Reference Include="ShaderConversion.Core"><HintPath>$(BackendReferenceDir)/ShaderConversion.Core.dll</HintPath></Reference>
+    <Reference Include="AssetsTools.NET"><HintPath>$(BackendReferenceDir)/AssetsTools.NET.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>
