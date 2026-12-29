@@ -223,37 +223,9 @@ namespace ShaderConversion
                 });
             }
 
-            void Add(Unity2021PlayerVariant original, UnityProgram program, Unity2021Parameters parameter, byte[] code)
-            {
-                int parameterIndex = programs.Count;
-                byte[] parameterBytes = parameter.Encode();
-                programs.Add(parameterBytes);
-                int programIndex = programs.Count;
-                var envelope = program.Clone();
-                envelope.Dxbc = code;
-                envelope.Keywords = [Spi];
-                programs.Add(envelope.Encode());
-                var record = original.Record.Clone();
-                var keywords = ShaderFields.Array(Field(record, "m_KeywordIndices"));
-                var keyword = new AssetTypeValueField {
-                    TemplateField = keywords.TemplateField.Children[1], Value = new AssetTypeValue(checked((ushort)stereoIndex)),
-                    Children = [],
-                };
-                RequireValid(keyword.TemplateField.ValueType == AssetValueType.UInt16, "Unexpected player keyword element type");
-                ReplaceArray(keywords, [keyword]);
-                SetNumber(Field(record, "m_BlobIndex"), programIndex);
-                SetNumber(Field(record, "m_ShaderRequirements"),
-                    Number(record, "m_ShaderRequirements") | (1L << 11) | (1L << (original.StageName == "progVertex" ? 21 : 10)));
-                var stage = Field(pass, original.StageName);
-                var records = ShaderFields.Array(Items(stage, "m_PlayerSubPrograms")[original.Bucket]);
-                var parameters = ShaderFields.Array(Items(stage, "m_ParameterBlobIndices")[original.Bucket]);
-                var parameterIndexField = original.ParameterReference.Clone();
-                SetNumber(parameterIndexField, parameterIndex);
-                ReplaceArray(records, [.. records.Children, record]);
-                ReplaceArray(parameters, [.. parameters.Children, parameterIndexField]);
-            }
-            Add(vertex, vs, vertexParameters, vsStage.Program);
-            Add(pixel, ps, pixelParameters, pixelBytes);
+            ushort[] selector = [checked((ushort)stereoIndex)];
+            AppendVariant(pass, programs, info, vertex, vertexParameters.Encode(), vsStage.Program, selector);
+            AppendVariant(pass, programs, info, pixel, pixelParameters.Encode(), pixelBytes, selector);
             ShaderProgramLayout.Read(tree, schema.EntrySize, version).Write(programs);
             var checkedOutput = Unity2021ShaderSchema.Inspect(tree);
             RequirePreserved(checkedOutput.Entries.Count == info.Entries.Count + 4
@@ -261,6 +233,39 @@ namespace ShaderConversion
                 && checkedOutput.Entries.Zip(programs, (before, after) => before.SequenceEqual(after)).All(same => same)
                 && checkedOutput.Variants.Count == info.Variants.Count + 2, "Packed fullscreen output lost source records or its proved append");
             return history;
+        }
+
+        private static void AppendVariant(AssetTypeValueField pass, List<byte[]> programs, Unity2021ShaderInspection info,
+            Unity2021PlayerVariant variant, byte[] parameters, byte[] code, ushort[] selector)
+        {
+            int parameterIndex = programs.Count;
+            programs.Add(parameters);
+            int programIndex = programs.Count;
+            var envelope = info.Programs[variant.ProgramIndex].Clone();
+            envelope.Keywords = selector.Select(i => info.KeywordNames[i]).ToArray();
+            envelope.Dxbc = code;
+            programs.Add(envelope.Encode());
+
+            var row = variant.Record.Clone();
+            var keywords = ShaderFields.Array(Field(row, "m_KeywordIndices"));
+            var template = keywords.TemplateField.Children[1];
+            RequireValid(template.ValueType == AssetValueType.UInt16, "Unexpected player keyword element type");
+            var keys = new List<AssetTypeValueField>(selector.Length);
+            foreach (ushort key in selector)
+                keys.Add(new AssetTypeValueField { TemplateField = template, Value = new AssetTypeValue(key), Children = [] });
+            ReplaceArray(keywords, keys);
+            SetNumber(Field(row, "m_BlobIndex"), programIndex);
+            SetNumber(Field(row, "m_ShaderRequirements"), Number(row, "m_ShaderRequirements") | (1L << 11) |
+                (1L << (variant.StageName == "progVertex" ? 21 : 10)));
+            var stage = Field(pass, variant.StageName);
+            var records = ShaderFields.Array(Items(stage, "m_PlayerSubPrograms")[variant.Bucket]);
+            var references = ShaderFields.Array(Items(stage, "m_ParameterBlobIndices")[variant.Bucket]);
+            var reference = variant.ParameterReference.Clone();
+            SetNumber(reference, parameterIndex);
+            records.Children.Add(row);
+            references.Children.Add(reference);
+            ReplaceArray(records, records.Children);
+            ReplaceArray(references, references.Children);
         }
 
         private static byte[] RetainSharedAndMoveArrays(byte[] original, byte[] converted, SourceTexture[] sources)

@@ -446,8 +446,7 @@ namespace ShaderConversion
                         objectSlot = nativeTimeTexture ? nativeTimeTexturePlan.ObjectToWorldBuffer : advancedFresnel || projectionNativeTime || textureColor || textureTransform || fresnel || cameraDirection || debris ? 1 : viewOnlyMatCap || cameraSurface || matCap || surface || rainbowSurface ? 0 : particle ? particlePlan.ObjectToWorldBuffer : additive ? additivePlan.ObjectToWorldBuffer : plan.ObjectToWorldBuffer;
                         frameSlot = nativeTimeTexture ? nativeTimeTexturePlan.ViewProjectionBuffer : advancedFresnel || projectionNativeTime || textureColor || textureTransform || fresnel || cameraDirection || debris ? 2 : viewOnlyMatCap || cameraSurface || matCap || surface || rainbowSurface ? 1 : particle ? particlePlan.ViewProjectionBuffer : additive ? additivePlan.ViewProjectionBuffer : plan.ViewProjectionBuffer;
                         objectBytes = (nativeTimeTexture ? nativeTimeTexturePlan.Buffers : advancedFresnel ? advancedFresnelPlan.Buffers : viewOnlyMatCap ? viewOnlyMatCapPlan.Buffers : cameraSurface ? cameraSurfacePlan.Buffers : projectionNativeTime ? projectionTimePlan.Buffers : matCap ? matCapPlan.Buffers : rainbowSurface ? rainbowPlan.Buffers : textureColor ? textureColorPlan.Buffers : textureTransform ? textureTransformPlan.Buffers : fresnel ? fresnelPlan.Buffers : cameraDirection ? cameraPlan.Buffers : debris ? debrisPlan.Buffers : surface ? surfacePlan.Buffers : particle ? particlePlan.Buffers : additive ? additivePlan.Buffers : plan.Buffers).Single(b => b.Register == objectSlot).Rows * 16;
-                        var edit = new BufferBindingEdit { SourceName = SourceFrame, TargetName = TargetFrame, TargetSize = 1056 };
-                        edit.ParameterOffsets.Add(SourceMatrix, 512); edit.ParameterNames.Add(SourceMatrix, TargetMatrix); edit.ParameterArraySizes.Add(SourceMatrix, 2);
+                        var edit = StereoViewProjectionEdit();
                         if (softParticle || advancedFresnel)
                         { edit.ParameterOffsets.Add("unity_MatrixV", 256); edit.ParameterNames.Add("unity_MatrixV", "unity_StereoMatrixV"); edit.ParameterArraySizes.Add("unity_MatrixV", 2); }
                         edits.Add(edit);
@@ -923,7 +922,14 @@ namespace ShaderConversion
             return new ProgramRetargetingPlan(0, buffers, textures, samplers, new BufferScalarLocation[0], null, new StereoRowMapping[0]);
         }
 
-        private static void RewriteVertexMetadata(AssetTypeValueField record, Func<long, string> name, Func<string, long> index)
+        internal static BufferBindingEdit StereoViewProjectionEdit()
+        {
+            var edit = new BufferBindingEdit { SourceName = SourceFrame, TargetName = TargetFrame, TargetSize = 1056 };
+            edit.ParameterOffsets.Add(SourceMatrix, 512); edit.ParameterNames.Add(SourceMatrix, TargetMatrix); edit.ParameterArraySizes.Add(SourceMatrix, 2);
+            return edit;
+        }
+
+        internal static void RewriteVertexMetadata(AssetTypeValueField record, Func<long, string> name, Func<string, long> index)
         {
             var buffer = Items(record, "m_ConstantBuffers").Single(b => name(Number(b, "m_NameIndex")) == SourceFrame);
             var binding = Items(record, "m_ConstantBufferBindings").Single(b => Number(b, "m_NameIndex") == Number(buffer, "m_NameIndex"));
@@ -933,7 +939,7 @@ namespace ShaderConversion
             SetNumber(Field(matrix, "m_Index"), 512); SetNumber(Field(matrix, "m_ArraySize"), 2);
         }
 
-        private static void AppendKeywords(AssetTypeValueField record, params long[] indices)
+        internal static void AppendKeywords(AssetTypeValueField record, params long[] indices)
         {
             var array = Array(Field(record, "m_GlobalKeywordIndices"));
             Require(array.TemplateField.Children.Count == 2 && array.TemplateField.Children[1].Type == "UInt16"

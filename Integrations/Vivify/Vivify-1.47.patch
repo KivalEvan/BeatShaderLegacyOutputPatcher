@@ -335,7 +335,7 @@
          string[] assetNames = _mainBundle.GetAllAssetNames();
          TMPro.TMP_FontAsset? fallbackFont = null;
  
-+        var cameraTargets = prepareLegacyTargets ? new LegacyCameraTargets() : null;
++        var cameraTargets = prepareLegacyTargets ? new LegacyCameraTargets(LegacyInputs) : null;
          foreach (string name in assetNames)
          {
              Object asset = _mainBundle.LoadAsset(name);
@@ -351,11 +351,15 @@
                      if (textComponent.font != null &&
                          textComponent.fontSharedMaterial != null &&
                          textComponent.font.material != null)
-@@ -181,8 +202,11 @@
+@@ -181,8 +202,15 @@
                  }
              }
  
-+            if (asset is Material material) Packed?.Configure(name, material);
++            if (asset is Material material)
++            {
++                Packed?.Configure(name, material);
++                LegacyInputs?.RegisterDepthReader(name, material);
++            }
              _assets.Add(name, asset);
          }
 +
@@ -363,7 +367,7 @@
  
          /*
           In Version 1.31.0,
-@@ -196,7 +220,50 @@
+@@ -196,7 +224,50 @@
      {
          if (_mainBundle != null)
          {
@@ -1548,14 +1552,15 @@
              return;
          }
  
-+        if (camera.cameraType == CameraType.Game)
++        if (camera.cameraType is CameraType.Game or CameraType.Reflection)
 +            CameraEffectApplier.Instance?.LegacyInputs?.Enqueue(renderer, ref renderingData);
 +
          if (camera.GetComponent<SecondaryCameraController>() != null)
          {
              renderer.EnqueuePass(_capturePass);
-@@ -62,13 +65,13 @@
+@@ -62,13 +65,14 @@
          CameraEffectApplier.Instance?.ApplyToCamera(camera);
++        CameraEffectApplier.Instance?.LegacyInputs?.EnqueueBlitDepth(renderer, ref renderingData, postProcessingController);
  
          renderer.EnqueuePass(_beginPass);
 -        renderer.EnqueuePass(_beforeSkybox);
@@ -1575,7 +1580,7 @@
      }
  
      [HarmonyPostfix]
-@@ -84,7 +87,7 @@
+@@ -84,7 +88,7 @@
          PostProcessingController? postProcessingController = camera.GetComponent<PostProcessingController>();
          if (postProcessingController != null && postProcessingController.enabled)
          {
@@ -1584,7 +1589,7 @@
          }
      }
  }
-@@ -113,7 +116,7 @@
+@@ -113,7 +117,7 @@
              return;
          }
  
@@ -1593,7 +1598,7 @@
          controller.PrepareFrame(cameraData.cameraTargetDescriptor, camera.stereoActiveEye, isXr);
  
          using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>(
-@@ -131,24 +134,30 @@
+@@ -131,24 +135,30 @@
  
      private static void Execute(PassData data, UnsafeGraphContext context)
      {
@@ -1631,7 +1636,7 @@
          requiresIntermediateTexture = true;
      }
  
-@@ -162,7 +171,7 @@
+@@ -162,7 +172,7 @@
              return;
          }
  
@@ -1640,7 +1645,7 @@
          {
              return;
          }
-@@ -175,7 +184,7 @@
+@@ -175,7 +185,7 @@
          }
  
          using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>(
@@ -1649,7 +1654,7 @@
                     out PassData passData))
          {
              builder.UseTexture(color, AccessFlags.ReadWrite);
-@@ -184,14 +193,25 @@
+@@ -184,14 +194,26 @@
              passData.Order = _order;
              passData.Color = color;
              passData.Descriptor = cameraData.cameraTargetDescriptor;
@@ -1659,6 +1664,7 @@
 +            // owner here and never fetch a different map's bank during execution.
 +            var views = passData.IsXr ? CameraEffectApplier.Instance?.LegacyInputs : null;
 +            passData.LegacyViews = views?.UsesViews == true ? views : null;
++            views?.UseBlitDepth(builder, frameData);
              passData.Eye = camera.stereoActiveEye;
 -            passData.CameraData = cameraData;
 -            passData.View0 = cameraData.GetViewMatrix(0);
@@ -1682,7 +1688,7 @@
              for (int i = 0; i < tempCount; i++)
              {
                  passData.Temps[i] = builder.CreateTransientTexture(color);
-@@ -204,30 +224,38 @@
+@@ -204,30 +226,38 @@
  
      private static void Execute(PassData data, UnsafeGraphContext context)
      {
@@ -1728,7 +1734,7 @@
              if (data.IsXr)
              {
                  VivifyBlit.RestoreMatrices(
-@@ -236,7 +264,7 @@
+@@ -236,7 +266,7 @@
                      data.Projection0,
                      data.View1,
                      data.Projection1,
@@ -1737,7 +1743,7 @@
              }
          }
      }
-@@ -245,8 +273,11 @@
+@@ -245,8 +275,11 @@
      {
          public PostProcessingController Controller = null!;
          public PostProcessingOrder Order;
@@ -1750,7 +1756,7 @@
          public RenderTextureDescriptor Descriptor;
          public bool IsXr;
          public UniversalCameraData CameraData = null!;
-@@ -276,7 +307,7 @@
+@@ -276,7 +309,7 @@
              return;
          }
  
@@ -1759,7 +1765,7 @@
          if (!controller.PrepareCapture(cameraData.cameraTargetDescriptor, camera.stereoActiveEye, isXr))
          {
              return;
-@@ -317,24 +348,28 @@
+@@ -317,24 +350,28 @@
              passData.Color = color;
              passData.Depth = depth;
              passData.HasDepth = hasDepth;
@@ -1798,7 +1804,7 @@
          CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
          if (data.IsXr)
          {
-@@ -343,7 +378,7 @@
+@@ -343,7 +380,7 @@
  
          try
          {
@@ -1807,7 +1813,7 @@
          }
          finally
          {
-@@ -355,7 +390,7 @@
+@@ -355,7 +392,7 @@
                      data.Projection0,
                      data.View1,
                      data.Projection1,
@@ -1816,7 +1822,7 @@
              }
          }
      }
-@@ -366,6 +401,7 @@
+@@ -366,6 +403,7 @@
          public TextureHandle Color;
          public TextureHandle Depth;
          public bool HasDepth;
@@ -2015,3 +2021,45 @@
  
          foreach (RendererController maskRenderer in _maskRenderers)
          {
+--- a/Vivify/Controllers/CameraPropertyController.cs
++++ b/Vivify/Controllers/CameraPropertyController.cs
+@@ -1,4 +1,5 @@
+ ﻿using UnityEngine;
++using UnityEngine.Rendering.Universal;
+ using Vivify.Managers;
+ using Vivify.PostProcessing;
+ using Vivify.TrackGameObject;
+@@ -16,6 +17,8 @@
+ {
+     private Camera _camera = null!;
+     private DepthTextureMode _cachedDepthTextureMode;
++    private UniversalAdditionalCameraData? _depthOverride;
++    private CameraOverrideOption _previousDepthOption;
+     private CameraClearFlags _cachedClearFlags;
+     private Color _cachedBackgroundColor;
+ 
+@@ -35,6 +38,24 @@
+     {
+         set
+         {
++            // URP ignores Camera.depthTextureMode when deciding whether to publish camera depth.
++            if ((value.GetValueOrDefault() & UnityEngine.DepthTextureMode.Depth) != 0)
++            {
++                if (_depthOverride == null && _camera.TryGetComponent(out UniversalAdditionalCameraData data) &&
++                    data.requiresDepthOption != CameraOverrideOption.On)
++                {
++                    _depthOverride = data;
++                    _previousDepthOption = data.requiresDepthOption;
++                    data.requiresDepthOption = CameraOverrideOption.On;
++                }
++            }
++            else if (_depthOverride != null)
++            {
++                if (_depthOverride.requiresDepthOption == CameraOverrideOption.On)
++                    _depthOverride.requiresDepthOption = _previousDepthOption;
++                _depthOverride = null;
++            }
++
+             if (value == null)
+             {
+ #if !PRE_V1_37_1

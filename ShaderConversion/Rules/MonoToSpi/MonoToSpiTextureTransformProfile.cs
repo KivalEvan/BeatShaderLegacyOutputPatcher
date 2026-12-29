@@ -41,11 +41,16 @@ namespace ShaderConversion
                     && Number(record, "m_GpuProgramType") == (record == vertices[0] ? 15 : 17),
                     "Unqualified texture-transform selector/model/tier/requirements");
             VertexPlan(vertices[0], name);
-            var fragment = fragments[0]; NoLoose(fragment);
+            RequireFragment(fragments[0], name, "_MainTex");
+        }
+
+        internal static void RequireFragment(AssetTypeValueField fragment, Func<long, string> name, string texture)
+        {
+            NoLoose(fragment);
             Require(Items(fragment, "m_ConstantBuffers").Count == 0 && Items(fragment, "m_ConstantBufferBindings").Count == 0,
                 "Texture-transform fragment cannot declare native values");
             var textures = Items(fragment, "m_TextureParams");
-            Require(textures.Count == 1 && name(Number(textures[0], "m_NameIndex")) == "_MainTex"
+            Require(textures.Count == 1 && name(Number(textures[0], "m_NameIndex")) == texture
                 && Number(textures[0], "m_Index") == 0 && Number(textures[0], "m_SamplerIndex") == 0
                 && Number(textures[0], "m_Dim") == 2 && !Field(textures[0], "m_MultiSampled").AsBool,
                 "Unqualified texture-transform fragment resource");
@@ -54,8 +59,13 @@ namespace ShaderConversion
 
         internal static MonoToSpiTextureTransformPlan VertexPlan(AssetTypeValueField record, Func<long, string> name)
         {
-            NoLoose(record); Require(Items(record, "m_TextureParams").Count == 0, "Texture-transform vertex cannot sample resources");
             RequireChannels(record, true);
+            return VertexBufferPlan(record, name, "_MainTex_ST");
+        }
+
+        internal static MonoToSpiTextureTransformPlan VertexBufferPlan(AssetTypeValueField record, Func<long, string> name, string transform)
+        {
+            NoLoose(record); Require(Items(record, "m_TextureParams").Count == 0, "Texture-transform vertex cannot sample resources");
             var groups = Items(record, "m_ConstantBuffers"); var bindings = Items(record, "m_ConstantBufferBindings");
             var semantics = new[] { "$Globals", "UnityPerDraw", "UnityPerFrame" }; int[] sizes = { 48, 176, 368 };
             Require(groups.Count == 3 && bindings.Count == 3
@@ -66,7 +76,7 @@ namespace ShaderConversion
             for (int slot = 0; slot < groups.Count; slot++)
             {
                 var group = groups[slot]; var bound = bindings.Where(binding => Number(binding, "m_NameIndex") == Number(group, "m_NameIndex")).ToArray();
-                bool matrix = slot != 0; string semantic = slot == 0 ? "_MainTex_ST" : slot == 1 ? "unity_ObjectToWorld" : "unity_MatrixVP";
+                bool matrix = slot != 0; string semantic = slot == 0 ? transform : slot == 1 ? "unity_ObjectToWorld" : "unity_MatrixVP";
                 int offset = slot == 0 ? 32 : slot == 1 ? 0 : 272;
                 var fields = Items(group, matrix ? "m_MatrixParams" : "m_VectorParams");
                 Require(bound.Length == 1 && Number(bound[0], "m_Index") == slot && Number(group, "m_Size") == sizes[slot]

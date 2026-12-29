@@ -13,7 +13,7 @@ Start with the original UnityFS bytes. Pick one row according to what your calle
 | Inspect errors or support the resulting input requirements | `BundleConverter.Convert` or `ConvertAsync` | Requires every Shader to convert by default. The report lists the work still required in the player. |
 | Load only complete, service-free results | `BundleConverter.ConvertForDirectLoad` | Tries a narrow standalone route. Stops at the first non-direct Shader. Partial conversion is an invalid option. |
 | Decide separately which independent Shader reports to accept | `BundleConverter.ConvertIndependentShaders` | Enables partial conversion. Return `null` from `rejectShader` to accept a candidate, or a reason to keep its original bytes. A local dependency closure needs joint admission and is held on this route. |
-| Process shader-free bundles or remove scripts | `BundleUpdater.Update` or `UpdateAsync` | Can pass through a bundle with no Shaders. `StripScripts` defaults to `false`. Diagnostics identify the input, script or shader stage. |
+| Upgrade serialized fields, process shader-free bundles or remove scripts | `BundleUpdater.Update` or `UpdateAsync` | Field upgrades and script removal are opt-in. Set `ConvertShaders = false` to preserve all shader payloads. |
 | Bind live inputs or isolate individual groups in a mod | [Prepare a standalone asset](RENDERING.md#prepare-before-loading) | This entry point runs conversion itself. It can prepare a different native load image and additional object addresses. |
 | Own a chart's fullscreen draws and camera passes | [Prepare stereo rendering](VIVIFY.md) | Pass the original archive and the actual material addresses and pass indices. Retain the returned binding requirements with the prepared bytes. |
 
@@ -40,9 +40,11 @@ The diagram follows the general converter. It requires at least one accepted Sha
 
 [BundleConverter](../ShaderConversion/Bundles/BundleConverter.cs) snapshots the options and input array. `ConvertAsync` performs this copy before it returns the task, then queues the conversion on a worker. Do not mutate the array during the snapshot. The default limits are 256 MiB of source data and 512 MiB of decompressed bundle data. They must be positive. Oversized input is rejected before a second large array is allocated. These limits do not cap total process memory.
 
-If the asset declares a Unity checksum, [check the original bytes](../ShaderConversion/README.md#bundles-with-a-declared-unity-checksum) before making any changes. The original checksum generally cannot validate a rewritten archive.
+If the asset declares a Unity checksum, [check the original bytes](../ShaderConversion/README.md#bundles-with-a-declared-unity-checksum) before making any changes. The converter verifies rewritten objects and preserved data separately. Never pass the source CRC to Unity when loading the converted bytes.
 
-When requested, [BundleUpdater](../ShaderConversion/Bundles/BundleUpdater.cs) strips MonoScript and MonoBehaviour objects and repairs supported references before shader conversion. Script-driven effects are lost. The updater withholds this intermediate output on shader failure. The preservation checks below are relative to the input of the **shader stage**. See [bundle preparation](../ShaderConversion/README.md#bundle-preparation) for the separate mesh-schema API and external reference rules.
+By default [BundleUpdater](../ShaderConversion/Bundles/BundleUpdater.cs) retains scripts. With `StripScripts` it removes MonoScript and MonoBehaviour objects and repairs supported references first. This loses script-driven effects. A later rejection withholds the intermediate output. Preservation checks start from the input after any requested stripping.
+
+`UpgradeSerializedFields` checks retained [text definitions](VIVIFY.md#textmeshpro-fonts) during the same bundle write as shader conversion. It can also run on its own. Use [bundle preparation](../ShaderConversion/README.md#bundle-preparation) for the options, external reference rules and separate mesh-schema API.
 
 ### 2. Resolve original identities
 
@@ -63,6 +65,42 @@ The [standalone dispatcher](../ShaderConversion/Rules/Legacy/LegacyUnlitRule.cs)
 | Direct load | Accepts a complete legacy direct or native URP camera conversion with zero runtime requirements and zero runtime buffer plans. |
 
 MONO here means a shader variant for one view. SPI draws both eyes using instance information. A program that already uses instance IDs for object data must preserve that addressing when it selects an eye. This is why adding a stereo keyword or a pipeline tag by itself cannot establish compatibility.
+
+#### Which passes run
+
+Count the draws required by the consumer. A shader can retain every compiled program while a draw goes missing. The render queue sorts materials. The renderer selects passes separately.
+
+| Consumer | How to verify it |
+| --- | --- |
+| Scene mesh or particle | Check the selected [URP pass tags](https://docs.unity3d.com/6000.3/Documentation/Manual/urp/urp-shaders/urp-shaderlab-pass-tags.html). The [forward adapter](../ShaderConversion/Bundles/BundleConverter.DirectionalLighting.cs) can assign up to three distinct tags to compatible color draws in source order. Untagged passes compete for `SRPDefaultUnlit`. |
+| Fullscreen effect | Follow the [chart's material and pass indices](VIVIFY.md#before-the-level). The host can repeat, omit or reorder draws and bind different textures between them. |
+| Depth, shadow or light pass | Check the responsible renderer event and its inputs. An additive light pass depends on light selection. A shadow caster writes a different target. |
+| Scene-color capture | Compare the [snapshot and its consumer](VIVIFY.md#a-transparent-draw-before-refraction). Earlier draws must be present and later draws excluded at the moment of capture. |
+
+These rules cover specific pass relationships. An arbitrary sequence of compiled passes has no automatic replay guarantee.
+
+An eligible opaque outline keeps both draws in authored order. The [pass rule](../ShaderConversion/Bundles/BundleConverter.OrderedOpaquePair.cs) accepts either order of opposing cull modes on two mesh passes, or a two-sided body followed by a front-culled shell. Both passes must write depth, replace color and leave stencil unchanged. The second draw gets a distinct URP slot. A material queue override keeps its sorting position. A separate shadow caster keeps its original role.
+
+For a [tessellated unlit mesh](../ShaderConversion/Bundles/BundleConverter.TessellatedUnlit.cs) with one pass, the converter checks the actual combinations of stereo, GPU instancing and bloom fog in all five stages. Every stage must have the same complete set. Stereo rendering works without ordinary GPU instancing when no material requests it. A material that enables GPU instancing still needs the matching programs.
+
+A separate case covers an opaque tessellated color pass followed by a shadow caster. The color pass itself must qualify for the optional point-output repair. The converter compares each stage's stereo programs, including their bindings and compiled code. It can remove redundant lighting selectors only if every variant of that stage agrees after selector normalization. It checks the linked stages and camera reads, then appends a native color pass. The original programs and the caster's role remain available. Point output can change the density and placement of generated geometry.
+
+The [mesh pair rule](../ShaderConversion/Bundles/BundleConverter.OrderedOpaquePair.cs) also handles two geometry passes in the transparent queue. URP can select only one of two untagged draws. The converter leaves the first untagged and assigns `UniversalForward` to the second. It retains the authored culling, depth, blend and queue settings.
+
+- For two alpha-blended faces, the unnamed passes must share their vertex, geometry and fragment programs. The stereo repair checks both selectors and the geometry output layer.
+- In a packed player shader, a front-culled shell can write color without writing depth, followed by a back-culled face that writes both. These draws can use different programs. Each draw needs linked vertex, geometry and fragment stages, complete mono and stereo selectors, matching instancing variants when requested and a stereo array-layer output. Only the second pass tag changes. An optional shadow caster stays separate.
+
+A [color and alpha pair](../ShaderConversion/Bundles/BundleConverter.OrderedColorAlphaPair.cs) uses two different URP slots when the first draw supplies color and the second writes only alpha. Both selectors must preserve the authored order, depth test, blend state and material ownership. The second draw can change the result of later composition even if its RGB contribution is zero.
+
+A [geometry pass](../ShaderConversion/Bundles/BundleConverter.StaticGeometry.cs) can use an existing stereo family when the compiler stored equivalent records under several selectors. The rule checks the program bytes, stage metadata and bindings before treating the records as interchangeable. The converted geometry must route each emitted vertex to its eye. A different declaration or shader requirement prevents that reuse.
+
+For [packed point lighting](../ShaderConversion/Bundles/BundleConverter.PackedPoint.cs), the converter checks shader and material state, actual mesh owners, stereo layer output and buffer layouts. The [program proof](../ShaderConversion/Programs/PunctualLightProgram.cs) follows the light coordinates to the radial lookup. An additional read of an intermediate before overwrite rules out that rewrite. The host must opt in to approximate attenuation and provide the punctual draw and light data.
+
+#### Native directional shadow receivers
+
+During stereo preparation a host can opt into [native main-light shadows](VIVIFY.md#native-directional-shadows). The [DXBC adapter](../ShaderConversion.Core/Conversion/D3D11CurrentUrpForwardAdapter.MainLightReceiver.cs) follows the original screen-shadow read, fade and attenuation. It verifies that the vertex and fragment programs agree on world position, perspective interpolation and the eye used for projection. It rejects shared samplers and intermediate values that escape the recognized calculation.
+
+For compatible meshes, the new variant transforms the fragment's world position into the shadow atlas, makes a comparison sample and applies URP strength and distance fade. The original programs stay in the bundle. The converter publishes the new selector family only after all required pairs pass. If one material has a renderer with shadow reception disabled, the shared shader keeps its ordinary lighting path.
 
 #### Native camera and frame inputs
 
@@ -85,7 +123,7 @@ For an eligible expanded preparation, up to two shader tables can be compressed 
 The converter compares the output with the captured source before exposing it to the caller.
 
 - Member order, names, flags and resource payloads must match.
-- Serialized versions, platform, endianness, type trees, external references and ordered object identities must survive.
+- Serialized versions, platform, endianness, external references and ordered object identities must survive. Type trees must match the originals except for the exact staged field renames.
 - Unchanged objects and every held Shader must have byte-identical payloads.
 - Each rewritten program table must match the staged result and retain its original prefix. Player and mixed-backend routes also check the relevant source layout and untouched backends.
 

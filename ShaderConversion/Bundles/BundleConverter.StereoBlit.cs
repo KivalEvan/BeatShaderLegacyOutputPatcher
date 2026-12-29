@@ -84,6 +84,36 @@ namespace ShaderConversion
             bool repairStaticEyes = false, CancellationToken token = default,
             bool deferOpaqueReaders = false, uint? expectedContentCrc32 = null, bool sharedViewport = false,
             IReadOnlyCollection<string> approvedPackedHistories = null)
+            => PrepareStereoRenderingWithRepairs(source, draws, shadowProfile, availableInputs, programRepairs,
+                repairStaticEyes, token, deferOpaqueReaders, expectedContentCrc32, sharedViewport, approvedPackedHistories, null);
+
+        /// <summary>Additionally request a verified transparent prefix for the native opaque copy.
+        /// Check DrawBeforeOpaqueCopy before installing the corresponding stock draw pass.</summary>
+        public static StereoBlitResult PrepareStereoRenderingWithRepairs(byte[] source, IReadOnlyList<StereoBlit> draws,
+            MissingAuxiliaryShadowProfile shadowProfile, StereoRenderingInputs availableInputs, StereoProgramRepairs programRepairs,
+            bool repairStaticEyes, CancellationToken token, bool deferOpaqueReaders, uint? expectedContentCrc32,
+            bool sharedViewport, IReadOnlyCollection<string> approvedPackedHistories, OpaqueColorPrefix prefix)
+            => PrepareStereoRenderingWithRepairs(source, draws, shadowProfile, availableInputs, programRepairs,
+                repairStaticEyes, token, deferOpaqueReaders, expectedContentCrc32, sharedViewport, approvedPackedHistories, prefix, null);
+
+        /// <summary>Keep independently owned foreground meshes out of a deferred scene-color copy.
+        /// The host supplies prefab addresses and guarantees their opaque material state and
+        /// foreground role throughout use. No foreground ordering is assumed by default.</summary>
+        public static StereoBlitResult PrepareStereoRenderingWithRepairs(byte[] source, IReadOnlyList<StereoBlit> draws,
+            MissingAuxiliaryShadowProfile shadowProfile, StereoRenderingInputs availableInputs, StereoProgramRepairs programRepairs,
+            bool repairStaticEyes, CancellationToken token, bool deferOpaqueReaders, uint? expectedContentCrc32,
+            bool sharedViewport, IReadOnlyCollection<string> approvedPackedHistories, OpaqueColorPrefix prefix,
+            IReadOnlyCollection<string> foregroundPrefabs)
+            => PrepareStereoRenderingWithRepairs(source, draws, shadowProfile, availableInputs, programRepairs,
+                repairStaticEyes, token, deferOpaqueReaders, expectedContentCrc32, sharedViewport, approvedPackedHistories,
+                prefix, foregroundPrefabs, default);
+
+        /// <summary>Also apply the scene compatibility options certified by the caller.</summary>
+        public static StereoBlitResult PrepareStereoRenderingWithRepairs(byte[] source, IReadOnlyList<StereoBlit> draws,
+            MissingAuxiliaryShadowProfile shadowProfile, StereoRenderingInputs availableInputs, StereoProgramRepairs programRepairs,
+            bool repairStaticEyes, CancellationToken token, bool deferOpaqueReaders, uint? expectedContentCrc32,
+            bool sharedViewport, IReadOnlyCollection<string> approvedPackedHistories, OpaqueColorPrefix prefix,
+            IReadOnlyCollection<string> foregroundPrefabs, StereoSceneCompatibility sceneCompatibility)
         {
             const StereoProgramRepairs allowed = StereoProgramRepairs.LayerParity |
                 StereoProgramRepairs.CameraArrayBounds | StereoProgramRepairs.PointTopology | StereoProgramRepairs.PreferPhysicalCameraEye |
@@ -92,14 +122,25 @@ namespace ShaderConversion
                 StereoProgramRepairs.DisableUnprovidedLightVolumes | StereoProgramRepairs.UrpEnvironmentColor |
                 StereoProgramRepairs.DirectionalVertexLighting | StereoProgramRepairs.InactiveSoftParticles |
                 StereoProgramRepairs.MissingDefaultScriptAssembly | StereoProgramRepairs.SpriteDestinationBlend |
-                StereoProgramRepairs.LegacyTextMeshProMaterial | StereoProgramRepairs.NativeParticlePasses;
+                StereoProgramRepairs.LegacyTextMeshProMaterial | StereoProgramRepairs.NativeParticlePasses |
+                StereoProgramRepairs.SingleDirectionalVertexBillboard | StereoProgramRepairs.NativeMonoDirectionalMeshes |
+                StereoProgramRepairs.PreserveNativeMeshGlobals | StereoProgramRepairs.ZeroFadeShadowFallback |
+                StereoProgramRepairs.BillboardVertexLighting | StereoProgramRepairs.UnshadowedMeshForwardFallback |
+                StereoProgramRepairs.NativeTessellatedUnlit | StereoProgramRepairs.OrderedLightRecordCamera |
+                StereoProgramRepairs.SharedFragmentLights | StereoProgramRepairs.LegacyTextScale |
+                StereoProgramRepairs.NativeMainLightShadows | StereoProgramRepairs.PerObjectFragmentLights |
+                StereoProgramRepairs.UnpackedTextMapping | StereoProgramRepairs.NonEmissiveText |
+                StereoProgramRepairs.PerObjectBillboardLights;
             if ((programRepairs & (StereoProgramRepairs.PreferPhysicalCameraEye | StereoProgramRepairs.CameraArrayBounds))
                 == StereoProgramRepairs.PreferPhysicalCameraEye)
                 throw new ArgumentException("Physical camera lookup requires the bounded fallback", nameof(programRepairs));
             if ((programRepairs & ~allowed) != 0) throw new ArgumentOutOfRangeException(nameof(programRepairs));
             const StereoRenderingInputs known = StereoRenderingInputs.FullscreenCamera |
                 StereoRenderingInputs.DirectionalLighting | StereoRenderingInputs.PunctualLighting | StereoRenderingInputs.NativeBloomFog |
-                StereoRenderingInputs.NativeTransparentDepth;
+                StereoRenderingInputs.NativeTransparentDepth | StereoRenderingInputs.OpaqueDepthPrepass |
+                StereoRenderingInputs.ProjectedSpotCookie | StereoRenderingInputs.LayeredSceneColor |
+                StereoRenderingInputs.OffscreenLighting | StereoRenderingInputs.OffscreenSelfSampling |
+                StereoRenderingInputs.FullscreenOpaqueDepth | StereoRenderingInputs.ReflectionLighting;
             if ((availableInputs & (StereoRenderingInputs.PunctualLighting | StereoRenderingInputs.DirectionalLighting))
                 == StereoRenderingInputs.PunctualLighting)
                 throw new ArgumentException("Punctual passes require the directional base path", nameof(availableInputs));
@@ -112,14 +153,15 @@ namespace ShaderConversion
                     throw new ArgumentException("Invalid approved history binding", nameof(approvedPackedHistories));
             }
             return PrepareStereo(source, draws, true, repairStaticEyes, deferOpaqueReaders, token,
-                expectedContentCrc32, sharedViewport, shadowProfile, histories, availableInputs, programRepairs);
+                expectedContentCrc32, sharedViewport, shadowProfile, histories, availableInputs, programRepairs, prefix, foregroundPrefabs, sceneCompatibility);
         }
 
         private static StereoBlitResult PrepareStereo(byte[] source, IReadOnlyList<StereoBlit> draws,
             bool prepareSceneColor, bool repairStaticEyes, bool deferOpaqueReaders, CancellationToken token,
             uint? expectedContentCrc32 = null, bool sharedViewport = false, MissingAuxiliaryShadowProfile shadowProfile = null,
             ISet<string> approvedPackedHistories = null, StereoRenderingInputs availableInputs = StereoRenderingInputs.None,
-            StereoProgramRepairs programRepairs = StereoProgramRepairs.None)
+            StereoProgramRepairs programRepairs = StereoProgramRepairs.None, OpaqueColorPrefix prefix = null,
+            IReadOnlyCollection<string> foregroundPrefabs = null, StereoSceneCompatibility sceneCompatibility = default)
         {
             if (source == null) throw new ArgumentNullException(nameof(source));
             if (draws == null) throw new ArgumentNullException(nameof(draws));
@@ -157,17 +199,25 @@ namespace ShaderConversion
                 bool unlit = (programRepairs & StereoProgramRepairs.UnlitForwardBase) != 0;
                 var directional = lit || unlit ? new DirectionalLightingPlan(lit, unlit, sharedViewport, repairStaticEyes, programRepairs,
                     (availableInputs & StereoRenderingInputs.NativeBloomFog) != 0,
-                    (availableInputs & StereoRenderingInputs.NativeTransparentDepth) != 0) : null;
-                if ((availableInputs & StereoRenderingInputs.PunctualLighting) != 0)
-                    directional.ReadLightKinds(manager, assets, token);
+                    (availableInputs & StereoRenderingInputs.NativeTransparentDepth) != 0,
+                    (availableInputs & StereoRenderingInputs.OpaqueDepthPrepass) != 0) : null;
+                directional?.ReadLightKinds(manager, assets, token, availableInputs);
                 // Reuse only program-intrinsic intervals across shader owners. A
                 // new request cannot inherit another bundle's declarations or masks.
                 using var addressFacts = directional?.NativeVariants == true ? Core.DxbcAddressRequestScope.Begin() : null;
                 var captures = prepareSceneColor ? new SceneColorPlan(repairStaticEyes, sharedViewport)
-                    { ShadowProfile = shadowProfile, Directional = directional, Repairs = programRepairs &
+                    { Prefix = prefix, ShadowProfile = shadowProfile, Directional = directional, ForegroundPrefabs = foregroundPrefabs,
+                      CheckTrailQueue = directional?.NativeVariants == true && unlit &&
+                          (programRepairs & StereoProgramRepairs.NativeParticlePasses) != 0,
+                      AllowBlitDepth = sharedViewport && draws.Count != 0 && (availableInputs & StereoRenderingInputs.FullscreenOpaqueDepth) != 0,
+                      DiscoverLayers = prefix == null && sharedViewport && (availableInputs & StereoRenderingInputs.LayeredSceneColor) != 0,
+                      TextScale = (programRepairs & StereoProgramRepairs.LegacyTextScale) != 0 ? new TextScalePlan(programRepairs) : null,
+                      Repairs = programRepairs &
                         (StereoProgramRepairs.LayerParity | StereoProgramRepairs.CameraArrayBounds |
                          StereoProgramRepairs.PreferPhysicalCameraEye | StereoProgramRepairs.PointTopology) } : null;
                 SortedDictionary<long, SortedDictionary<int, List<int>>> groups;
+                var records = (programRepairs & StereoProgramRepairs.OrderedLightRecordCamera) != 0
+                    ? OrderedLightRecords.TryFind(manager, assets, member, token) : null;
                 try
                 {
                     captures?.Read(manager, assets, member, token);
@@ -176,7 +226,8 @@ namespace ShaderConversion
                         result.InputBlocker = "Source already owns a requested private binding. Prepare from original bytes.";
                         return result;
                     }
-                    groups = BlitOwners(manager, assets, member, draws, result.Status, captures, token);
+                    groups = BlitOwners(manager, assets, member, draws, result.Status, captures, records,
+                        sceneCompatibility, availableInputs, token);
                     captures?.Apply(manager, assets, member, result, deferOpaqueReaders, token);
                 }
                 catch (UnsupportedShaderException e) when (prepareSceneColor)
@@ -188,24 +239,37 @@ namespace ShaderConversion
                     || result.PointTopologyPrograms != 0 || result.BoundedCameraPrograms != 0 || result.LayerParityPrograms != 0;
                 void CommitObject(AssetFileInfo info, AssetTypeValueField value)
                 {
+                    if (captures?.Prefix != null) captures.RecordPrefixShader(info.PathId, value);
                     var bytes = value.WriteToByteArray(member.Endianness);
                     info.SetNewData(bytes);
                     member.Objects[info.PathId].Payload = BundleScriptStripper.ObjectSpan.FromBytes(bytes);
                     changed = true;
                 }
+                captures?.ApplyTrailQueue(file, result, CommitObject);
+                directional?.IsolateEmissiveParticleOwners(manager, assets, member, source, CommitObject, token);
+                directional?.ValidatePackedUnshadowedScene(manager, assets, token);
                 result.DirectionalLighting = directional?.Apply(file, member, CommitObject, token);
+                directional?.PublishFeedbackTargets(result);
                 result.RepairedEyeShaders += directional?.RepairedEyeShaders ?? 0;
                 result.UnlitForwardPasses = directional?.UnlitPasses ?? 0;
                 result.PreservedGlobalPasses = directional?.NativeGlobalPasses ?? 0;
                 result.NativeBloomFogPasses = directional?.NativeBloomPasses ?? 0;
+                result.NativeMainLightShadowPasses = directional?.NativeMainLightShadowPasses ?? 0;
                 if (directional?.RequiresNativeDepth == true) result.RequiredInputs |= StereoRenderingInputs.NativeTransparentDepth;
+                if (directional?.RequiresOpaqueDepth == true) result.RequiredInputs |= StereoRenderingInputs.OpaqueDepthPrepass;
                 if (result.NativeBloomFogPasses != 0) result.RequiredInputs |= StereoRenderingInputs.NativeBloomFog;
                 if (result.DirectionalLighting != null)
                 {
                     result.RequiredInputs |= StereoRenderingInputs.DirectionalLighting;
+                    if (directional.RequiresOffscreenLighting) result.RequiredInputs |= StereoRenderingInputs.OffscreenLighting;
+                    result.ReflectionLightingLayers = directional.ReflectionLightingLayers;
+                    if (result.ReflectionLightingLayers != 0) result.RequiredInputs |= StereoRenderingInputs.ReflectionLighting;
                     if (result.DirectionalLighting.PointShaders + result.DirectionalLighting.SpotShaders != 0)
                         result.RequiredInputs |= StereoRenderingInputs.PunctualLighting;
+                    if (directional.RequiresProjectedSpot)
+                        result.RequiredInputs |= StereoRenderingInputs.ProjectedSpotCookie;
                 }
+                SortedSet<string> depthMaterials = null;
                 foreach (var group in groups)
                 {
                     token.ThrowIfCancellationRequested();
@@ -272,21 +336,35 @@ namespace ShaderConversion
                             var entry = draws[draw.Value[0]];
                             if ((uint)entry.Pass >= (uint)passes.Count) continue;
                             int mark = programs.Count;
-                            var copy = passes[entry.Pass].Clone();
+                            var pass = passes[entry.Pass];
+                            var copy = pass.Clone();
                             StereoBlitStatus outcome;
-                            try { outcome = StereoBlitRule.Append(copy, entry.Source, properties, programs, repairStaticEyes: repairStaticEyes); }
-                            catch (UnsupportedShaderException)
+                            bool depth = entry.UseOpaqueDepth && captures?.BlitDepthReaders?.Contains(group.Key) == true &&
+                                passes.Count == 1 && !properties.Keys.Any(StereoBlitResult.IsNativeTransparentDepthInput) &&
+                                !ShaderSerializationSchema.NonModifiableTextures(shader).Any(t => StereoBlitResult.IsNativeTransparentDepthInput(Text(t, "first")));
+                            if (depth && DirectionalLightingPlan.TryBindBlitDepth(copy, entry.Source, programs))
                             {
-                                programs.RemoveRange(mark, programs.Count - mark);
-                                continue;
+                                required |= StereoRenderingInputs.FullscreenOpaqueDepth;
+                                outcome = StereoBlitStatus.PreservedStereoSelectors;
                             }
-                            if (outcome == StereoBlitStatus.Added) passes[entry.Pass] = copy;
-                            else if (programs.Count > mark)
+                            else
                             {
-                                aligned++;
+                                // An otherwise shared shader has permission for this private alias only.
+                                if (result.Status[draw.Value[0]] == StereoBlitStatus.Shared) continue;
+                                if (depth) copy = pass.Clone();
+                                try { outcome = StereoBlitRule.Append(copy, entry.Source, properties, programs, repairStaticEyes: repairStaticEyes); }
+                                catch (UnsupportedShaderException)
+                                {
+                                    programs.RemoveRange(mark, programs.Count - mark);
+                                    continue;
+                                }
+                                if (outcome != StereoBlitStatus.Added && programs.Count > mark) aligned++;
+                            }
+                            if (outcome == StereoBlitStatus.Added || programs.Count > mark)
+                            {
                                 passes[entry.Pass] = copy;
-                                // A failed camera alias can leave partial changes on its private pass.
-                                if (cameraAvailable) copy = copy.Clone();
+                                // Keep successful changes independent of a failed camera alias.
+                                if (cameraAvailable && outcome != StereoBlitStatus.Added) copy = copy.Clone();
                             }
                             if (cameraAvailable && outcome != StereoBlitStatus.Added
                                 && StereoBlitRule.TryBindSceneCamera(copy, programs))
@@ -305,6 +383,9 @@ namespace ShaderConversion
                         CommitObject(info, shader);
                         result.AlignedFullscreenLayers += aligned;
                         result.RequiredInputs |= required;
+                        if ((required & StereoRenderingInputs.FullscreenOpaqueDepth) != 0)
+                            foreach (int request in group.Value[0])
+                                (depthMaterials ??= new SortedSet<string>(StringComparer.Ordinal)).Add(draws[request].Material);
                     }
                     catch (UnsupportedShaderException)
                     {
@@ -312,9 +393,26 @@ namespace ShaderConversion
                             foreach (int request in draw.Value) result.Status[request] = StereoBlitStatus.Unsupported;
                     }
                 }
-                if ((programRepairs & StereoProgramRepairs.LegacyTextMeshProMaterial) != 0)
-                    result.RemappedFontMaterialTypes = RemapFontMaterialTypes(manager, assets, member, token);
-                if (!changed && result.RemappedFontMaterialTypes == 0) return result;
+                if (depthMaterials != null) result.FullscreenDepthMaterials = depthMaterials.ToArray();
+                if (records != null) result.OrderedLightRecordEmitters = records.TryApply(source, CommitObject, sceneCompatibility.LightRecords);
+                if (captures?.TextScale != null)
+                {
+                    result.RetargetedTextShaders = captures.TextScale.Apply(manager, assets, member, CommitObject, token);
+                    result.NonEmissiveTextShaders = captures.TextScale.NonEmissiveShaders;
+                }
+                if (captures?.Prefix != null)
+                    result.DrawBeforeOpaqueCopy = captures.TryPreparePrefix(manager, assets, member, result, source, CommitObject);
+                if (result.DrawBeforeOpaqueCopy && captures.DiscoverLayers)
+                    result.RequiredInputs |= StereoRenderingInputs.LayeredSceneColor;
+                if (sceneCompatibility.UpgradeSerializedFields || (programRepairs & StereoProgramRepairs.LegacyTextMeshProMaterial) != 0)
+                {
+                    result.RemappedSerializedFields = UpgradeSerializedFields(manager, assets, member, token,
+                        fontOnly: !sceneCompatibility.UpgradeSerializedFields, out int fontMaterials);
+                    result.RemappedFontMaterialTypes = fontMaterials;
+                }
+                if (sceneCompatibility.SourceLayer != sceneCompatibility.DestinationLayer)
+                    result.RemappedLayerObjects = TryRemapDedicatedCameraLayer(sceneCompatibility, manager, assets, member, CommitObject, token);
+                if (!changed && result.RemappedSerializedFields == 0) return result;
                 var scratch = new byte[StreamBufferSizeBytes];
                 foreach (var info in file.AssetInfos)
                 {
@@ -339,18 +437,40 @@ namespace ShaderConversion
         // Group repeated event requests by the serialized owner, never by shader display name.
         private static SortedDictionary<long, SortedDictionary<int, List<int>>> BlitOwners(AssetsManager manager,
             AssetsFileInstance assets, MemberSnapshot member, IReadOnlyList<StereoBlit> draws,
-            StereoBlitStatus[] status, SceneColorPlan captures, CancellationToken token)
+            StereoBlitStatus[] status, SceneColorPlan captures, OrderedLightRecords records,
+            StereoSceneCompatibility scene, StereoRenderingInputs inputs, CancellationToken token)
         {
             var addresses = new Dictionary<string, long>(StringComparer.Ordinal);
             var file = assets.file;
-            foreach (var root in file.GetAssetsOfType(AssetClassID.AssetBundle))
-                foreach (var pair in Items(manager.GetBaseField(assets, root), "m_Container"))
+            var roots = file.GetAssetsOfType(AssetClassID.AssetBundle);
+            AssetTypeValueField archive = null;
+            foreach (var root in roots)
+            {
+                archive = manager.GetBaseField(assets, root);
+                foreach (var pair in Items(archive, "m_Container"))
                 {
                     string address = Text(pair, "first");
                     var pointer = Field(Field(pair, "second"), "asset");
+                    if (records != null && Number(pointer, "m_FileID") == 0)
+                        records.ObserveExternalOwner(Number(pointer, "m_PathID"));
                     addresses[address] = !addresses.ContainsKey(address) && Number(pointer, "m_FileID") == 0 ?
                         Number(pointer, "m_PathID") : 0;
                 }
+            }
+            if (captures?.DiscoverLayers == true && roots.Count == 1)
+                captures.FindLayers(manager, assets, member, archive, addresses, token);
+            if (captures?.ForegroundPrefabs?.Count > 0 && !captures.Empty && roots.Count == 1)
+                captures.FindForeground(member, archive, addresses, token);
+            captures?.ResolvePrefix(addresses, draws);
+            var directional = captures?.Directional;
+            if ((inputs & StereoRenderingInputs.OffscreenSelfSampling) != 0 && roots.Count == 1)
+                directional?.FindFeedbackTargets(manager, assets, addresses, scene.FeedbackWriter, token);
+            var skyboxAddresses = scene.SkyboxMaterials;
+            HashSet<long> skyboxMaterials = null;
+            if (directional != null && skyboxAddresses != null)
+                foreach (string address in skyboxAddresses)
+                    if (!string.IsNullOrEmpty(address) && addresses.TryGetValue(address, out long materialId) && materialId != 0)
+                        (skyboxMaterials ??= new HashSet<long>()).Add(materialId);
             var materials = new Dictionary<long, long>();
             var shared = new HashSet<long>();
             var ownerCounts = new Dictionary<long, int>();
@@ -359,14 +479,26 @@ namespace ShaderConversion
             {
                 token.ThrowIfCancellationRequested();
                 var material = manager.GetBaseField(assets, info);
+                captures?.Directional?.ObserveMonoMeshMaterial(material);
+                captures?.RecordForegroundMaterial(info.PathId, material);
                 var shader = Field(material, "m_Shader");
                 long id = Number(shader, "m_PathID");
+                if (captures?.CheckTrailQueue == true)
+                {
+                    captures.ObserveTrailMaterial(Number(shader, "m_FileID") == 0 ? id : 0, info.PathId, material);
+                    if (captures.TracksTrail(info.PathId) && (roots.Count != 1 || addresses.ContainsValue(info.PathId)))
+                        captures.CheckTrailQueue = false;
+                }
                 if (Number(shader, "m_FileID") != 0 || id == 0 ||
                     !member.Objects.TryGetValue(id, out var asset) || asset.Type != (int)AssetClassID.Shader) continue;
                 ownerCounts.TryGetValue(id, out int ownerCount);
                 ownerCounts[id] = ownerCount + 1;
                 materials.Add(info.PathId, id);
-                captures?.RecordOwner(id, info.PathId, material);
+                if (captures?.BlitDepthReaders?.Contains(id) == true &&
+                    (skyboxMaterials?.Contains(info.PathId) == true || !DirectionalLightingPlan.IsOpaqueDepthMaterial(material)))
+                    captures.BlitDepthReaders.Remove(id);
+                captures?.RecordOwner(id, info.PathId, material, skyboxMaterials?.Contains(info.PathId) == true);
+                directional?.RecordEmissiveMaterial(info, material, id);
             }
             var groups = new SortedDictionary<long, SortedDictionary<int, List<int>>>();
             for (int i = 0; i < draws.Count; i++)
@@ -375,6 +507,7 @@ namespace ShaderConversion
                 if (string.IsNullOrEmpty(draw.Material) || string.IsNullOrEmpty(draw.Source) || draw.Pass < 0)
                     throw new ArgumentException("Invalid blit request", nameof(draws));
                 if (!addresses.TryGetValue(draw.Material, out long id) || id == 0 || !materials.TryGetValue(id, out long shader)) continue;
+                directional?.ExcludeEmissiveShader(shader);
                 Require(captures == null || !captures.Contains(shader), "An indexed draw references a capture shader");
                 captures?.ExcludeFullscreen(shader);
                 if (!groups.TryGetValue(shader, out var passes))
@@ -384,7 +517,7 @@ namespace ShaderConversion
                 {
                     var first = draws[list[0]];
                     if (first.Source != draw.Source || first.BindPackedArrayAliases != draw.BindPackedArrayAliases
-                        || first.PackedHistory != draw.PackedHistory) shared.Add(shader);
+                        || first.PackedHistory != draw.PackedHistory || first.UseOpaqueDepth != draw.UseOpaqueDepth) shared.Add(shader);
                 }
                 list.Add(i);
                 if (ownerCounts[shader] > 1)
@@ -393,49 +526,76 @@ namespace ShaderConversion
                     owned.Add(id);
                 }
             }
-            // Keep the old single-owner contract unless all serialized material owners explicitly opt into the packed route.
+            // A shared shader needs every serialized owner to opt into the same supported route.
             foreach (var pair in requestedOwners)
             {
                 long shader = pair.Key;
                 if (pair.Value.Count != ownerCounts[shader]
-                    || groups[shader].Values.Any(list => !draws[list[0]].BindPackedArrayAliases)
-                    || !ShaderSerializationSchema.TryRead(manager.GetBaseField(assets, file.GetAssetInfo(shader)), out var schema)
-                    || !schema.IsPlayer) shared.Add(shader);
+                    || !ShaderSerializationSchema.TryRead(manager.GetBaseField(assets, file.GetAssetInfo(shader)), out var schema))
+                    shared.Add(shader);
+                else if (schema.IsPlayer)
+                {
+                    if (groups[shader].Values.Any(list => !draws[list[0]].BindPackedArrayAliases)) shared.Add(shader);
+                }
+                else
+                {
+                    // Only the private depth binding can cross an otherwise shared
+                    // legacy group. Every serialized owner must request the same pass.
+                    if (captures?.BlitDepthReaders?.Contains(shader) != true || groups[shader].Count != 1 ||
+                        !groups[shader].TryGetValue(0, out var owned) || !draws[owned[0]].UseOpaqueDepth) shared.Add(shader);
+                    else foreach (int request in owned) status[request] = StereoBlitStatus.Shared;
+                }
             }
-            // A projector, font, render texture or user-defined owner can hold a material
-            // outside Renderer.m_Materials. Inspect the pointer types, not field names.
-            static bool MayReference(AssetTypeTemplateField field)
-            {
-                if (field.Type.StartsWith("PPtr<", StringComparison.Ordinal))
-                    return field.Type == "PPtr<Material>" || field.Type == "PPtr<Shader>" || field.Type == "PPtr<Object>" ||
-                        field.Type.StartsWith("PPtr<$", StringComparison.Ordinal);
-                foreach (var child in field.Children)
-                    if (MayReference(child)) return true;
-                return false;
-            }
+            var textScale = captures?.TextScale;
+            HashSet<int> fontReaders = null;
+            bool? unbakedMeshes = null;
             var templates = new Dictionary<int, AssetTypeTemplateField>();
-            var directional = captures?.Directional;
             foreach (var info in file.AssetInfos)
             {
                 token.ThrowIfCancellationRequested();
-                if (groups.Count == 0 && (captures == null || captures.Empty && directional?.HasCandidates != true)) break;
+                if (records == null && groups.Count == 0 && (captures == null || captures.Empty &&
+                    captures.TextScale?.HasMaterials != true &&
+                    directional?.HasCandidates != true && directional?.HasEmissiveMaterials != true)) break;
                 var type = (AssetClassID)member.Objects[info.PathId].Type;
                 if (type == AssetClassID.AssetBundle) continue;
+                if (type is AssetClassID.Camera or AssetClassID.RenderTexture or AssetClassID.ReflectionProbe)
+                    captures?.TextScale?.KeepAlpha();
                 if (!templates.TryGetValue(info.TypeIdOrIndex, out var template))
                 {
                     template = new AssetTypeTemplateField();
                     template.FromTypeTree(file.Metadata.TypeTreeTypes[info.TypeIdOrIndex]);
-                    if (!MayReference(template)) template = null;
+                    if (!MayReference(template, false))
+                    {
+                        if (textScale?.CheckFontDefaults == true && MayReference(template, true))
+                            (fontReaders ??= new HashSet<int>()).Add(info.TypeIdOrIndex);
+                        else template = null;
+                    }
                     templates.Add(info.TypeIdOrIndex, template);
                 }
                 if (template == null) continue;
+                bool collect = textScale?.CheckFontDefaults == true;
+                if (fontReaders?.Contains(info.TypeIdOrIndex) == true)
+                {
+                    if (collect) textScale.CheckFontReader(template, member, info.PathId, file.Metadata.Externals.Count, token);
+                    continue;
+                }
                 bool? eligibleOwner = null;
+                uint? meshLayer = null;
+                bool onlyMeshBindings = true;
                 SecondaryOwner? secondary = null;
-                AssetTypeValueField collection = null;
+                AssetTypeValueField collection = null, rendererData = null;
                 BundleScriptStripper.Scan(template, member.Objects[info.PathId].Payload, member.Endianness,
                     file.Metadata.Externals.Count, token, (external, id, offset, field, pointerType) =>
                     {
+                        if (collect)
+                            textScale.ObserveLink(member, type, info.PathId, field, external, id);
                         if (external != 0 || id == 0) return;
+                        if (directional?.TracksEmissiveMaterial(id) == true)
+                        {
+                            AssetTypeValueField particle = type == AssetClassID.ParticleSystemRenderer && pointerType == "Material"
+                                ? rendererData ??= manager.GetBaseField(assets, info) : null;
+                            directional.RecordEmissiveReference(id, info.PathId, field, particle);
+                        }
                         if (directional != null && !(type == AssetClassID.Material && field == "/m_Shader" &&
                             materials.TryGetValue(info.PathId, out long materialShader) && materialShader == id))
                         {
@@ -450,14 +610,71 @@ namespace ShaderConversion
                                 "Capture shader has an additional non-material owner");
                         if (materials.TryGetValue(id, out long shader))
                         {
+                            if (type is AssetClassID.MonoBehaviour or AssetClassID.AnimationClip)
+                                records?.ObserveExternalOwner(id);
                             shared.Add(shader);
+                            textScale?.Observe(manager, assets, info, type, id, field);
+                            if (captures?.IsForegroundMaterial(id) == true)
+                                captures.ObserveForegroundOwner(type, id, pointerType, field, info.PathId,
+                                    type == AssetClassID.MeshRenderer ? rendererData ??= manager.GetBaseField(assets, info) : null);
+                            if (captures?.Prefix != null && captures.PrefixOwner(id))
+                                captures.ObservePrefixOwner(id, type, pointerType, field, info);
+                            if (captures?.TracksTrail(id) == true)
+                                captures.RecordTrailOwner(type == AssetClassID.ParticleSystemRenderer && pointerType == "Material" &&
+                                    field == "/m_Materials/Array/1" && (eligibleOwner ??= HasMaterialArray(template))
+                                        ? rendererData ??= manager.GetBaseField(assets, info) : null);
                             captures?.RecordMaterialReference(shader);
                             if (directional != null)
                             {
                                 bool slot = pointerType == "Material" && IsArrayEntry(field, "/m_Materials/Array/");
-                                if (type == AssetClassID.MeshRenderer || type == AssetClassID.SkinnedMeshRenderer)
+                                if (directional.CheckShadowOwners(shader))
+                                    directional.RecordShadowOwner(shader, id, slot &&
+                                        type is AssetClassID.MeshRenderer or AssetClassID.SkinnedMeshRenderer &&
+                                        (eligibleOwner ??= HasMaterialArray(template))
+                                            ? rendererData ??= manager.GetBaseField(assets, info) : null);
+                                if (directional.NeedsUnbakedMesh(shader))
                                 {
-                                    if (slot && (eligibleOwner ??= HasMaterialArray(template))) directional.RecordRenderer(shader);
+                                    if (slot && type is AssetClassID.MeshRenderer or AssetClassID.SkinnedMeshRenderer or AssetClassID.ParticleSystemRenderer &&
+                                        (eligibleOwner ??= HasMaterialArray(template)))
+                                        directional.RecordUnbakedMeshOwner(shader, type, rendererData ??= manager.GetBaseField(assets, info), field);
+                                    else if (type == AssetClassID.AnimationClip && pointerType == "Object" &&
+                                        IsArrayEntry(field, "/m_ClipBindingConstant/pptrCurveMapping/Array/") &&
+                                        (eligibleOwner ??= HasOnlyRendererMaterialCurves(manager.GetBaseField(assets, info), materials,
+                                            manager, assets, member, out onlyMeshBindings)) && onlyMeshBindings)
+                                        directional.RecordAnimatedMesh(shader, manager, assets, ref unbakedMeshes, token);
+                                    else directional.Exclude(shader);
+                                }
+                                else if (directional.NeedsMonoMeshOwner(shader))
+                                {
+                                    if (slot && (eligibleOwner ??= HasMaterialArray(template)) &&
+                                        type is AssetClassID.ParticleSystemRenderer or AssetClassID.MeshRenderer)
+                                        directional.RecordMonoMeshOwner(shader, type, rendererData ??= manager.GetBaseField(assets, info), member);
+                                    else directional.Exclude(shader);
+                                }
+                                else if (directional.NeedsMonoUnlitOwner(shader))
+                                {
+                                    if (slot && type is AssetClassID.MeshRenderer or AssetClassID.ParticleSystemRenderer &&
+                                        (eligibleOwner ??= HasMaterialArray(template)))
+                                        directional.RecordMonoUnlitOwner(shader, id, type, rendererData ??= manager.GetBaseField(assets, info), field);
+                                    else directional.Exclude(shader);
+                                }
+                                else if (type != AssetClassID.MonoBehaviour && directional.NeedsParticleOwner(shader))
+                                {
+                                    if (slot && type == AssetClassID.ParticleSystemRenderer && HasMaterialArray(template) &&
+                                        (field == "/m_Materials/Array/0" || field == "/m_Materials/Array/1"))
+                                        directional.RecordParticleOwner(shader, rendererData ??= manager.GetBaseField(assets, info),
+                                            field == "/m_Materials/Array/1");
+                                    else directional.Exclude(shader);
+                                }
+                                else if (type == AssetClassID.MeshRenderer || type == AssetClassID.SkinnedMeshRenderer)
+                                {
+                                    if (slot && (eligibleOwner ??= HasMaterialArray(template)))
+                                    {
+                                        if (directional.NeedsMeshLayers || directional.HasFeedback(shader))
+                                            meshLayer ??= DirectionalLightingPlan.MeshLayer(manager, assets,
+                                                rendererData ??= manager.GetBaseField(assets, info));
+                                        directional.RecordRenderer(shader, type, meshLayer ?? uint.MaxValue, id);
+                                    }
                                     else if (slot) directional.Exclude(shader);
                                 }
                                 else if (type == AssetClassID.SpriteRenderer && slot && field == "/m_Materials/Array/0" &&
@@ -467,16 +684,16 @@ namespace ShaderConversion
                                 else if (directional.NeedsRendererOwner(shader) && (
                                     type == AssetClassID.AnimationClip && pointerType == "Object" &&
                                     IsArrayEntry(field, "/m_ClipBindingConstant/pptrCurveMapping/Array/") &&
-                                    (eligibleOwner ??= HasOnlyRendererMaterialCurves(manager.GetBaseField(assets, info), materials)) ||
+                                    (eligibleOwner ??= HasOnlyRendererMaterialCurves(manager.GetBaseField(assets, info), materials, manager, assets, member, out onlyMeshBindings)) ||
                                     slot && IsNativeStreamRenderer(type) && (eligibleOwner ??= HasMaterialArray(template))))
                                 {
-                                    directional.RecordRenderer(shader, type == AssetClassID.ParticleSystemRenderer);
+                                    directional.RecordRenderer(shader, type);
                                 }
                                 else if (type == AssetClassID.Terrain && pointerType == "Material" && field == "/m_MaterialTemplate" &&
                                     directional.NeedsRendererOwner(shader) && directional.CanRecordTerrain(shader) &&
                                     IsPlainTerrain(manager.GetBaseField(assets, info), member, out bool draws))
                                 {
-                                    if (draws) directional.RecordRenderer(shader);
+                                    if (draws) directional.RecordRenderer(shader, type);
                                     else directional.RequireRenderer(shader);
                                 }
                                 else if (type == AssetClassID.MonoBehaviour && directional.NeedsRendererOwner(shader) &&
@@ -495,6 +712,7 @@ namespace ShaderConversion
                         if (groups.ContainsKey(id) && !(type == AssetClassID.Material && field == "/m_Shader" &&
                             materials.TryGetValue(info.PathId, out long owner) && owner == id)) shared.Add(id);
                     });
+                if (collect) textScale.FinishOwner(manager, assets, type, info.PathId);
             }
             foreach (long id in shared)
             {
@@ -504,6 +722,20 @@ namespace ShaderConversion
                 groups.Remove(id);
             }
             return groups;
+        }
+
+        // A projector, font, render texture or user-defined owner can hold a material
+        // outside Renderer.m_Materials. Inspect the pointer types, not field names.
+        private static bool MayReference(AssetTypeTemplateField field, bool checkFonts)
+        {
+            if (field.Type.StartsWith("PPtr<", StringComparison.Ordinal))
+                return field.Type == "PPtr<Material>" || field.Type == "PPtr<Shader>" || field.Type == "PPtr<Object>" ||
+                    field.Type.StartsWith("PPtr<$", StringComparison.Ordinal) ||
+                    checkFonts && field.Type is "PPtr<MonoBehaviour>" or "PPtr<ScriptableObject>" or
+                        "PPtr<TMP_Asset>" or "PPtr<TMP_FontAsset>" or "PPtr<FontAsset>";
+            foreach (var child in field.Children)
+                if (MayReference(child, checkFonts)) return true;
+            return false;
         }
 
         private static bool IsArrayEntry(string field, string prefix)
@@ -603,10 +835,14 @@ namespace ShaderConversion
             return false;
         }
 
-        // All reference curves share one mapping. Only accept a mixture if every
-        // potential receiver has the same native material-slot contract.
-        private static bool HasOnlyRendererMaterialCurves(AssetTypeValueField clip, Dictionary<long, long> materials)
+        private static readonly uint RawImageTexture = AnimatorTransformProofBuilder.AnimationPathHash("m_Texture");
+
+        // The shared reference table can contain unrelated UI texture keys. Only the
+        // built-in RawImage texture field is known here to exclude material ownership.
+        private static bool HasOnlyRendererMaterialCurves(AssetTypeValueField clip, Dictionary<long, long> materials,
+            AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member, out bool onlyMeshBindings)
         {
+            onlyMeshBindings = true;
             const int materialSlot = 21;
             var table = clip["m_ClipBindingConstant"];
             if (clip["m_Legacy"].IsDummy || clip["m_Legacy"].AsBool || table.IsDummy ||
@@ -614,9 +850,16 @@ namespace ShaderConversion
             if (!Unique(clip.TemplateField, "m_ClipBindingConstant") ||
                 !Unique(table.TemplateField, "genericBindings") || !Unique(table.TemplateField, "pptrCurveMapping") ||
                 !Unique(table["pptrCurveMapping"].TemplateField, "Array")) return false;
+            bool texture = false, ui = false;
             foreach (var entry in Items(table, "pptrCurveMapping"))
+            {
                 if (entry.TemplateField.Type != "PPtr<Object>" || entry.Children.Count != 2 ||
-                    Number(entry, "m_FileID") != 0 || !materials.ContainsKey(Number(entry, "m_PathID"))) return false;
+                    Number(entry, "m_FileID") != 0) return false;
+                long id = Number(entry, "m_PathID");
+                if (id == 0 || materials.ContainsKey(id)) continue;
+                if (!member.Objects.TryGetValue(id, out var obj) || obj.Type != (int)AssetClassID.Texture2D) return false;
+                texture = true;
+            }
             bool found = false;
             foreach (var binding in Items(table, "genericBindings"))
             {
@@ -628,18 +871,30 @@ namespace ShaderConversion
                 if (!reference && Number(binding, "customType") != materialSlot) continue;
                 var script = binding["script"];
                 if (!reference || script.IsDummy || binding["typeID"].IsDummy ||
-                    Number(binding, "customType") != materialSlot ||
-                    Number(script, "m_FileID") != 0 || Number(script, "m_PathID") != 0) return false;
+                    script["m_FileID"].IsDummy || script["m_PathID"].IsDummy || Number(script, "m_FileID") != 0) return false;
+                if (Number(binding, "customType") == 0 && Number(binding, "typeID") == (int)AssetClassID.MonoBehaviour &&
+                    !binding["attribute"].IsDummy && Number(binding, "attribute") == RawImageTexture)
+                {
+                    long id = Number(script, "m_PathID");
+                    if (!member.Objects.TryGetValue(id, out var obj) || obj.Type != (int)AssetClassID.MonoScript) return false;
+                    var typeData = manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+                    if (ScriptText(typeData, "m_AssemblyName") is not ("UnityEngine.UI" or "UnityEngine.UI.dll") ||
+                        ScriptText(typeData, "m_Namespace") != "UnityEngine.UI" || ScriptText(typeData, "m_ClassName") != "RawImage") return false;
+                    ui = true;
+                    continue;
+                }
+                if (Number(binding, "customType") != materialSlot || Number(script, "m_PathID") != 0) return false;
                 var typeId = Number(binding, "typeID");
                 if ((ulong)typeId > int.MaxValue) return false;
                 var type = (AssetClassID)typeId;
+                onlyMeshBindings &= type == AssetClassID.MeshRenderer;
                 if (type != AssetClassID.MeshRenderer && type != AssetClassID.SkinnedMeshRenderer &&
                     !IsNativeStreamRenderer(type)) return false;
                 if (type == AssetClassID.ParticleSystemRenderer &&
                     (binding["attribute"].IsDummy || (ulong)Number(binding, "attribute") > 1)) return false;
                 found = true;
             }
-            return found;
+            return found && (!texture || ui);
         }
     }
 }

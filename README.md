@@ -1,14 +1,20 @@
 # Beat Shader Legacy Output Patcher (BSLOP)
 
-probably the most ambitious vibeslop i've put myself into. a lot of design decision, engineering, and trail & error has to be done. there is no best known approach to this, these are simply proposed solution.
+probably the most ambitious vibeslop i've gotten myself into. it's taken a lot of design decisions, engineering, and trial and error. i don't know of a single best approach yet. these are my proposed solutions.
+
+the goal is simple, revive any legacy beat saber asset (SP/SPI BIRP) to SPI URP and keep things as minimal.
+
+you probably won't care but i strictly forbid any claude contribution.
 
 ---
 
 Convert supported shaders from Unity's Built-in Render Pipeline (BiRP) for use in Beat Saber's Universal Render Pipeline (URP). The `ShaderConversion` libraries work directly on serialized Shader objects and compiled Direct3D bytecode in UnityFS AssetBundles. You can use them without the original Unity project or shader source.
 
-BSLOP inspects the compiled programs and rewrites the bundle when needed. Some shaders also need live values such as per-eye camera matrices, scene color or depth. Prefab loaders can use the Unity adapter and **Beat Shader Runtime** for these inputs. **Vivify** supplies them through its own renderer. In both cases the consuming mod loads the bundle and owns the scene objects.
+BSLOP can run in a tool or inside a mod while a level loads. It inspects the original archive, rewrites eligible programs and checks the result before Unity loads it. URP then draws compatible materials through its normal passes. Effects that read a live camera image, per-eye matrices or lighting still need a producer at draw time.
 
-**0.1.0 · experimental** · Runtime target **Beat Saber 1.47.0** (build 38915), Unity 6000.3.19f1, URP 17.3 with Render Graph, Windows Direct3D 11. The portable converter runs outside Unity. Shader coverage depends on the compiled programs, serialized layout and available inputs.
+**Vivify** uses the [chart-aware loader](Integrations/Vivify/README.md#which-bundle-loads) for Windows 2021 bundles. It verifies the original checksum, prepares the selected chart in memory and leaves the map files untouched. It uses Vivify's renderer for live inputs. **Prefab mods** can use the [Unity adapter and Beat Shader Runtime](docs/RENDERING.md) when they need those services.
+
+**0.1.0 · experimental** · Runtime target **Beat Saber 1.47.0** (build 38915), Unity 6000.3.19f1, URP 17.3 with Render Graph, Windows Direct3D 11. Shader coverage depends on the compiled programs, serialized layout and available inputs.
 
 [Conversion coverage](docs/COVERAGE.md) · [Architecture](docs/ARCHITECTURE.md) · [Conversion pipeline](docs/CONVERSION.md) · [Rendering pipeline](docs/RENDERING.md) · [Build from source](docs/DEVELOPMENT.md) · [Verification](verification/README.md)
 
@@ -91,7 +97,7 @@ Check `result.Success` before using `result.BundleBytes`. If your mod needs a pr
 
 A **prefab** registration reports **Working**, **Degraded** or **Blocked** for each group of renderers that must share a decision. For example, a blade can keep drawing while a separate unsupported effect is held. `Ready` reports whether the chosen path can run now.
 
-**Vivify** reports a [decision per fullscreen request](docs/VIVIFY.md#read-the-result) and separate scene requirements. Check the [particle passes](docs/VIVIFY.md#particle-renderers), [font materials](docs/VIVIFY.md#textmeshpro-fonts) and camera inputs used by the scene. Verify each effect at its authored time, in both eyes.
+**Vivify** logs [which bytes Unity loaded](docs/VIVIFY.md#read-the-setup-log). A level can load while a particular effect still differs. Check the [particle body and trail](docs/VIVIFY.md#particle-renderers), [font and atlas](docs/VIVIFY.md#textmeshpro-fonts), [lighting](docs/VIVIFY.md#which-lighting-settings-apply) and [fullscreen requests](docs/VIVIFY.md#read-the-result) at their authored times in both eyes.
 
 ## Develop and verify
 

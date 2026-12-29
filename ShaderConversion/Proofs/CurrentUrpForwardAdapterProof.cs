@@ -445,29 +445,6 @@ namespace ShaderConversion
                     // A fragment with no stereo bank keeps the lighting rewrite already in output.
                     if (unshadowed && item.Plan.Stage == 0 && !layout.Plan.StereoBuffer.HasValue)
                         continue;
-                    var stereo = NativeBuffer(layout, "UnityStereoGlobals");
-                    var edit = new BufferBindingEdit { SourceName = "UnityStereoGlobals", TargetName = "UnityStereoViewBuffer", TargetSize = 1056 };
-                    var rows = new Dictionary<int, int>();
-                    foreach (var member in stereo.Layout.Members)
-                    {
-                        var field = member.Parameter; int targetOffset;
-                        switch (field.Semantic)
-                        {
-                            case "unity_StereoMatrixP": targetOffset = 0; break;
-                            case "unity_StereoMatrixV": targetOffset = 256; break;
-                            case "unity_StereoMatrixInvV": targetOffset = 384; break;
-                            case "unity_StereoMatrixVP": targetOffset = 512; break;
-                            case "unity_StereoCameraProjection": targetOffset = 768; break;
-                            case "unity_StereoWorldSpaceCameraPos": targetOffset = 1024; break;
-                            default: throw new UnsupportedShaderException("No identical current native stereo field: " + field.Semantic);
-                        }
-                        Require(!member.IsMaterialProperty && field.ArrayCount == 2 && field.NumericType == UnityShaderNumericType.Float32
-                            && (field.MatrixRows == 4 && field.ComponentCount == 4 || field.Semantic == "unity_StereoWorldSpaceCameraPos"
-                                && field.MatrixRows == 0 && field.ComponentCount == 3), "Current native stereo field shape differs");
-                        edit.ParameterOffsets[field.Semantic] = targetOffset;
-                        int count = field.MatrixRows == 0 ? 2 : 8;
-                        for (int row = 0; row < count; row++) rows.Add(field.ByteOffset / 16 + row, targetOffset / 16 + row);
-                    }
                     int index = Added(item);
                     var program = UnityProgram.Parse(output[index]);
                     // For pixels the shadow edit is already in the target metadata.
@@ -486,16 +463,7 @@ namespace ShaderConversion
                         SetNumber(Field(cameraGroup,"m_NameIndex"),Index(CameraBufferName));SetNumber(Field(cameraBinding,"m_NameIndex"),Index(CameraBufferName));SetNumber(Field(cameraGroup,"m_Size"),16);
                         var cameraField=Items(cameraGroup,"m_VectorParams").Single();SetNumber(Field(cameraField,"m_NameIndex"),Index(CameraFieldName));SetNumber(Field(cameraField,"m_Index"),0);
                     }
-                    program.Bindings = UnityBindings.Rewrite(program, targetRecord, Name, new[] { edit }, new HashSet<string>());
-                    program.Dxbc = D3D11CurrentUrpStereoAdapter.Relocate(program.Dxbc, item.Plan.Stage, stereo.Register, rows);
-                    var group = Items(targetRecord, "m_ConstantBuffers").Single(value => Name(Number(value, "m_NameIndex")) == edit.SourceName);
-                    var binding = Items(targetRecord, "m_ConstantBufferBindings").Single(value => Number(value, "m_NameIndex") == Number(group, "m_NameIndex"));
-                    SetNumber(Field(group, "m_NameIndex"), Index(edit.TargetName)); SetNumber(Field(binding, "m_NameIndex"), Index(edit.TargetName));
-                    SetNumber(Field(group, "m_Size"), edit.TargetSize);
-                    foreach (var field in Items(group, "m_MatrixParams").Concat(Items(group, "m_VectorParams")))
-                        SetNumber(Field(field, "m_Index"), edit.ParameterOffsets[Name(Number(field, "m_NameIndex"))].Value);
-                    RequirePreserved(UnityBindings.Rewrite(program, targetRecord, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(program.Bindings),
-                        "Current native stereo envelope/metadata disagree");
+                    RetargetNativeStereo(program, targetRecord, layout, item.Plan.Stage, Name, Index);
                     output[index] = program.Encode();
                 }
                 RequirePreserved(output.Take(report.OriginalProgramCount).Zip(programs.Take(report.OriginalProgramCount), (a, b) => a.SequenceEqual(b)).All(same => same),
@@ -594,6 +562,48 @@ namespace ShaderConversion
                 SetNumber(Field(currentColor, "m_Index"), mainColorOffset);
                 ReplaceArray(Array(Field(unshadowedGroup, "m_VectorParams")), vectors.Append(currentColor).ToList());
             }
+        }
+
+        // Rebind the same typed camera fields in the executable, Unity envelope
+        // and serialized selector. Both native forward paths use this URP layout.
+        internal static void RetargetNativeStereo(UnityProgram program, AssetTypeValueField targetRecord,
+            OriginalSpiPipelineSourceLayout layout, int stage, Func<long, string> Name, Func<string, long> Index)
+        {
+            var stereo = NativeBuffer(layout, "UnityStereoGlobals");
+            var edit = new BufferBindingEdit { SourceName = "UnityStereoGlobals", TargetName = "UnityStereoViewBuffer", TargetSize = 1056 };
+            var rows = new Dictionary<int, int>();
+            foreach (var member in stereo.Layout.Members)
+            {
+                var field = member.Parameter; int targetOffset;
+                switch (field.Semantic)
+                {
+                    case "unity_StereoMatrixP": targetOffset = 0; break;
+                    case "unity_StereoMatrixV": targetOffset = 256; break;
+                    case "unity_StereoMatrixInvV": targetOffset = 384; break;
+                    case "unity_StereoMatrixVP": targetOffset = 512; break;
+                    case "unity_StereoCameraProjection": targetOffset = 768; break;
+                    case "unity_StereoWorldSpaceCameraPos": targetOffset = 1024; break;
+                    default: throw new UnsupportedShaderException("No identical current native stereo field: " + field.Semantic);
+                }
+                Require(!member.IsMaterialProperty && field.ArrayCount == 2 && field.NumericType == UnityShaderNumericType.Float32
+                    && (field.MatrixRows == 4 && field.ComponentCount == 4 || field.Semantic == "unity_StereoWorldSpaceCameraPos"
+                        && field.MatrixRows == 0 && field.ComponentCount == 3), "Current native stereo field shape differs");
+                edit.ParameterOffsets[field.Semantic] = targetOffset;
+                int count = field.MatrixRows == 0 ? 2 : 8;
+                for (int row = 0; row < count; row++) rows.Add(field.ByteOffset / 16 + row, targetOffset / 16 + row);
+            }
+            program.Bindings = UnityBindings.Rewrite(program, targetRecord, Name, new[] { edit }, new HashSet<string>());
+            program.Dxbc = D3D11CurrentUrpStereoAdapter.Relocate(program.Dxbc, stage, stereo.Register, rows);
+            var group = Items(targetRecord, "m_ConstantBuffers").Single(value => Name(Number(value, "m_NameIndex")) == edit.SourceName);
+            var binding = Items(targetRecord, "m_ConstantBufferBindings").Single(value => Number(value, "m_NameIndex") == Number(group, "m_NameIndex"));
+            long cameraName = Index(edit.TargetName);
+            SetNumber(Field(group, "m_NameIndex"), cameraName);
+            SetNumber(Field(binding, "m_NameIndex"), cameraName);
+            SetNumber(Field(group, "m_Size"), edit.TargetSize);
+            foreach (var field in Items(group, "m_MatrixParams").Concat(Items(group, "m_VectorParams")))
+                SetNumber(Field(field, "m_Index"), edit.ParameterOffsets[Name(Number(field, "m_NameIndex"))].Value);
+            RequirePreserved(UnityBindings.Rewrite(program, targetRecord, Name, System.Array.Empty<BufferBindingEdit>(), new HashSet<string>()).SequenceEqual(program.Bindings),
+                "Current native stereo envelope/metadata disagree");
         }
 
         private static OriginalSpsSourceBuffer NativeBuffer(OriginalSpiPipelineSourceLayout layout, string name)

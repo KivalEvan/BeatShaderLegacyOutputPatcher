@@ -22,8 +22,15 @@ namespace ShaderConversion
         /// <summary>Bind only around the corresponding opaque renderer list. The 768-byte bank takes
         /// world position with w=1 in row 0, columns of an unscaled, positive-Z-forward world-to-light
         /// matrix in 39–42, inverse squared range and cosine scale and bias in 43.xyz, and this light's
-        /// final linear color in 46. Cookies, realtime shadows and transparent draws are excluded.</summary>
+        /// final linear color in 46. For ProjectedSpotCookie only, set the fourth matrix row
+        /// to the third row times 2 * tan(outer spot angle / 2). Custom cookies, realtime
+        /// shadows and transparent draws are excluded.</summary>
         public const string PunctualBuffer = "BSLOP_PunctualLighting";
+
+        internal const string DefaultSpot = "BSLOP_DefaultSpot";
+        /// <summary>Names reserved by the optional stock spotlight texture.</summary>
+        public static bool IsProjectedSpotInput(string name) => name is DefaultSpot or
+            DefaultSpot + "_TexelSize" or DefaultSpot + "_ST" or DefaultSpot + "_HDR";
 
         /// <summary>Check for a conflict with a consumer-provided shader global during setup.</summary>
         public bool OwnsPunctualInput(string name) => (PointShaders != 0 || SpotShaders != 0)
@@ -49,26 +56,76 @@ namespace ShaderConversion
             private static readonly string[] InstancedPoint = { "INSTANCING_ON", "POINT", Spi };
             private static readonly string[] InstancedSpot = { "INSTANCING_ON", "SPOT", Spi };
             private static readonly string[] Columns = StereoDirectionalLightingRequirement.Columns;
-            private bool point, spot;
+            private bool point, spot, packedRealtimePoints;
             private int pointCount, spotCount;
+            internal int SpotResourceFileId;
+            internal bool RequiresProjectedSpot { get; private set; }
 
-            internal void ReadLightKinds(AssetsManager manager, AssetsFileInstance assets, CancellationToken token)
+            internal void ReadLightKinds(AssetsManager manager, AssetsFileInstance assets, CancellationToken token, StereoRenderingInputs inputs)
             {
+                bool punctual = (inputs & StereoRenderingInputs.PunctualLighting) != 0;
+                bool reflections = nativeVariants && allowLighting && (inputs & StereoRenderingInputs.ReflectionLighting) != 0 &&
+                    assets.file.GetAssetsOfType(AssetClassID.ReflectionProbe).Any();
+                if (!punctual && !FragmentLights && !reflections) return;
                 // Only specialize roles requested by the consumer and present in this bundle.
                 // A light may start inactive and appear through a later prefab or animation.
+                packedRealtimePoints = punctual && rangeRelative && nativeVariants &&
+                    !assets.file.GetAssetsOfType(AssetClassID.LightProbeGroup).Any();
+                int localLights = 0;
+                bool directionalOnly = reflections, hasDirectional = false;
                 foreach (var light in assets.file.GetAssetsOfType(AssetClassID.Light))
                 {
                     token.ThrowIfCancellationRequested();
-                    var field = manager.GetBaseField(assets, light)["m_Type"];
-                    if (field.IsDummy) continue;
+                    var value = manager.GetBaseField(assets, light);
+                    var field = value["m_Type"];
+                    if (field.IsDummy) { directionalOnly = perObjectFragmentLights = sharedFragmentLights = packedRealtimePoints = false; continue; }
                     long type = Number(field);
-                    spot |= type == 0;
-                    point |= type == 2;
-                    if (point && spot) break;
+                    directionalOnly &= type == 1;
+                    hasDirectional |= type == 1;
+                    if (FragmentLights && type is 0 or 2)
+                    {
+                        ++localLights;
+                        bool eligible = CanShareLocalLight(value);
+                        sharedFragmentLights &= eligible && localLights <= SharedLightCount;
+                        perObjectFragmentLights &= eligible;
+                    }
+                    spot |= punctual && type == 0;
+                    point |= punctual && type == 2;
+                    if (packedRealtimePoints && !PackedRealtimePoint(value, type)) packedRealtimePoints = false;
+                    if (!directionalOnly && !FragmentLights && (!punctual || point && spot)) break;
                 }
+                sharedFragmentLights &= localLights != 0;
+                perObjectFragmentLights &= localLights != 0;
+                // A reflection can use the base directional pair without any four-light inputs.
+                directionalReflections = directionalOnly && hasDirectional;
+                if (directionalReflections || perObjectFragmentLights && (reflections || (inputs & StereoRenderingInputs.OffscreenLighting) != 0))
+                    ReadOffscreenLayers(manager, assets, inputs, token);
+                if (spot && rangeRelative && nativeVariants && (inputs & StereoRenderingInputs.ProjectedSpotCookie) != 0)
+                    SpotResourceFileId = FindDefaultResources(assets.file);
             }
 
-            private static bool SupportsAdditional(Candidate candidate, AssetTypeValueField material)
+            // Retain the archive's own, one-based Unity resource reference. A path by
+            // itself is insufficient evidence and adding a new dependency is unnecessary.
+            private static int FindDefaultResources(AssetsFile file)
+            {
+                var entries = file.Metadata.Externals;
+                int id = 0;
+                for (int i = 0; i < entries.Count; ++i)
+                {
+                    var entry = entries[i];
+                    var guid = entry.Guid;
+                    bool knownGuid = guid.data0 == 0 && guid.data1 == 0 && guid.data2 == 14 && guid.data3 == 0;
+                    bool knownPath = string.Equals(entry.OriginalPathName, "Library/unity default resources", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(entry.OriginalPathName, "Resources/unity default resources", StringComparison.OrdinalIgnoreCase);
+                    if (!knownPath && !knownGuid) continue;
+                    if (id != 0 || !knownPath || !knownGuid || (int)entry.Type != 0 ||
+                        !string.IsNullOrEmpty(entry.VirtualAssetPathName)) return 0;
+                    id = i + 1;
+                }
+                return id;
+            }
+
+            private static bool SupportsAdditional(Candidate candidate, AssetTypeValueField material, bool provedZeroAlpha = false)
             {
                 var pass = candidate.Additional;
                 var state = Field(pass, "m_State");
@@ -111,8 +168,8 @@ namespace ShaderConversion
                     Value(blend, "blendOp") is not (0 or 4)) return false;
                 float mask = Value(blend, "colMask");
                 return mask == 14 || mask == 15 && (Value(blend, "blendOpAlpha") == 4 ||
-                    Value(blend, "blendOpAlpha") == 0 && Value(blend, "srcBlendAlpha") == 0 &&
-                    Value(blend, "destBlendAlpha") == 1);
+                    Value(blend, "blendOpAlpha") == 0 && Value(blend, "destBlendAlpha") == 1 &&
+                    (Value(blend, "srcBlendAlpha") == 0 || provedZeroAlpha && Value(blend, "srcBlendAlpha") == 1));
             }
 
             private bool TryAppendPunctual(Candidate candidate, ShaderProgramLayout layout,
@@ -121,6 +178,7 @@ namespace ShaderConversion
                 try
                 {
                     var pass = candidate.Additional;
+                    bool projected = isSpot && SpotResourceFileId > 0 && !candidate.Shader["m_NonModifiableTextures"].IsDummy;
                     var names = ReadPassNames(pass);
                     string Name(long index) => ResolveName(names, index);
                     int count = candidate.Instanced ? 2 : 1;
@@ -145,6 +203,11 @@ namespace ShaderConversion
                     var sub = Items(Field(candidate.Shader, "m_ParsedForm"), "m_SubShaders")[0];
                     var passes = Array(Field(sub, "m_Passes"));
                     RequireLimit(programs.Count <= UnityProgramTable.MaximumOutputProgramCount - pending.Length, "Punctual program table limit");
+                    if (projected)
+                    {
+                        AppendDefaultSpot(candidate.Shader, SpotResourceFileId);
+                        RequiresProjectedSpot = true;
+                    }
                     ReplaceArray(passes, new List<AssetTypeValueField>(passes.Children) { copy });
                     programs.AddRange(pending);
                     return true;
@@ -166,13 +229,13 @@ namespace ShaderConversion
                             b.Layout.Members.All(m => !IsOwnedField(m.Parameter.Semantic) && m.Parameter.Semantic != "unity_WorldToLight")),
                             "Punctual vertex has separate live light inputs");
                         CheckLink(vertex.Program, vs, pixel.Program, ps);
-                        pixel.Program.Dxbc = AdaptPunctual(pixel.Program.Dxbc, ps, isSpot);
+                        pixel.Program.Dxbc = AdaptPunctual(pixel.Program.Dxbc, ps, isSpot, projected);
                         // A stripped pass can have neither a selector nor a name table.
                         // Allocate private names only after a real program has qualified.
                         if (nameMap == null)
                         {
                             firstName = names.Keys.Max() + 1;
-                            RequireLimit(firstName + Columns.Length + 2 <= int.MaxValue, "Punctual name-index limit");
+                            RequireLimit(firstName + Columns.Length + (projected ? 3 : 2) <= int.MaxValue, "Punctual name-index limit");
                             nameMap = Field(pass, "m_NameIndices").Clone();
                             indices = Array(nameMap);
                         }
@@ -199,7 +262,7 @@ namespace ShaderConversion
                         ReplaceArray(keys, remaining);
                         program.Keywords = remaining.Select(field => Name(Number(field))).ToArray();
                         SetNumber(Field(row, "m_BlobIndex"), programs.Count + offset);
-                        if (fragment) BindPunctual(program, row, names, indices, (int)firstName);
+                        if (fragment) BindPunctual(program, row, names, indices, (int)firstName, projected);
                         UnityBindings.Validate(program, row, Name);
                         var bytes = program.Encode();
                         var check = UnityProgram.Parse(bytes);
@@ -244,14 +307,38 @@ namespace ShaderConversion
                 return copy;
             }
 
-            private byte[] AdaptPunctual(byte[] source, OriginalSpiPipelineSourceLayout ps, bool isSpot)
+            private static void AppendDefaultSpot(AssetTypeValueField shader, int fileId)
+            {
+                const string name = StereoDirectionalLightingRequirement.DefaultSpot;
+                const int softTextureId = 10001, hiddenNonModifiableTexture = 1 | 64;
+                var props = Array(Field(Field(Field(shader, "m_ParsedForm"), "m_PropInfo"), "m_Props"));
+                var property = ValueBuilder.DefaultValueFieldFromArrayTemplate(props.TemplateField);
+                Field(property, "m_Name").AsString = Field(property, "m_Description").AsString = name;
+                SetNumber(Field(property, "m_Type"), 4); // TexEnv
+                SetNumber(Field(property, "m_Flags"), hiddenNonModifiableTexture);
+                var texture = Field(property, "m_DefTexture");
+                Field(texture, "m_DefaultName").AsString = string.Empty;
+                SetNumber(Field(texture, "m_TexDim"), 2);
+                var locked = Array(Field(shader, "m_NonModifiableTextures"));
+                var pair = ValueBuilder.DefaultValueFieldFromArrayTemplate(locked.TemplateField);
+                Field(pair, "first").AsString = name;
+                var pointer = Field(pair, "second");
+                SetNumber(Field(pointer, "m_FileID"), fileId);
+                SetNumber(Field(pointer, "m_PathID"), softTextureId);
+                ReplaceArray(props, new List<AssetTypeValueField>(props.Children) { property });
+                ReplaceArray(locked, new List<AssetTypeValueField>(locked.Children) { pair });
+            }
+
+            private byte[] AdaptPunctual(byte[] source, OriginalSpiPipelineSourceLayout ps, bool isSpot, bool projected)
             {
                 var lighting = Buffer(ps, Lighting);
                 var volume = Buffer(ps, ProbeVolume);
                 var globals = Buffer(ps, "$Globals");
                 Require(lighting.Layout.ByteSize == BufferBytes && volume.Layout.ByteSize == 112,
                     "Punctual or probe buffer size differs");
-                Vector(lighting, Direction, 0);
+                bool hasDirection = lighting.Layout.Members.Any(m => m.Parameter.Semantic == Direction);
+                if (hasDirection) Vector(lighting, Direction, 0);
+                else Require(isSpot, "A point pass requires the authored light position");
                 Vector(lighting, OcclusionSelector, ColorRow * RowBytes);
                 Vector(volume, "unity_ProbeVolumeParams", 0);
                 int color = Vector(globals, LightColor);
@@ -269,7 +356,10 @@ namespace ShaderConversion
                 var radial = isSpot ? Texture("_LightTextureB0", 2) : null;
                 var proxy = Texture(ProbeTexture, 3);
                 var masks = new int[BufferBytes / RowBytes];
-                masks[0] = masks[ColorRow] = 15;
+                // A spot can derive its attenuation entirely from the authored matrix.
+                // When the position is absent, forbid reads from that row on both sides of the rewrite.
+                masks[0] = hasDirection ? 15 : 0;
+                masks[ColorRow] = 15;
                 DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(source, 0, lighting.Register, masks, ps.Plan.Textures);
                 byte[] unshadowed = D3D11CurrentUrpForwardAdapter.AdaptStructuralUnshadowed(source, ps.Plan,
                     new D3D11CurrentUrpForwardAdapter.Addresses
@@ -277,9 +367,9 @@ namespace ShaderConversion
                         ColorBuffer = globals.Register, ColorRow = color / RowBytes, LightBuffer = lighting.Register,
                         LightRow = 0, SelectorBuffer = lighting.Register, SelectorRow = ColorRow,
                         Volume = volume.Register, VolumeTexture = proxy.Register
-                    });
+                    }, hasDirection: hasDirection);
                 byte[] result = PunctualLightProgram.Adapt(unshadowed, ps, globals.Register,
-                    field.ByteOffset / RowBytes, lighting.Register, first, radial, rangeRelative);
+                    field.ByteOffset / RowBytes, lighting.Register, first, radial, rangeRelative, projectedSpot: projected);
                 for (int i = 0; i < Columns.Length; ++i) masks[FirstShRow + i] = i == 4 || !isSpot ? 7 : 15;
                 DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(result, 0, lighting.Register, masks, ps.Plan.Textures);
                 return result;
@@ -293,7 +383,7 @@ namespace ShaderConversion
             }
 
             private static void BindPunctual(UnityProgram program, AssetTypeValueField record,
-                Dictionary<long, string> names, AssetTypeValueField indices, int next)
+                Dictionary<long, string> names, AssetTypeValueField indices, int next, bool projected)
             {
                 string Name(long index) => ResolveName(names, index);
                 var group = Items(record, "m_ConstantBuffers").Single(b => Name(Number(b, "m_NameIndex")) == Lighting);
@@ -319,6 +409,15 @@ namespace ShaderConversion
                     SetNumber(Field(value, "m_NameIndex"), AddName(column));
                     SetNumber(Field(value, "m_Index"), offset);
                     ReplaceArray(vectors, new List<AssetTypeValueField>(vectors.Children) { value });
+                }
+
+                if (projected)
+                {
+                    const string alias = StereoDirectionalLightingRequirement.DefaultSpot;
+                    var texture = Items(record, "m_TextureParams").Single(t => Name(Number(t, "m_NameIndex")) == "_LightTexture0");
+                    program.Bindings = UnityBindings.RewriteTextureAlias(program, record, Name, System.Array.Empty<BufferBindingEdit>(),
+                        "_LightTexture0", alias, checked((int)Number(texture, "m_Index")));
+                    SetNumber(Field(texture, "m_NameIndex"), AddName(alias));
                 }
 
                 int AddName(string name)

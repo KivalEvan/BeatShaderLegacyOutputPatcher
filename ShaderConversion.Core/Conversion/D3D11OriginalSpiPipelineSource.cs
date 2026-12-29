@@ -600,6 +600,65 @@ namespace ShaderConversion.Core
                 RequireLimit(resultPaths.Count <= 512, "Original source exact emission partitions exceed the proof budget");
                 return resultPaths;
             }
+            // For a signed uniform bound the test happens before every unit
+            // increment. A counter starting at zero cannot wrap. Forget all facts
+            // written by the straight-line body, then check one arbitrary iteration.
+            // The remaining facts are invariant even when the loop runs zero times.
+            bool TryProveCountedVertexLoop(int at, int close, Values state)
+            {
+                const int SignedGreaterEqual = 33, BreakIf = 3, IntegerAdd = 30;
+                if (source.Plan.Stage != 1 || close <= at + 3 || close - at - 1 > 65536 - work) return false;
+                var test = code[at + 1];
+                var exit = code[at + 2];
+                if (test.Opcode != SignedGreaterEqual || exit.Opcode != BreakIf ||
+                    (test.Words[0] & 0x00fff800u) != 0 || (exit.Words[0] & 0x00fff800u) != 0x40000u) return false;
+                var counter = test.Operands[1];
+                var bound = test.Operands[2];
+                if (!Scalar(counter) || Value(counter, 0, state) is not { Role: Role.Constant, Value: 0 } ||
+                    bound.Kind != Cb || bound.Selection != 2 || bound.Modifier != 0 || bound.Indices.Length != 2 ||
+                    bound.Indices[0].Relative != null || bound.Indices[1].Relative != null ||
+                    !Scalar(exit.Operands[0]) || !Writes(test.Operands[0], exit.Operands[0])) return false;
+                int writes = 0;
+                for (int j = at + 1; j < close; ++j)
+                {
+                    if (j == at + 2) continue;
+                    var op = code[j];
+                    int count = DxbcStructuredControlFlow.DestinationCount(op.Opcode);
+                    if (count == 0 || op.Operands.Length <= count || op.Opcode == 63) return false;
+                    for (int n = 0; n < count; ++n)
+                    {
+                        var dest = op.Operands[n];
+                        if (dest.Kind == Null && count == 2) continue;
+                        if (!IsRegister(dest, Temp) || dest.Selection != 0) return false;
+                        if (dest.Indices[0].Immediate != counter.Indices[0].Immediate ||
+                            (dest.Components & (1 << counter.Components)) == 0) continue;
+                        if (++writes > 1 || op.Opcode != IntegerAdd || (op.Words[0] & 0x00fff800u) != 0 ||
+                            !Writes(dest, counter) || !Scalar(op.Operands[1]) || !Writes(dest, op.Operands[1]) ||
+                            op.Operands[2].Kind != Immediate32 || op.Operands[2].Modifier != 0 ||
+                            op.Operands[2].Literals.Length != 1 || op.Operands[2].Literals[0] != 1) return false;
+                    }
+                }
+                if (writes != 1) return false;
+                for (int j = at + 1; j < close; ++j)
+                for (int n = 0; n < DxbcStructuredControlFlow.DestinationCount(code[j].Opcode); ++n)
+                {
+                    var dest = code[j].Operands[n];
+                    if (dest.Kind == Null) continue;
+                    for (int k = 0; k < 4; ++k)
+                        if ((dest.Components & (1 << k)) != 0) state.Temps.Remove(Key(dest.Indices[0].Immediate, k));
+                }
+                var arbitrary = state.Clone();
+                for (int j = at + 1; j < close; ++j)
+                {
+                    RequireLimit(++work <= 65536, "Original pipeline control proof exceeds its bounded work budget");
+                    Evaluate(j, arbitrary);
+                }
+                return true;
+                static bool Scalar(Operand value) => IsRegister(value, Temp) && value.Selection == 2 && value.Modifier == 0;
+                static bool Writes(Operand dest, Operand value) => IsRegister(dest, Temp, value.Indices[0].Immediate)
+                    && dest.Selection == 0 && dest.Components == (1 << value.Components);
+            }
+
             List<Path> Block(int start, int end, Values state)
             {
                 var active = new List<Path> { new Path(state) }; var completed = new List<Path>();
@@ -688,6 +747,11 @@ namespace ShaderConversion.Core
                     if (op == 48)
                     {
                         int close = flow.Ends[at]; var loop = active; var after = new List<Path>();
+                        if (loop.Count == 1 && TryProveCountedVertexLoop(at, close, loop[0].State))
+                        {
+                            at = close;
+                            continue;
+                        }
                         for (int iteration = 0; loop.Count > 0; iteration++)
                         {
                             RequireLimit(iteration < 64, "Original pipeline loop has no proved finite source bound");

@@ -165,8 +165,8 @@ namespace ShaderConversion.Core
             : this(stage, mode, baseBufferRegister, arrays, transfersInstanceId, allowInstanceIndependentFragmentLoops, false) { }
 
         private OriginalInstanceStagePlan(int stage, OriginalObjectInstanceMode mode, int? baseBufferRegister,
-            IEnumerable<OriginalInstanceArrayBinding> arrays, bool transfersInstanceId, bool allowInstanceIndependentFragmentLoops, bool identityOnlyVertex,
-            bool staticInstanceArrays = false, uint? constantCarrierValue = null)
+            IEnumerable<OriginalInstanceArrayBinding> arrays, bool transfersInstanceId, bool independentLoops, bool identityOnlyVertex,
+            bool staticInstanceArrays = false, uint? constantCarrierValue = null, bool packedMesh = false)
         {
             if (constantCarrierValue.HasValue && constantCarrierValue.Value != 0) throw new ArgumentOutOfRangeException(nameof(constantCarrierValue));
             if (constantCarrierValue.HasValue && (identityOnlyVertex || staticInstanceArrays))
@@ -176,7 +176,7 @@ namespace ShaderConversion.Core
             var bindings = (arrays ?? throw new ArgumentNullException(nameof(arrays))).ToArray();
             if (identityOnlyVertex || staticInstanceArrays)
             {
-                if (stage != 1 || baseBufferRegister.HasValue || transfersInstanceId || allowInstanceIndependentFragmentLoops
+                if (stage != 1 || baseBufferRegister.HasValue || transfersInstanceId || independentLoops
                     || identityOnlyVertex && (staticInstanceArrays || bindings.Length != 0)
                     || staticInstanceArrays && (bindings.Length == 0 || bindings.Length > 14 || bindings.Any(binding => binding?.Metadata == null || !binding.UsesStaticIndices)
                         || bindings.Select(binding => binding.Register).Distinct().Count() != bindings.Length))
@@ -194,7 +194,8 @@ namespace ShaderConversion.Core
             if (metadataDerived)
             {
                 if (bindings.Length == 0 || bindings.Length > 14 || bindings.Any(binding => binding?.Metadata == null || binding.UsesStaticIndices)
-                    || !baseBufferRegister.HasValue || stage == 0 && !transfersInstanceId && !constantCarrierValue.HasValue || allowInstanceIndependentFragmentLoops
+                    || !baseBufferRegister.HasValue || stage == 0 && !transfersInstanceId && !constantCarrierValue.HasValue
+                    || independentLoops && !packedMesh
                     || bindings.Select(binding => binding.Register).Distinct().Count() != bindings.Length
                     || bindings.Any(binding => binding.Register == baseBufferRegister))
                     throw new ArgumentException("Invalid metadata-derived original instance stage bindings");
@@ -220,14 +221,24 @@ namespace ShaderConversion.Core
                     && b.Profile != OriginalInstanceArrayProfile.WorldToObjectXYFourRows && b.Profile != OriginalInstanceArrayProfile.WorldToObjectYFourRows && b.Profile != OriginalInstanceArrayProfile.ObjectToWorldTwoRowsRgb
                     && b.Profile != OriginalInstanceArrayProfile.LodFade && b.Profile != OriginalInstanceArrayProfile.AuthoredTextureColorControls && b.Profile != OriginalInstanceArrayProfile.AuthoredColorTextureTransform && b.Profile != OriginalInstanceArrayProfile.AuthoredColorPair)))
                 throw new ArgumentException("Unqualified original instance stage bindings");
-            if (allowInstanceIndependentFragmentLoops && (stage != 0 || !transfersInstanceId
-                || !bindings.Any(b => b.Profile == OriginalInstanceArrayProfile.ObjectToWorldTwoRowsRgb)
-                || bindings.Any(b => b.Profile != OriginalInstanceArrayProfile.ObjectToWorldTwoRowsRgb && b.Profile != OriginalInstanceArrayProfile.ShOcclusion)))
+            if (independentLoops && !(packedMesh && metadataDerived && stage == 1) && (stage != 0 || !transfersInstanceId
+                || !metadataDerived && (!bindings.Any(b => b.Profile == OriginalInstanceArrayProfile.ObjectToWorldTwoRowsRgb)
+                    || bindings.Any(b => b.Profile != OriginalInstanceArrayProfile.ObjectToWorldTwoRowsRgb && b.Profile != OriginalInstanceArrayProfile.ShOcclusion))))
                 throw new ArgumentException("Original instance-independent loops require the measured fragment transform/occlusion profile");
-            AllowsInstanceIndependentFragmentLoops = allowInstanceIndependentFragmentLoops;
+            AllowsInstanceIndependentLoops = independentLoops;
             Stage = stage; Mode = mode; BaseBufferRegister = baseBufferRegister; Arrays = Array.AsReadOnly(bindings);
             TransfersInstanceId = transfersInstanceId; ConstantCarrierValue = constantCarrierValue;
         }
+        // Only the typed packed mesh descriptor opts in, after proving every loop is instance independent.
+        internal static OriginalInstanceStagePlan PackedMesh(int stage, OriginalObjectInstanceMode mode, int baseRegister,
+            IEnumerable<OriginalInstanceArrayBinding> bindings, bool transfersInstanceId, bool independentLoops)
+            => new OriginalInstanceStagePlan(stage, mode, baseRegister, bindings, transfersInstanceId,
+                independentLoops, false, packedMesh: true);
+
+        internal OriginalInstanceStagePlan PairPackedMesh()
+            => PackedMesh(Stage, OriginalObjectInstanceMode.PairedStereo, BaseBufferRegister.Value,
+                Arrays, TransfersInstanceId, AllowsInstanceIndependentLoops);
+
         internal OriginalInstanceStagePlan WithConstantCarrier(uint value)
         {
             if (value != 0) throw new ArgumentOutOfRangeException(nameof(value), "The qualified base-only carrier is literal UInt32 zero");
@@ -257,7 +268,8 @@ namespace ShaderConversion.Core
         public bool ShouldSerializeUsesIdentityOnlyVertex() => UsesIdentityOnlyVertex;
         /// <summary>True only for the explicitly qualified fragment profile whose loop body has no instance/base/array use.</summary>
         /// <remarks>Loop entry facts survive only when no path writes their register lanes; no new loop-local fact escapes.</remarks>
-        public bool AllowsInstanceIndependentFragmentLoops { get; }
+        public bool AllowsInstanceIndependentFragmentLoops => Stage == 0 && AllowsInstanceIndependentLoops;
+        internal bool AllowsInstanceIndependentLoops { get; }
         /// <summary>Original vertex (1) or fragment (0) stage.</summary>
         public int Stage { get; }
         /// <summary>Original-to-physical draw relation. A constant-carrier fragment retains its original literal operations instead of gaining an instance input.</summary>

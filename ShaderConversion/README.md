@@ -52,12 +52,15 @@ Set `BundleConversionOptions.AllowPartialConversion` only if you have a policy f
 
 ### Bundles with a declared Unity checksum
 
-If a source manifest supplies a Unity CRC, compare it with
-`BundleContentChecksum.ComputeCrc32(sourceBytes)` before converting. Reject a mismatch. Then compute
-the CRC of the exact prepared bytes your mod will give Unity and pass it to the load API. Keep the
-source file and manifest intact. The checksum follows expanded member ranges, so changing only
-compression leaves it unchanged. Unity treats a zero load argument as disabling its CRC check.
-If a verified load is required and the computed CRC is zero, reject that handoff.
+Apply a manifest's Unity CRC to the original bundle. For stereo preparation, pass the declared
+value as `expectedContentCrc32` so the converter checks it during decoding. For APIs without this
+argument, compare `BundleContentChecksum.ComputeCrc32(sourceBytes)` with the manifest value before
+converting. Reject a mismatch. The checksum follows expanded member ranges, so changing only
+compression leaves it unchanged.
+
+The converter verifies a rewritten archive against its expected changes. A mod handing the
+verified bytes directly to Unity can use `AssetBundle.LoadFromMemory(bytes)` without a second
+checksum pass. Keep the source file and manifest intact.
 
 Checksum computation is synchronous and works without Unity. Run it during preparation, with the
 same immutable source bytes that conversion reads. It supports the dependency-graph reader's
@@ -75,14 +78,14 @@ When `StructuralStageOccurrences.FormatVersion` is `1`, each entry identifies an
 
 ## Bundle preparation
 
-Use `BundleUpdater.Update` or `UpdateAsync` to combine optional script removal with shader conversion. The updater returns diagnostics for each stage and publishes the final bundle only after every requested stage succeeds under the selected policy. The caller supplies the bytes and owns file access and all Unity work.
+Use `BundleUpdater.Update` or `UpdateAsync` to combine verified serialized field upgrades with shader conversion. Each stage has its own diagnostics. The caller owns file access and all Unity work.
 
 ```csharp
 using ShaderConversion;
 
 var update = await BundleUpdater.UpdateAsync(bundleBytes,
     new BundleUpdateOptions {
-        StripScripts = true,
+        UpgradeSerializedFields = true,
         ShaderOptions = new BundleConversionOptions { AllowPartialConversion = false }
     }, cancellationToken);
 
@@ -97,9 +100,17 @@ if (!update.HasOutput)
 // Then load update.BundleBytes on Unity's main thread.
 ```
 
-Defaults preserve scripts and require complete shader conversion. Set `StripScripts` explicitly for
-script-free copies. This removes MonoScript/MonoBehaviour objects, their GameObject component entries,
-script metadata and references to removed objects; it does not recover script-driven behavior.
+The defaults preserve scripts, leave field names alone and convert shaders. Enable
+`UpgradeSerializedFields` for a target that reads the current [TextMeshPro fields](../docs/VIVIFY.md#textmeshpro-fonts).
+For a compatible renderer that only needs the field repairs, also set `ConvertShaders = false`.
+This leaves shader payloads intact and returns a null `ShaderConversion` report.
+`RemappedSerializedFields` counts renamed fields per serialized type definition. It can be zero
+even for an old bundle. The updater requires an embedded type tree, the matching local script
+identity and an unambiguous, compatible layout. It never infers a migration from a filename.
+
+Set `StripScripts` explicitly for script-free copies. This removes MonoScript/MonoBehaviour objects,
+their GameObject component entries, script metadata and references to removed objects.
+This loses script-driven behavior and removes the definitions needed for the text repairs.
 
 `BundleScriptStripper.StripForShaderProjection` also prepares a script-free copy for consumers
 that deliberately omit UI. It can remove an empty `CanvasRenderer` only when the input has one
@@ -145,9 +156,9 @@ such a conflict rejects rather than weakening preservation checks.
 hash identifies the prepared intermediate. `BundleBytes` is released only after all requested stages
 pass. A later shader rejection does not release a script-stripped intermediate as a successful update.
 `AllowPartialConversion` remains an explicit shader policy: partial updates have output and
-`IsPartial == true`, while `Success` remains false. Valid bundles containing no Shader objects pass
-through the updater's shader stage unchanged; the older shader-only `BundleConverter` retains its
-existing no-shader rejection. Input/options are snapshotted before background work, cancellation
+`IsPartial == true`, while `Success` remains false. Valid bundles without Shader objects can still
+receive requested field upgrades. The shader-only `BundleConverter` retains its existing no-shader
+rejection. Input/options are snapshotted before background work, cancellation
 propagates, and concurrent calls have independent state. Byte budgets apply to preparation too.
 
 `BundleMeshSchemaUpdater.Update(bytes, actualPlayerVersion, maximumExpandedBytes, cancellationToken)`

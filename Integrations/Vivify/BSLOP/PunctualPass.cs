@@ -8,7 +8,7 @@ using UnityEngine.Rendering.Universal;
 namespace Vivify.PostProcessing;
 
 // Enqueue once on the live game camera, before other AfterRenderingOpaques consumers.
-// The tagged passes must be additive, depth-read-only, and have no cookie/shadow inputs.
+// The tagged passes must be additive, depth-read-only, and exclude custom cookies and shadows.
 // Lists share the native camera cull and layer filters. Tagged shaders perform the
 // range and cone attenuation, so a retained list can submit unaffected geometry.
 internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
@@ -21,16 +21,17 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
     private static readonly ShaderTagId PointTag = new(StereoDirectionalLightingRequirement.PointPass);
     private static readonly ShaderTagId SpotTag = new(StereoDirectionalLightingRequirement.SpotPass);
 
-    private readonly bool _point, _spot;
+    private readonly bool _point, _spot, _projectedSpot;
     private readonly Draw[] _draws;
     private readonly WeakReference<PunctualPass> _self;
     private readonly Vector4[] _rows = new Vector4[RowCount];
     private GraphicsBuffer? _bank;
 
-    internal PunctualPass(bool point, bool spot)
+    internal PunctualPass(bool point, bool spot, bool projectedSpot)
     {
         _point = point;
         _spot = spot;
+        _projectedSpot = projectedSpot;
         _self = new WeakReference<PunctualPass>(this);
         int capacity = point || spot ? UniversalRenderPipeline.maxVisibleAdditionalLights : 0;
         _draws = new Draw[capacity];
@@ -199,6 +200,14 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
             Matrix4x4 worldToLight = Matrix4x4.Rotate(Quaternion.Inverse(light.transform.rotation));
             Vector3 translation = worldToLight.MultiplyVector(-(Vector3)position);
             worldToLight.SetColumn(3, new Vector4(translation.x, translation.y, translation.z, 1f));
+            if (isSpot && _projectedSpot)
+            {
+                // Keep XYZ in world units for radial attenuation. The original shader
+                // projects XY / W + 0.5 onto its stock texture, with a positive Z gate.
+                float scale = 2f * Mathf.Tan(entry.spotAngle * Mathf.Deg2Rad * 0.5f);
+                if (!(scale > 0f) || float.IsInfinity(scale)) continue;
+                worldToLight.SetRow(3, worldToLight.GetRow(2) * scale);
+            }
             _draws[count++] = new Draw
             {
                 IsSpot = isSpot,
@@ -207,7 +216,7 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
                 Position = position,
                 WorldToLight = worldToLight,
                 Attenuation = new Vector4(attenuation.x, attenuation.z, attenuation.w, 0f),
-                Color = entry.finalColor,
+                Color = LegacySceneInputs.LegacyLightColor(light, entry.finalColor),
             };
         }
 

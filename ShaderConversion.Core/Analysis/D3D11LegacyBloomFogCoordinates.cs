@@ -110,17 +110,18 @@ namespace ShaderConversion.Core
         // also prove a packed pair when the actual SAMPLE reads those same lanes.
         internal static ProgramValidationResult ValidateNativeBloomPair(byte[] vs, Original2021StagePlan vertex,
             byte[] ps, Original2021StagePlan pixel, BufferScalarLocation ratioX, BufferScalarLocation ratioY,
-            BufferScalarLocation offset, BufferScalarLocation sign, int texture, int sampler)
+            BufferScalarLocation offset, BufferScalarLocation sign, int texture, int sampler, bool signedPhysicalEye = false)
         {
             var proof = ValidateBloomFogCoordinates(vs, ratioX, ratioY, offset, null, sign, vertex, new[] { ps }, new[] { pixel },
-                out string semantic, out int index, out int firstLane, packed: true);
+                out string semantic, out int index, out int firstLane, packed: true, signedPhysicalEye: signedPhysicalEye);
             return proof.Success ? ValidateBloomFogSample(ps, pixel, semantic, index, texture, sampler, firstLane) : proof;
         }
 
         private static ProgramValidationResult ValidateBloomFogCoordinates(byte[] program, BufferScalarLocation ratioX,
             BufferScalarLocation ratioY, BufferScalarLocation offset, BufferScalarLocation eye, BufferScalarLocation projectionSign,
             Original2021StagePlan plan, IReadOnlyList<byte[]> fragments, IReadOnlyList<Original2021StagePlan> fragmentPlans,
-            out string varyingSemantic, out int varyingSemanticIndex, out int firstLane, bool packed = false)
+            out string varyingSemantic, out int varyingSemanticIndex, out int firstLane, bool packed = false,
+            bool signedPhysicalEye = false)
         {
             varyingSemantic = null; varyingSemanticIndex = -1; firstLane = -1;
             bool physicalInstance = plan != null;
@@ -173,7 +174,10 @@ namespace ShaderConversion.Core
                         && IsRegister(instruction.Operands[0], Input, instances[0].Register)).ToArray();
                     Require(declarations.Length == 1 && declarations[0].Operands[0].Components == 1
                         && declarations[0].Suffix.SequenceEqual(new[] { InstanceId }), "Physical bloom eye input has no exact system declaration.");
-                    sourceEye = nodes.Make("utof", nodes.Make("and", nodes.Make("input:" + instances[0].Register + ":0"), nodes.Literal(1)));
+                    // A converted MONO program retains ITOF from its original Int32 eye field.
+                    // Both conversions give the same Float32 value for this exact 0-or-1 parity operand.
+                    sourceEye = nodes.Make(signedPhysicalEye ? "itof" : "utof",
+                        nodes.Make("and", nodes.Make("input:" + instances[0].Register + ":0"), nodes.Literal(1)));
                 }
                 else sourceEye = nodes.Make("itof", nodes.Buffer(eye));
                 var sourceOffset = nodes.Buffer(offset);
@@ -273,8 +277,13 @@ namespace ShaderConversion.Core
             return ValidateBloomFogSample(program, plan, varyingSemantic, varyingSemanticIndex, textureRegister, samplerRegister);
         }
 
+        internal static ProgramValidationResult ValidateGeometryBloomFogSample(byte[] program, Original2021StagePlan plan,
+            string semantic, int index, int texture, int sampler)
+            => ValidateBloomFogSample(program, plan, semantic, index, texture, sampler, firstLane: 2, geometryLinked: true);
+
         private static ProgramValidationResult ValidateBloomFogSample(byte[] program, Original2021StagePlan plan,
-            string varyingSemantic, int varyingSemanticIndex, int textureRegister, int samplerRegister, int firstLane = 0)
+            string varyingSemantic, int varyingSemanticIndex, int textureRegister, int samplerRegister, int firstLane = 0,
+            bool geometryLinked = false)
         {
             int lanes = 3 << firstLane;
             if (program == null) throw new ArgumentNullException(nameof(program));
@@ -290,8 +299,11 @@ namespace ShaderConversion.Core
                         && plan.Buffers.All(buffer => buffer.ElementStrideRows == 0)
                         && plan.Textures.Count(texture => texture.Register == textureRegister && texture.Dimension == 3 && !texture.StereoArray) == 1
                         && plan.Samplers.Contains(samplerRegister), "Original-SPI bloom sampling requires its complete non-object-instanced Texture2D source plan.");
-                    var source = D3D11Original2021Source.Preserve(bytes, plan);
-                    if (!source.Success) return new ProgramValidationResult(source.RejectionKind, source.Diagnostics);
+                    if (!geometryLinked)
+                    {
+                        var source = D3D11Original2021Source.Preserve(bytes, plan);
+                        if (!source.Success) return new ProgramValidationResult(source.RejectionKind, source.Diagnostics);
+                    }
                 }
                 RequireValid(textureRegister >= 0 && textureRegister < 128 && samplerRegister >= 0 && samplerRegister < 16,
                     "Invalid legacy bloom-fog texture or sampler metadata register.");
@@ -309,7 +321,8 @@ namespace ShaderConversion.Core
                     "Legacy bloom-fog sample lacks the linked consumed Float32 x/y varying.");
                 uint register = varying[0].Register;
                 var inputDeclarations = shader.Instructions.Where(instruction => instruction.Opcode >= 98 && instruction.Opcode <= 100
-                    && IsRegister(instruction.Operands[0], Input, register)).ToArray();
+                    && IsRegister(instruction.Operands[0], Input, register)
+                    && (!geometryLinked || (instruction.Operands[0].Components & lanes) != 0)).ToArray();
                 Require(inputDeclarations.Length == 1 && inputDeclarations[0].Operands[0].Modifier == 0
                     && (inputDeclarations[0].Operands[0].Components & lanes) == lanes
                     && (inputDeclarations[0].Words[0] >> 11 & 15) >= 1 && (inputDeclarations[0].Words[0] >> 11 & 15) <= 7,

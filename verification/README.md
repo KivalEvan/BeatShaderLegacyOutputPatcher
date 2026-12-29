@@ -12,7 +12,7 @@ From the source root, run the portable suite with .NET 10.
 dotnet run --project verification/ShaderConversion.RegressionTests -c Release
 ```
 
-The [runner](ShaderConversion.RegressionTests/Program.cs) prints the loaded converter and Core paths, module IDs, SHA-256 digests and the result of each case. The suite covers bytecode operands, validation, layout and resource preservation, shader selectors, diagnostics and dependency graphs.
+The [runner](ShaderConversion.RegressionTests/Program.cs) prints the loaded converter and Core paths, module IDs, SHA-256 digests and the result of each case. The suite covers bytecode operands, validation, layout and resource preservation, shader selectors, diagnostics, dependency graphs and [serialized text migrations](ShaderConversion.RegressionTests/SerializedFieldRegressions.cs).
 
 For the smaller operand suite, append `-- --operands-only`. To select a specific converter build, use `BackendReferenceDir`. Set `libs` to the directory containing `ShaderConversion.dll`, `ShaderConversion.Core.dll` and `AssetsTools.NET.dll`.
 
@@ -36,8 +36,8 @@ A useful failure report includes the converter and host versions, input digest, 
 ## Check a Vivify chart
 
 1. Check the converter pair and `Vivify.dll` loaded by the game. Use the [normal loader](../Integrations/Vivify/README.md#use-the-integration) with the exact map revision, characteristic and difficulty.
-2. Exercise [stereo preparation](../docs/VIVIFY.md#before-the-level) on the original bytes with the chart's actual requests, capabilities and writers. A general CLI conversion cannot reproduce the chart plan. Compare the input and output CRCs, byte hashes, blockers, binding names, per-request decisions and repair counters on repeat runs.
-3. Compare the [setup line](../docs/VIVIFY.md#read-the-setup-log) to the plan. A matching CRC verifies the chosen content. Separate menu loading from gameplay checks. Count shared material/pass requests once per chart and report repeated event callbacks separately.
+2. Exercise [stereo preparation](../docs/VIVIFY.md#before-the-level) on the original bytes with the chart's actual requests, capabilities and writers. A general CLI conversion cannot reproduce the chart plan. Verify rejection of an incorrect source CRC. Compare output byte hashes, blockers, binding names, per-request decisions and repair counters on repeat runs.
+3. Compare the [setup line](../docs/VIVIFY.md#read-the-setup-log) to the plan. Check the declared source CRC, the original or converted load path and the byte count. Separate menu loading from gameplay checks. Count shared material/pass requests once per chart and report repeated event callbacks separately.
 4. At the authored cue, check simulation or event state, the selected pass and the output in each eye. Compare a moving effect to a control that changes only that effect. Save the full frame if a center sample is inconclusive. Identify overlapping events that cannot be separated.
 
 ## What to measure

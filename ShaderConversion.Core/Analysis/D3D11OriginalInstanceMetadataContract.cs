@@ -27,6 +27,14 @@ namespace ShaderConversion.Core
         /// <exception cref="ArgumentException">The stage, carrier, metadata, declarations, operand form or member reads disagree.</exception>
         public static OriginalInstanceStagePlan Describe(byte[] program, int stage, OriginalObjectInstanceMode mode, int baseRegister,
             IEnumerable<OriginalInstanceArrayMetadata> arrays, IEnumerable<TextureSlot> textures)
+            => DescribeCore(program, stage, mode, baseRegister, arrays, textures, false);
+
+        internal static OriginalInstanceStagePlan DescribeMeshEyes(byte[] program, int stage, OriginalObjectInstanceMode mode, int baseRegister,
+            IEnumerable<OriginalInstanceArrayMetadata> arrays, IEnumerable<TextureSlot> textures)
+            => DescribeCore(program, stage, mode, baseRegister, arrays, textures, true);
+
+        private static OriginalInstanceStagePlan DescribeCore(byte[] program, int stage, OriginalObjectInstanceMode mode, int baseRegister,
+            IEnumerable<OriginalInstanceArrayMetadata> arrays, IEnumerable<TextureSlot> textures, bool allowIndependentLoops)
         {
             if (program == null || arrays == null || textures == null) throw new ArgumentNullException();
             try
@@ -39,24 +47,26 @@ namespace ShaderConversion.Core
                 var sections = ParseContainer((byte[])program.Clone()); ValidateChecksum(program);
                 var shader = DecodeShader(DxbcProgramModel.ShaderSection(sections).Data); DxbcProgramModel.RequireStage(shader.Version, stage);
                 int returns = shader.Instructions.Count(instruction => instruction.Opcode == Ret);
-                bool pixelLoops = stage == 0 && shader.Instructions.Any(instruction => instruction.Opcode == 48)
+                bool independentLoops = (stage == 0 || allowIndependentLoops) && shader.Instructions.Any(instruction => instruction.Opcode == 48)
                     && !shader.Instructions.Any(instruction => instruction.Opcode == Cut || instruction.Opcode == 19);
                 bool pixelSwitch = stage == 0 && shader.Instructions.Any(instruction => instruction.Opcode == Switch);
                 Require((returns == 1 || stage == 0 && returns > 1) && shader.Instructions.Last().Opcode == Ret
-                    && (pixelLoops || !shader.Instructions.Any(instruction => instruction.Opcode == Continue || instruction.Opcode == 48 || instruction.Opcode == 22))
-                    && (pixelLoops || pixelSwitch || !shader.Instructions.Any(instruction => DxbcStructuredControlFlow.IsSwitchToken(instruction.Opcode)
+                    && (independentLoops || !shader.Instructions.Any(instruction => instruction.Opcode == Continue || instruction.Opcode == 48 || instruction.Opcode == 22))
+                    && (independentLoops || pixelSwitch || !shader.Instructions.Any(instruction => DxbcStructuredControlFlow.IsSwitchToken(instruction.Opcode)
                         || instruction.Opcode == Break || instruction.Opcode == 3)),
                     "Metadata-derived instance arrays require bounded IF/ELSE flow and a terminal return");
                 var flow = DxbcStructuredControlFlow.Create(shader);
                 var inputs = DecodeSignature(sections.Single(section => section.Tag == "ISGN").Data);
                 var outputs = DecodeSignature(sections.Single(section => section.Tag == "OSGN").Data);
-                if (returns > 1 || pixelLoops || pixelSwitch) DxbcAcyclicOutputProof.RequirePixelWrittenAtReturns(shader, outputs, flow);
-                if (pixelLoops)
+                if (stage == 0 && (returns > 1 || independentLoops || pixelSwitch))
+                    DxbcAcyclicOutputProof.RequirePixelWrittenAtReturns(shader, outputs, flow);
+                if (independentLoops)
                     for (int index = 0; index < shader.Instructions.Length; index++)
                         if (flow.EnclosingLoops[index] >= 0)
                             Require(!shader.Instructions[index].Operands.SelectMany(operand => operand.Walk()).Any(operand => operand.Kind == Cb
                                 && (operand.Indices[0].Immediate == baseRegister || metadata.Any(array => array.Register == operand.Indices[0].Immediate))),
-                                "Metadata-derived fragment loops cannot read the native base or instance arrays");
+                                stage == 0 ? "Metadata-derived fragment loops cannot read the native base or instance arrays"
+                                    : "Metadata-derived packed vertex loops cannot read the native base or instance arrays");
                 if (stage == 1) DxbcInstanceStageProof.Carrier(inputs, true);
                 bool transfer = (stage == 1 ? outputs : inputs).Any(input => input.SystemValue == InstanceId || input.Name.Equals("SV_InstanceID", StringComparison.OrdinalIgnoreCase))
                     && !DxbcInstanceStageProof.IsSignatureOnlyCarrier(shader, stage == 1 ? outputs : inputs, stage == 1);
@@ -72,9 +82,12 @@ namespace ShaderConversion.Core
                         "Original texture metadata is missing from the instance read-width proof");
                 var readPlan = new ProgramRetargetingPlan(stage, new ConstantBufferSlot[0], textureSlots, new int[0], new BufferScalarLocation[0], null, new StereoRowMapping[0], false, false);
                 var bindings = metadata.Select(array => DescribeArray(shader, array, readPlan, false)).ToArray();
-                return new OriginalInstanceStagePlan(stage, mode, baseRegister, bindings, transfer);
+                return allowIndependentLoops
+                    ? OriginalInstanceStagePlan.PackedMesh(stage, mode, baseRegister, bindings, transfer, independentLoops)
+                    : new OriginalInstanceStagePlan(stage, mode, baseRegister, bindings, transfer);
             }
-            catch (UnsupportedProgramException error) { throw new ArgumentException(error.Message, nameof(program), error); }
+            catch (UnsupportedProgramException error) when (!allowIndependentLoops)
+            { throw new ArgumentException(error.Message, nameof(program), error); }
         }
 
         /// <summary>Describes unchanged typed fragment arrays accessed only through fixed source rows, without an instance-stage or base contract.</summary>

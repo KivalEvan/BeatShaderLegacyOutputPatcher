@@ -86,6 +86,16 @@ internal sealed class PackedFullscreen
             var custom = evt.customData;
             switch (evt.eventType)
             {
+                // Blit ownership also excludes material references resolved by the
+                // host from the chart, outside the bundle's serialized object graph.
+                case ASSIGN_OBJECT_PREFAB:
+                    if (custom.Get<object>(SABER_PREFAB) is CustomData saber &&
+                        saber.Get<object>(SABER_TRAIL_ASSET) is string trail) chart.Excluded.Add(trail);
+                    continue;
+                case SET_RENDERING_SETTINGS:
+                    if (custom.Get<object>(RENDER_SETTINGS) is CustomData settings &&
+                        settings.Get<object>(nameof(RenderSettings.skybox)) is string sky) chart.Excluded.Add(sky);
+                    continue;
                 case DECLARE_TEXTURE:
                     if (custom.Get<object>(ID_FIELD) is string id && id.Length != 0 && !declarations.TryAdd(id, evt.time))
                         conflicts.Add(id);

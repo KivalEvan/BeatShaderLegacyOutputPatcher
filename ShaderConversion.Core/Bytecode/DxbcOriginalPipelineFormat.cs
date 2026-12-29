@@ -220,6 +220,23 @@ namespace ShaderConversion.Core
             return new Shader { Version = words[0], Instructions = instructions.ToArray() };
         }
 
+        internal static byte[] EncodeGeometry(uint version, IReadOnlyList<Instruction> instructions)
+            => EncodeLinkedStage(version, instructions, GeometryStage);
+
+        // Preserve original control-point indexing and stream declarations with the same
+        // bounded decoder used to admit the linked source stage.
+        internal static byte[] EncodeLinkedStage(uint version, IReadOnlyList<Instruction> instructions, int stage)
+        {
+            RequireValid(stage is GeometryStage or HullStage or DomainStage && version >> 16 == stage, "Linked program model mismatch");
+            var words = new List<uint> { version, 0 };
+            foreach (var instruction in instructions) words.AddRange(instruction.Words);
+            words[1] = checked((uint)words.Count);
+            var data = new byte[checked(words.Count * 4)];
+            for (int i = 0; i < words.Count; ++i) WriteUInt32(data, i * 4, words[i]);
+            DecodeShader(data, stage, false);
+            return data;
+        }
+
         private static Instruction DecodeStreamInstruction(uint[] words, int offset, int opcode)
         {
             RequireValid(words.Length == 3 && words[0] == (3u << 24 | (uint)opcode),

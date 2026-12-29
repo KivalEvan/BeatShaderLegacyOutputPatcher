@@ -31,6 +31,12 @@ namespace ShaderConversion.Core
         /// <remarks>Callers must reproduce both stage-body proofs and complete source selector associations separately.
         /// Rasterizer front-face inputs need no vertex producer; every other consumed component retains exact semantic, type and written-lane checks.</remarks>
         public static ProgramValidationResult ValidateInterface(byte[] vertex, byte[] fragment)
+            => ValidateInterface(vertex, fragment, false);
+
+        internal static ProgramValidationResult ValidatePackedMeshInterface(byte[] vertex, byte[] fragment)
+            => ValidateInterface(vertex, fragment, true);
+
+        private static ProgramValidationResult ValidateInterface(byte[] vertex, byte[] fragment, bool rasterizedMesh)
         {
             if (vertex == null || fragment == null) throw new ArgumentNullException();
             try
@@ -53,6 +59,21 @@ namespace ShaderConversion.Core
                     && eye[0].SemanticIndex == 0 && eye[0].ComponentType == 1 && eye[0].Mask == 1,
                     "Player MONO derivative vertex lacks its scalar UInt32 layer output");
                 var written = DxbcAcyclicOutputProof.RequireWrittenOutsideLoops(vs);
+                if (rasterizedMesh)
+                {
+                    // Position feeds the rasterizer even if the fragment has no position input.
+                    bool found = false;
+                    foreach (var output in outputs)
+                    {
+                        if (output.SystemValue != Position) continue;
+                        Require(!found && output.Name.Equals("SV_Position", StringComparison.OrdinalIgnoreCase) &&
+                            output.SemanticIndex == 0 && output.ComponentType == 3 && output.Mask == 15 &&
+                            (output.UsedMask & 15) == 0 && written.TryGetValue(output.Register, out int lanes) && (lanes & 15) == 15,
+                            "Packed mesh needs one definitely written float4 position outside loops");
+                        found = true;
+                    }
+                    Require(found, "Packed mesh has no rasterizer position");
+                }
                 foreach (var input in inputs.Where(input => input.UsedMask != 0))
                 {
                     if (input.SystemValue == IsFrontFace && input.Name.Equals("SV_IsFrontFace", StringComparison.OrdinalIgnoreCase)

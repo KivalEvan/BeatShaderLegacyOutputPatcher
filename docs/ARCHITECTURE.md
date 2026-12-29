@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [Conversion](CONVERSION.md) · [Prefab rendering](RENDERING.md) · [Vivify scenes](VIVIFY.md) · [Build instructions](DEVELOPMENT.md)
 
-An AssetBundle carries serialized objects, references and compiled shader variants. A renderer also depends on the state the engine supplies during a draw. BSLOP handles the archive at conversion time and supplies changing inputs at draw time.
+An AssetBundle carries serialized objects, references and compiled shader variants. The portable library rewrites the archive. Unity loads the resulting bytes and URP draws compatible passes directly. The consuming mod owns the objects and supplies any live inputs the chosen shaders still require.
 
 Consider a saber with a solid blade, a translucent shell and a trail. The converter can preserve all three materials and their textures. The blade might draw through Unity's normal path, the shell might need a copy of the current camera color, and the trail still needs a mod to generate moving geometry. A single success flag cannot describe all three.
 
@@ -16,36 +16,42 @@ For a shell that distorts the scene behind it, a URP opaque image might be a use
 
 ```mermaid
 flowchart TD
-    App["Consuming mod or tool"]
-    Chart["Vivify<br/>Chart and effect order"]
-    Plugin["BeatShaderRuntime<br/>Shared host and game inputs"]
+    App["Prefab mod or tool"]
+    Chart["Vivify<br/>Chart and effects"]
+    Plugin["BeatShaderRuntime<br/>Shared host"]
     Adapter["ShaderConversion.Unity<br/>Bindings and passes"]
     Converter["ShaderConversion<br/>Bundles and rules"]
     Core["ShaderConversion.Core<br/>Bytecode analysis"]
     Engine["Unity and URP<br/>Draws and Render Graph"]
-    App -->|Offline conversion| Converter
-    Chart -->|Chart requests| Converter
-    Chart -->|Effects| Engine
-    App -->|Preparation| Adapter
+    App -->|Original bytes| Converter
+    App -->|Prepare a prefab| Adapter
     Plugin -->|Hosts| Adapter
     Adapter --> Converter
-    Converter --> Core
     Adapter -->|Schedules| Engine
-    App -->|Owns scene objects| Engine
+    Chart -->|Bundle and chart| Converter
+    Chart -->|Loads and renders| Engine
+    Converter --> Core
 ```
 
-The arrows show calls and ownership. The core has no Unity dependency. The [runtime plugin](../RuntimeMod/README.md) publishes a shared provider through the adapter, so a consumer can discover it without referencing the plugin assembly. Tools such as the CLI can stop at portable conversion.
+The arrows show calls and ownership. The consuming mod owns its scene objects. The [runtime plugin](../RuntimeMod/README.md) publishes a shared provider through the adapter, so a consumer can discover it without referencing the plugin assembly. Tools such as the CLI can stop at portable conversion. The core has no Unity dependency.
 
 ## Pick the smallest route that fits
 
-Vivify owns its scene cameras, effect order and draw calls. It can prepare [native particle passes](VIVIFY.md#particle-renderers) and recover [authored text materials](VIVIFY.md#textmeshpro-fonts) during loading. Its [stereo integration](VIVIFY.md) uses the pure converter and supplies live inputs directly in those camera passes. It does not register the scene with the optional prefab runtime.
+Vivify owns its scene cameras, effect order and draw calls. Its [Windows 2021 integration](../Integrations/Vivify/README.md#which-bundle-loads) calls the portable library during level setup. It can prepare [native particle passes](VIVIFY.md#particle-renderers) and recover [authored text materials](VIVIFY.md#textmeshpro-fonts). The integration supplies live inputs through Vivify's renderer without registering the scene with the prefab runtime.
+
+| When | What the Vivify path does |
+| --- | --- |
+| Level setup | Check the original CRC, collect the selected chart's draws and potential input overrides, then prepare one compatible set of bytes and binding decisions. Two difficulties can require different plans. |
+| Unity load | Pass the original or rewritten bytes to `AssetBundle.LoadFromMemory`. The loader leaves the file intact and keeps no converted bundle cache between levels. |
+| Camera rendering | Let URP draw native passes. Supply only the [live inputs](VIVIFY.md#during-rendering) requested by the plan, such as a depth texture, a light buffer or an ordered capture. |
+| Level exit | Retire the level's texture bindings, histories and buffers. A later level prepares its own inputs. |
 
 | Question | Entry point | Result you must handle |
 | --- | --- | --- |
 | Can this bundle convert without any shader service at runtime? | `BundleConverter.ConvertForDirectLoad` | Complete direct output or a diagnostic. Other routes may still work. |
 | What can the converter transform and what inputs will it need? | `BundleConverter.Convert` or `ConvertAsync` | Byte array, per-shader reports, diagnostics and runtime obligations. |
 | Does the caller own a chart's objects, cameras and fullscreen draws? | [`PrepareStereoRendering` or `PrepareStereoRenderingWithRepairs`](VIVIFY.md#before-the-level) | A chart-specific plan with optional replacement bytes, scene blockers, required inputs and a decision for every requested material and pass. |
-| Does a loader also need to remove scripts or accept a shader-free bundle? | `BundleUpdater.Update` or `UpdateAsync` | An update result with separate script and shader stages. |
+| Does a loader need field upgrades, a shader-free bundle or optional script removal? | `BundleUpdater.Update` or `UpdateAsync` | [Bundle preparation](../ShaderConversion/README.md#bundle-preparation) reports field changes, script removal and shader conversion separately. |
 | Can a loader prepare different treatments for different renderers? | `PreparedCurrentUrpForwardBundle.PrepareStandaloneAsset` | A completed update and the optional objects needed to load and bind it. |
 | Can the loader isolate unsupported shaders with verified local references? | `PrepareStandaloneAssetWithLocalShaderRecovery` | An explicit partial result may be available. Affected groups still need to be held. |
 | Are several archives linked by original dependencies? | [Original-content plans](../ShaderConversion.Unity/README.md#experimental-original-content-load-only-ownership) | A distinct experimental graph and lease contract. |

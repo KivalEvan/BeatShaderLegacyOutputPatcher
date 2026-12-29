@@ -1,14 +1,29 @@
 # Vivify for Beat Saber 1.47
 
-This experimental build integrates BSLOP into [StevenTheDemon's Vivify fork at e808fab](https://github.com/StevenTheDemon/Vivify/tree/e808fab0e39b5ce298d4d511fc6045c2ba0fb4d4). It reuses Vivify's chart events, prefab pools and URP renderer. The [patch](Vivify-1.47.patch) connects the Windows 2021 loader and adjusts the camera, capture and effect lifetimes. [BSLOP](BSLOP) contains the integration code. The [stereo contract](../../docs/VIVIFY.md) explains what the converter changes.
+This experimental integration lets [Vivify at e808fab](https://github.com/StevenTheDemon/Vivify/tree/e808fab0e39b5ce298d4d511fc6045c2ba0fb4d4) load legacy Windows 2021 bundles on Beat Saber 1.47. It calls BSLOP when a level loads. Keep the original bundle and its declared checksum in the map. There is no offline conversion step.
+
+The [patch](Vivify-1.47.patch) connects the [loader](BSLOP/BlitBundleLoader.cs) to StevenTheDemon's fork and adjusts camera, capture and effect lifetimes. Vivify owns chart events, prefab pools and the URP renderer. This integration runs independently of `ShaderConversion.Unity.dll` and `BeatShaderRuntime.dll`.
 
 ## Use the integration
 
 Use Beat Saber `1.47.0_38915`, Unity `6000.3.19f1`, Direct3D 11 and active Single Pass Instanced XR. The [manifest](Vivify.manifest.json) lists the required mods. Map dependencies are separate.
 
-1. Build against the matching game and mod references. With the game closed, keep one `Vivify.dll` in `Plugins` and one compatible converter pair and dependencies in `Libs`. The prefab adapter and Beat Shader Runtime are optional for other consumers.
-2. Load a level normally with Heck debug mode off. Vivify keeps its native selection order. When it selects the Windows 2021 fallback, check the [setup fields](../../docs/VIVIFY.md#read-the-setup-log).
-3. Inspect the relevant scene and fullscreen draws in both eyes at their authored times. The loader leaves the original map files intact.
+1. [Build the plugin](#build-from-source) against the matching game and mod references. With the game closed, back up any files you will replace. Keep one `Plugins/Vivify.dll`. Put the matching `ShaderConversion.dll`, `ShaderConversion.Core.dll` and [player-compatible dependencies](../../ShaderConversion/DEPENDENCY-LICENSES.txt) in `Libs`.
+2. Load a level normally with Heck debug mode off. Look for `[BSLOP] Vivify source=` in the game log. Use the table below if the line is missing.
+3. Inspect the scene and fullscreen effects in each eye at the times the chart uses them. Check any `[BSLOP] Vivify degraded` lines against the [rendering contract](../../docs/VIVIFY.md#read-the-setup-log).
+
+## Which bundle loads
+
+The pinned build looks for `bundleWindows6000_3.vivify` first. If that file is absent, the fallback order is Windows 2021, 2022, 6000_0 and 2019. Only `bundleWindows2021.vivify` enters the BSLOP loader.
+
+| Selected path | Behavior |
+| --- | --- |
+| Normal Windows 2021 load on D3D11 with active Single Pass Instanced XR | BSLOP checks the source CRC, prepares the chart's materials and passes, and gives Unity the selected bytes in memory. `load=original` means the original bytes were used. `load=converted` means the converter produced a private copy. Neither path writes a file or caches a converted bundle between levels. |
+| Normal Windows 2021 load on another graphics API, inactive XR or multipass | Unity loads the original file with the declared CRC. The conversion setup line is absent. |
+| Any other selected bundle | Vivify uses its normal file loader. |
+| Heck debug mode | Vivify loads the selected file directly, bypassing conversion and the chart CRC check. |
+
+Both normal Windows 2021 paths require a nonzero `_windows2021` checksum. A missing or mismatched checksum stops the load. Keep the chart's original value. A failed conversion does not trigger a retry with unchecked bytes.
 
 ## Build from source
 
@@ -28,22 +43,23 @@ and dotnet build Integrations/Vivify/Vivify.csproj -c Release \
     "-p:VivifyDir=$fork" "-p:BeatSaberDir=$game"
 ```
 
-To use an existing matching converter pair, set `-p:BSLOPLibs=/path/to/Libs`. Use .NET Framework compatible dependencies in the player. The .NET Standard build can select different NuGet binaries. Keep [the upstream license](LICENSE.Vivify.txt), the BSLOP license, dependency licenses and third-party notices with redistributed files.
+The plugin is written to `Integrations/Vivify/bin/Release/net48/Vivify.dll`. The converter pair is in `ShaderConversion/bin/Release/netstandard2.0/`.
+
+To use an existing matching converter pair, set `-p:BSLOPLibs=/path/to/Libs`. Check for compatible copies of `AssetsTools.NET`, `K4os.Compression.LZ4`, `System.Buffers`, `System.Memory`, `System.Numerics.Vectors` and `System.Runtime.CompilerServices.Unsafe` in the player. Use .NET Framework compatible builds of these dependencies. The .NET Standard build can select different NuGet binaries.
+
+Keep [the upstream license](LICENSE.Vivify.txt), the [BSLOP license](../../LICENSE), [dependency licenses](../../ShaderConversion/DEPENDENCY-LICENSES.txt) and [third-party notices](../../ShaderConversion.Core/THIRD-PARTY-NOTICES.txt) with redistributed files.
 
 The side project defines `V1_47_0` and `LATEST`. It omits the obsolete `IndexMirrorByHash` patch and `MainEffectRenderer` source from the pinned fork. It builds against the game's Mono reference surface and uses the assembly publicizer at build time. Do not ship the reference assemblies.
 
-## Boundaries
+## What to check in the player
 
-The loader requires a nonzero `_windows2021` CRC for the selected 2021 file. Inactive XR, multipass and other graphics APIs stay on Vivify's file loader. Heck debug mode retains its upstream direct loading path. Windows 2019 conversion is outside this integration.
+| Effect | Expected behavior and limits |
+| --- | --- |
+| [Meshes and particles](../../docs/VIVIFY.md#particle-renderers) | Eligible passes draw through URP. Check the body and trail separately. Conversion preserves references but cannot supply missing geometry, script behavior or an absent AudioLink feed. |
+| [Text](../../docs/VIVIFY.md#textmeshpro-fonts) | Check the authored atlas and material, inline sprites and word wrapping. The `text` count covers rewritten shaders. Serialized field changes have their own result count. The loader reports non-emissive bloom blending as degraded. |
+| [Lighting](../../docs/VIVIFY.md#which-lighting-settings-apply) | A visible surface can still lack shadows. Indexed lighting uses the first four per-object slots. A chart that sets the pixel-light budget keeps the separate additive route where supported. |
+| Realtime reflections | Check the mono cubemap faces separately from the stereo receiver. Eligible reflection cameras reuse the lighting passes for the selected receiver layers. |
+| [Transparency](../../docs/VIVIFY.md#a-transparent-draw-before-refraction) | The opaque camera image omits earlier transparent draws. Some sprites can blend against the destination instead. Multisampling and overlapping fragments can change the result. |
+| [Fullscreen effects](../../docs/VIVIFY.md#fullscreen-sources-and-history) | XR mesh blits use a reusable property block for the full source image. Object texture transforms stay intact. A packed history reader waits for a valid first write and skips incompatible views. |
 
-The adapter uses the lighting and color approximations in [the rendering contract](../../docs/VIVIFY.md). Fullscreen draws sample the entire source image even when a material stores zero tiling. The draw uses a temporary property block. Object materials keep their own texture transforms. Eligible mesh and particle base passes use the native URP draw list. Matching warmup entries follow a retagged unlit pass. Eligible unlit shaders can keep global numeric inputs and the optional AudioLink texture. The loader leaves these bindings to Unity. A map can load without a provider and still lack its audio response. Other effects can require the camera color, light inputs or additional draws. Inspect each active draw with the inputs it actually reads.
-
-On Beat Saber `1.47.0_38915` with Unity `6000.3.19f1`, eligible terrain, sprites, note materials and particles can use their authored stereo variants. The adapter can request stock camera depth, use URP environment color and select a shader’s own disabled branch for unavailable light volumes. Soft particles and additional vertex lights must remain off on paths that rely on their absence. A mod that changes these assumptions during playback can invalidate the result. Material references and script components stay in the bundle.
-
-On a verified host the converter can route [ordered and instanced unlit particle passes](../../docs/VIVIFY.md#particle-renderers) through Unity's native renderer. It can also restore a [legacy TextMeshPro material reference](../../docs/VIVIFY.md#textmeshpro-fonts) before Vivify checks for a fallback font. The asset supplies the font, atlas and styling.
-
-The loader reports **degraded** when a qualifying sprite blends with the current destination in place of an anonymous background capture. It checks ownership, both shader variants and chart writes before loading. This can preserve earlier transparent lettering, but multisampling, overlapping fragments in a draw or runtime opacity outside 0 to 1 can change the result. The log identifies this case with `anonymous sprite background uses destination blending`.
-
-A named or per-draw capture can depend on earlier transparent draws. The stock opaque image cannot reproduce that timing. A material kept on its prior route may therefore still be missing or look different.
-
-Packed fullscreen effects are experimental. The loader checks material use and chart ordering before requesting a private two-eye source or history binding. A history effect waits for its first valid write and skips frames where the texture or viewport is incompatible. Shared materials, procedural sources and other texture bindings may retain the original program. Missing shaders and external animation scripts are outside this repair.
+The adapter checks the player profile and chart events before enabling optional repairs. Other mods that change camera inputs, lighting modes or global keywords during playback can invalidate those assumptions. See [coverage and blockers](../../docs/COVERAGE.md) for the difference between an accepted archive and a visible effect.

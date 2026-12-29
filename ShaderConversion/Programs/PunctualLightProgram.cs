@@ -17,7 +17,8 @@ namespace ShaderConversion
         // Change only the proved per-light inputs and attenuation sample results.
 
         internal static byte[] Adapt(byte[] unshadowed, OriginalSpiPipelineSourceLayout ps, int globals, int matrixRow,
-            int lightBuffer, OriginalSpsSourceTexture first, OriginalSpsSourceTexture radial, bool rangeRelative)
+            int lightBuffer, OriginalSpsSourceTexture first, OriginalSpsSourceTexture radial, bool rangeRelative,
+            bool allowSm4Point = false, bool projectedSpot = false)
         {
             bool spot = radial != null;
             Check(ps != null && ps.Plan.Stage == 0 && globals != lightBuffer && matrixRow >= 0,
@@ -38,9 +39,10 @@ namespace ShaderConversion
                     member.Parameter.NumericType == UnityShaderNumericType.Float32) == 1,
                 "Punctual migration requires one aligned Float32 world-to-light matrix");
             var source = DxbcOriginalPipelineFormat.Parse(unshadowed, 0);
-            Check(source.Shader.Version == 0x50u, "Punctual migration requires an original SM5 pixel stage");
+            bool sm4 = allowSm4Point && !spot && rangeRelative && source.Shader.Version == 0x40u;
+            Check(source.Shader.Version == 0x50u || sm4, "Unsupported original punctual pixel model");
             var instructions = source.Shader.Instructions;
-            var samples = VerifyExpressions(source, globals, matrixRow, first, radial);
+            var samples = VerifyExpressions(source, globals, matrixRow, first, radial, ps.Plan.Textures, sm4);
             var lightDeclarations = instructions.Where(instruction => instruction.Opcode == DclCb &&
                 instruction.Operands[0].Indices[0].Immediate == lightBuffer).ToArray();
             Check(lightDeclarations.Length == 1 && lightDeclarations[0].Operands[0].Indices[1].Immediate > AttenuationRow,
@@ -58,7 +60,7 @@ namespace ShaderConversion
             // unlit for branches that skip the light, then test the final factor at
             // exit after all authored derivatives have been evaluated.
             var gate = instructions[samples.GateAt].Operands[0];
-            int gateLane = SingleLane(gate.Components);
+            int gateLane = spot ? SingleLane(gate.Components) : samples.ResultLane;
             Check(gate.Kind == Temp && gate.Selection == 0 && gate.Modifier == 0 && gateLane >= 0 && Reg(gate) >= 0,
                 "Punctual lighting needs a scalar attenuation result");
             bool initialized = false;
@@ -73,8 +75,8 @@ namespace ShaderConversion
                 if (instruction.Opcode == Ret)
                     output.Add(InstructionOf(DiscardZero, Scalar(Temp, scratch, 2)));
                 if (at == samples.RadialAt)
-                    EmitRadial(output, instruction, samples.RadialRegister, samples.RadialLane, lightBuffer, scratch, rangeRelative);
-                else if (at == samples.CookieAt)
+                    EmitRadial(output, instruction, samples.RadialRegister, samples.RadialLane, samples.ResultLane, lightBuffer, scratch, rangeRelative, sm4);
+                else if (at == samples.CookieAt && !projectedSpot)
                     EmitCone(output, instruction, samples.LocalRegister, lightBuffer, scratch);
                 else if (instruction == temporary)
                     output.Add(DecodeInstruction(new[] { temporary.Words[0], (uint)scratch + 1u }));
@@ -133,7 +135,7 @@ namespace ShaderConversion
         }
 
         private static void EmitRadial(List<Instruction> output, Instruction sample, int distanceRegister,
-            int distanceLane, int lights, int scratch, bool rangeRelative)
+            int distanceLane, int resultLane, int lights, int scratch, bool rangeRelative, bool sm4)
         {
             var x = Scalar(Temp, scratch, 0);
             var y = Scalar(Temp, scratch, 1);
@@ -161,8 +163,11 @@ namespace ShaderConversion
                 output.Add(InstructionOf(Mad | Saturate, setY, Negate(y), y, Literal(One)));
                 output.Add(InstructionOf(Mul, setY, y, y));
             }
-            output.Add(InstructionOf(DxbcStructuredParticleFormat.Rcp, setX, x));
-            output.Add(InstructionOf(Mul, sample.Operands[0].Words, x, y));
+            output.Add(sm4 ? InstructionOf(Divide, setX, Literal(One), x)
+                : InstructionOf(DxbcStructuredParticleFormat.Rcp, setX, x));
+            var destination = sample.Operands[0].Components == 1 << resultLane
+                ? sample.Operands[0].Words : Destination(Reg(sample.Operands[0]), 1 << resultLane);
+            output.Add(InstructionOf(Mul, destination, x, y));
         }
 
         private static void EmitCone(List<Instruction> output, Instruction sample, int local, int lights, int scratch)
@@ -190,9 +195,9 @@ namespace ShaderConversion
             return DecodeInstruction(new[] { token }.Concat(operands.SelectMany(operand => operand)).ToArray());
         }
 
-        private static (int RadialAt, int RadialRegister, int RadialLane, int CookieAt, int LocalRegister, int GateAt) VerifyExpressions(
+        private static (int RadialAt, int RadialRegister, int RadialLane, int ResultLane, int CookieAt, int LocalRegister, int GateAt) VerifyExpressions(
             DxbcOriginalPipelineFormat.Decoded decoded, int globals, int matrixRow, OriginalSpsSourceTexture first,
-            OriginalSpsSourceTexture radial)
+            OriginalSpsSourceTexture radial, IReadOnlyList<TextureSlot> textures, bool sm4)
         {
             bool spot = radial != null;
             var code = decoded.Shader.Instructions;
@@ -201,7 +206,7 @@ namespace ShaderConversion
             for (int at = 0; at < code.Length; ++at)
                 foreach (int next in flow.Successors[at])
                     if (next < code.Length) predecessors[next].Add(at);
-            int radialAt = FindSample(spot ? radial : first, 0);
+            int radialAt = FindSample(spot ? radial : first, 0, out int resultLane);
             var radialSource = code[radialAt].Operands[1];
             var radius = Origin(radialSource, 0, radialAt);
             Check(radius == Origin(radialSource, 1, radialAt) && IsPlain(code[radius.At], Dp3),
@@ -214,6 +219,7 @@ namespace ShaderConversion
             var add = code[matrixAddAt];
             Check(IsPlain(add, Add) && IsColumn(add.Operands[2], 3), "Native matrix is missing its affine fourth column");
             int accumulator = Reg(add.Operands[0]), coord = -1;
+            int matrixYAt = -1, matrixXAt = -1, matrixZAt = -1;
             for (int lane = 0; lane < (spot ? 4 : 3); ++lane)
             {
                 var mulZ = Origin(add.Operands[1], lane, matrixAddAt);
@@ -226,6 +232,12 @@ namespace ShaderConversion
                 Check(mulY.Lane == lane && IsPlain(code[mulY.At], Mul), "Matrix Y term is not a direct MUL");
                 var y = code[mulY.At].Operands;
                 if (coord < 0) coord = Reg(y[1]);
+                if (!spot)
+                {
+                    if (lane == 0) (matrixYAt, matrixXAt, matrixZAt) = (mulY.At, mulX.At, mulZ.At);
+                    Check((mulY.At, mulX.At, mulZ.At) == (matrixYAt, matrixXAt, matrixZAt),
+                        "Point matrix lanes use different accumulation instructions");
+                }
                 Check(IsColumn(z[1], 2) && IsColumn(x[1], 0) && IsColumn(y[2], 1) &&
                     Lane(add.Operands[2], lane) == lane && Lane(z[1], lane) == lane &&
                     Lane(x[1], lane) == lane && Lane(y[2], lane) == lane &&
@@ -237,8 +249,18 @@ namespace ShaderConversion
                 signature.SystemValue == 0 && signature.ComponentType == 3 && (signature.Mask & 7) == 7) == 1,
                 "Matrix lacks one Float32 TEXCOORD.xyz source");
             Check(flow.EnclosingLoops[radialAt] < 0, "Punctual attenuation is evaluated inside a loop");
-            if (!spot) return (radialAt, Reg(radialSource), Lane(radialSource, 0), -1, -1, radialAt);
-            int cookieAt = FindSample(first, 3);
+            if (!spot)
+            {
+                // The host supplies unscaled matrix columns. The radial replacement applies the range scale,
+                // so each changed value must be private to that expression until its lanes are overwritten.
+                RequirePointUse(matrixYAt, matrixXAt, 3);
+                RequirePointUse(matrixXAt, matrixZAt, 3);
+                RequirePointUse(matrixZAt, matrixAddAt, 1);
+                RequirePointUse(matrixAddAt, radius.At, 1, 2);
+                RequirePointUse(radius.At, radialAt, 1);
+                return (radialAt, Reg(radialSource), Lane(radialSource, 0), resultLane, -1, -1, radialAt);
+            }
+            int cookieAt = FindSample(first, 3, out _);
             for (int lane = 0; lane < 3; ++lane)
                 Check(Definition(accumulator, lane, cookieAt) == (matrixAddAt, lane),
                     "Spot cookie would read overwritten matrix coordinates");
@@ -273,9 +295,9 @@ namespace ShaderConversion
             int gateAt = NextMatch(radialAt, i => IsPlain(code[i], Mul) &&
                 code[i].Operands.Skip(1).Any(operand => DirectTemp(operand, Reg(radialResult), SingleLane(radialResult.Components))) &&
                 code[i].Operands.Skip(1).Any(operand => DirectTemp(operand, Reg(prod[0]), scalar)));
-            return (radialAt, Reg(radialSource), Lane(radialSource, 0), cookieAt, accumulator, gateAt);
+            return (radialAt, Reg(radialSource), Lane(radialSource, 0), resultLane, cookieAt, accumulator, gateAt);
 
-            int FindSample(OriginalSpsSourceTexture texture, int component)
+            int FindSample(OriginalSpsSourceTexture texture, int component, out int lane)
             {
                 var candidates = Enumerable.Range(0, code.Length).Where(at => !DxbcOriginalPipelineFormat.IsDeclaration(code[at].Opcode)
                     && code[at].Operands.Any(o => o.Kind == Resource && Reg(o) == texture.Register)).ToArray();
@@ -288,9 +310,54 @@ namespace ShaderConversion
                     a[2].Selection == 1 && a[2].Modifier == 0 && a[3].Kind == Sampler && a[3].Modifier == 0 && Reg(a[3]) == texture.SamplerRegister &&
                     ((instruction.Words[0] & 0x80000000u) == 0 || a[0].Start == 3),
                     "Native light resource is not an ordinary SAMPLE with its own sampler");
-                int lane = SingleLane(a[0].Components);
+                lane = SingleLane(a[0].Components);
+                if (lane == -1 && sm4 && !spot && a[0].Components == 15 && a[2].Components == 0xe4)
+                {
+                    // Older compilers can write RGBA even when only the radial red result escapes.
+                    D3D11CurrentUrpForwardAdapter.DeadUntilWritten(code, flow, at + 1, Reg(a[0]), 14, textures);
+                    lane = 0;
+                }
                 Check(lane != -1 && Lane(a[2], lane) == component, "Native sample does not return its exact scalar channel");
                 return at;
+            }
+            void RequirePointUse(int producerAt, int consumerAt, int consumerOperand, int otherConsumerOperand = -1)
+            {
+                var destination = code[producerAt].Operands[0];
+                int register = Reg(destination);
+                var visited = new HashSet<int>();
+                var work = new Stack<int>();
+                for (int lane = 0; lane < 4; ++lane)
+                {
+                    int mask = 1 << lane;
+                    if ((destination.Components & mask) == 0) continue;
+                    visited.Clear();
+                    work.Push(producerAt + 1);
+                    while (work.Count != 0)
+                    {
+                        int at = work.Pop();
+                        if (at == code.Length || !visited.Add(at)) continue;
+                        var instruction = code[at];
+                        var operands = instruction.Operands;
+                        int destinations = DxbcOriginalPipelineFormat.IsDeclaration(instruction.Opcode)
+                            ? operands.Length : DxbcStructuredControlFlow.DestinationCount(instruction.Opcode);
+                        bool overwritten = false;
+                        for (int pos = 0; pos < operands.Length; ++pos)
+                        {
+                            var operand = operands[pos];
+                            bool sameRegister = operand.Kind == Temp && Reg(operand) == register;
+                            if (pos < destinations)
+                                overwritten |= sameRegister && operand.Selection == 0 && (operand.Components & mask) != 0;
+                            else if (sameRegister && (at != consumerAt || pos != consumerOperand && pos != otherConsumerOperand))
+                                Check((D3D11OriginalSpiPipelineSource.ReadMask(instruction, pos, textures) & mask) == 0,
+                                    "Point light coordinates or radius have an additional consumer");
+                            Check(operand.Walk().Skip(1).All(nested => nested.Kind != Temp || Reg(nested) != register ||
+                                nested.Selection == 2 && nested.Components != lane),
+                                "Point light coordinates or radius feed an indirect operand");
+                        }
+                        if (!overwritten)
+                            foreach (int next in flow.Successors[at]) work.Push(next);
+                    }
+                }
             }
             void CheckMatrixOrigin(Operand operand, int operandLane, int before, int matrixLane)
             {
@@ -309,17 +376,43 @@ namespace ShaderConversion
             }
             (int At, int Lane) Definition(int reg, int physicalLane, int before)
             {
+                if (sm4)
+                {
+                    // The proxy-occlusion branch may join between local coordinates and the radial DP3.
+                    // Every incoming acyclic path must reach the same dominating component write.
+                    int definition = -1;
+                    var work = new Stack<int>();
+                    var visited = new HashSet<int>();
+                    work.Push(before);
+                    while (work.Count != 0)
+                    {
+                        int at = work.Pop();
+                        if (!visited.Add(at)) continue;
+                        Check(predecessors[at].Count != 0, "Light expression has an undefined path");
+                        foreach (int previous in predecessors[at])
+                        {
+                            Check(previous < at, "Light expression crosses a loop");
+                            if (!Writes(code[previous])) { work.Push(previous); continue; }
+                            Check(definition == -1 || definition == previous, "Light expression has more than one incoming producer");
+                            definition = previous;
+                        }
+                    }
+                    Check(definition >= 0, "Light expression has no dominating producer");
+                    return (definition, physicalLane);
+                }
                 while (before > 0 && predecessors[before].Count == 1 && predecessors[before][0] == before - 1 &&
                     flow.Successors[before - 1].Length == 1)
                 {
                     var instruction = code[--before];
                     if (DxbcOriginalPipelineFormat.IsDeclaration(instruction.Opcode)) break;
-                    if (instruction.Operands.Take(DxbcStructuredControlFlow.DestinationCount(instruction.Opcode))
-                        .Any(dst => dst.Kind == Temp && Reg(dst) == reg && (dst.Components & (1 << physicalLane)) != 0))
-                        return (before, physicalLane);
+                    if (Writes(instruction)) return (before, physicalLane);
                 }
                 ShaderFields.Require(false, "Light expression producer was outside the exact straight-line block");
                 return default;
+
+                bool Writes(Instruction instruction) => !DxbcOriginalPipelineFormat.IsDeclaration(instruction.Opcode)
+                    && instruction.Operands.Take(DxbcStructuredControlFlow.DestinationCount(instruction.Opcode))
+                        .Any(dst => dst.Kind == Temp && Reg(dst) == reg && (dst.Components & (1 << physicalLane)) != 0);
             }
             int NextMatch(int at, Func<int, bool> match)
             {

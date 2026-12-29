@@ -120,6 +120,37 @@ namespace ShaderConversion
                 vertexSelector = row;
                 vertexStereo++;
             }
+            bool OnlyVertexAndFragment() =>
+                Number(pass, "m_ProgramMask") == 6 &&
+                Items(Field(pass, "progGeometry"), "m_SubPrograms").Count == 0 &&
+                Items(Field(pass, "progHull"), "m_SubPrograms").Count == 0 &&
+                Items(Field(pass, "progDomain"), "m_SubPrograms").Count == 0;
+
+            // Some fullscreen passes generate color or read only a history buffer.
+            // Report absence only for one complete plain/stereo pair at the same tier.
+            // A misspelled property or a binding on any other stage stays unsupported.
+            bool UnboundSource()
+            {
+                if (vertexStereo != 1 || vs.Count != 2 || ps.Count != 2 || !OnlyVertexAndFragment() ||
+                    properties == null || !properties.TryGetValue(source, out var property) || Number(property, "m_Type") != 4 ||
+                    Number(Field(property, "m_DefTexture"), "m_TexDim") != 2) return false;
+                long tier = Number(vertexSelector, "m_ShaderHardwareTier");
+                return CheckStage(vs, vertexSelector, true) && CheckStage(ps, pixelSelector, false);
+
+                bool CheckStage(IList<AssetTypeValueField> rows, AssetTypeValueField stereoRow, bool vertex)
+                {
+                    foreach (var row in rows)
+                    {
+                        if (Number(row, "m_ShaderHardwareTier") != tier || Items(row, "m_LocalKeywordIndices").Count != 0 ||
+                            Items(row, Globals).Count != (row == stereoRow ? 1 : 0)) return false;
+                        foreach (var t in Items(row, "m_TextureParams"))
+                            if (Name(Number(t, "m_NameIndex")) == source) return false;
+                        if (row != stereoRow) ReadBoundProgram(row, vertex);
+                    }
+                    return true;
+                }
+            }
+
             foreach (var row in ps)
             {
                 if (!HasStereo(row)) continue;
@@ -133,16 +164,14 @@ namespace ShaderConversion
                         ShaderSerializationSchema.MultisampledTexture(textureParam)) return StereoBlitStatus.Unsupported;
                     declared = true;
                 }
-                if (!declared) return StereoBlitStatus.Unsupported;
+                if (!declared)
+                    return !capturedScene && UnboundSource() ? StereoBlitStatus.UnboundSource : StereoBlitStatus.Unsupported;
                 pixelStereo++;
             }
             if (vertexStereo != 0 || pixelStereo != 0)
             {
                 if (vertexStereo == 0 || pixelStereo == 0) return StereoBlitStatus.Unsupported;
-                if (repairStaticEyes && vertexStereo == 1 && pixelStereo == 1 && Number(pass, "m_ProgramMask") == 6 &&
-                    Items(Field(pass, "progGeometry"), "m_SubPrograms").Count == 0 &&
-                    Items(Field(pass, "progHull"), "m_SubPrograms").Count == 0 &&
-                    Items(Field(pass, "progDomain"), "m_SubPrograms").Count == 0 &&
+                if (repairStaticEyes && vertexStereo == 1 && pixelStereo == 1 && OnlyVertexAndFragment() &&
                     Number(vertexSelector, "m_ShaderHardwareTier") == Number(pixelSelector, "m_ShaderHardwareTier") &&
                     vertexProgram.Keywords.SequenceEqual(pixelProgram.Keywords) &&
                     vertexProgram.LocalKeywords.SequenceEqual(pixelProgram.LocalKeywords))

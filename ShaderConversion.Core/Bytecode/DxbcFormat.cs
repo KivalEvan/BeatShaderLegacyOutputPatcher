@@ -645,6 +645,14 @@ namespace ShaderConversion.Core
             return elements.ToArray();
         }
 
+        // Write only to a private copy of a decoded ISGN table.
+        internal static void SetInputMasks(byte[] data, int index, byte declared, byte used)
+        {
+            int cursor = checked(SignatureHeaderSizeBytes + index * SignatureElementSizeBytes);
+            data[cursor + 20] = declared;
+            data[cursor + 21] = used;
+        }
+
         internal static byte[] AppendSignature(byte[] data, string name, uint system, int register, int usedMask)
         {
             var elements = DecodeSignature(data);

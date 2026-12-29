@@ -52,6 +52,7 @@ internal static class Program
             MetadataCohortRegressions.Run(Run);
             MixedSourcePreservationRegressions.Run(Run);
             VertexLightingBankRegressions.Run(Run);
+            SerializedFieldRegressions.Run(Run);
             if (selectorFixture)
                 Run("Source selector fixture preserves variants, qualified links and rollback", () =>
                     SelectorFixtureChecks.Run(args[1], args[2], args[3], args[4]));

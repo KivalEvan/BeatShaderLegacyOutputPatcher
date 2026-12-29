@@ -50,6 +50,11 @@ namespace ShaderConversion
             IReadOnlyList<BufferBindingEdit> bufferEdits, string source, string target, int slot)
             => Inspect(program, record, name, bufferEdits, null, false, copyOutput: true, (source, target, slot));
 
+        internal static byte[] BindMainShadow(UnityProgram program, AssetTypeValueField record, Func<long, string> name,
+            IReadOnlyList<BufferBindingEdit> edits, int slot)
+            => Inspect(program, record, name, edits, null, false, true,
+                ("_ShadowMapTexture", "_MainLightShadowmapTexture", slot), mainShadow: true);
+
         // Remove only the authenticated texture span. No surviving register is renumbered.
         internal static byte[] RemoveCapture(UnityProgram program, AssetTypeValueField record,
             Func<long, string> name, string resource)
@@ -72,8 +77,12 @@ namespace ShaderConversion
                 TargetSize = checked((int)Number(source, "m_Size")) };
             edit.ParameterOffsets.Add(sourceVector, null);
             return Inspect(program, record, name, new[] { edit }, null, false, true, null,
-                (targetBuffer, targetSize, targetSlot, targetVector));
+                (targetBuffer, targetSize, targetSlot, targetVector, null));
         }
+
+        internal static byte[] AddConstantBuffer(UnityProgram program, AssetTypeValueField record, Func<long, string> name,
+            IReadOnlyList<BufferBindingEdit> edits, string group, int size, int slot, byte[] encoded)
+            => Inspect(program, record, name, edits, null, false, true, null, (group, size, slot, null, encoded));
 
         private static void WriteName(BinaryWriter writer, string name)
         {
@@ -103,7 +112,8 @@ namespace ShaderConversion
             IReadOnlyList<BufferBindingEdit> bufferEdits, ISet<string> arrayTextures,
             bool particleVertex, bool copyOutput,
             (string Source, string Target, int Slot)? textureAlias,
-            (string Name, int ByteSize, int Slot, RuntimeBufferParameter Vector)? split = null, string removeCapture = null)
+            (string Name, int ByteSize, int Slot, RuntimeBufferParameter Vector, byte[] Encoded)? addition = null,
+            string removeCapture = null, bool mainShadow = false)
         {
             Require(program.Version == 201609010 || program.Version == 201708220 || program.Version == 201802150 || program.Version == 201806140,
                 "Unsupported Unity binding serialization version");
@@ -220,7 +230,7 @@ namespace ShaderConversion
                         if (targetOffset.HasValue) { if (targetOffset.Value != fields.Offset) Word(fieldsOffset + 20, targetOffset.Value); }
                         else
                         {
-                            if (split.HasValue)
+                            if (addition?.Vector != null)
                                 Require(fields.Type == (int)UnityShaderNumericType.Float32 && fields.Rows == 1 && fields.Columns == 4
                                     && fields.Matrix == 0 && fields.ArraySize == 0 && fields.Offset >= 0 && fields.Offset % 16 == 0
                                     && fields.Offset <= size - 16, "Split Unity binding requires an aligned source Float4");
@@ -276,7 +286,7 @@ namespace ShaderConversion
                 Require(structures == 0 || edit == null || edit.TargetSize == size && edit.ParameterOffsets.Count == 0
                     && edit.ParameterNames.Count == 0 && edit.ParameterArraySizes.Count == 0,
                     "Constant-buffer struct edits may only rename the whole unchanged group");
-                if (split.HasValue && edit != null)
+                if (addition?.Vector != null && edit != null)
                     Require(group != "" && structures == 0 && removed == 1 && count > 1,
                         "Split Unity binding requires one vector removed from a shared plain constant buffer");
                 if (edit?.ReplacementGroup != null)
@@ -296,21 +306,31 @@ namespace ShaderConversion
                 }
             }
             RequireValid(metadataBuffers.Keys.All(seenGroups.Contains), "Envelope is missing a constant-buffer parameter group");
-            if (split is { } added)
+            if (addition is { } added)
             {
                 Require(groups < 32 && !string.IsNullOrEmpty(added.Name) && !metadataBuffers.ContainsKey(added.Name)
-                    && added.ByteSize <= 65536 && added.ByteSize % 16 == 0 && IsAlignedFloat4(added.Vector, added.ByteSize),
-                    "Split Unity binding requires a new plain constant buffer with one aligned Float4");
-                Insert(cursor, writer =>
+                    && added.ByteSize > 0 && added.ByteSize <= 65536 && added.ByteSize % 16 == 0,
+                    "Unity binding requires a new aligned plain constant buffer");
+                if (added.Encoded != null)
                 {
-                    WriteName(writer, added.Name);
-                    writer.Write(added.ByteSize);
-                    writer.Write(1);
-                    WriteFloat4(writer, added.Vector);
-                    if (program.Version != 201609010) writer.Write(0);
-                });
+                    Require(added.Encoded.Length > 0 && added.Vector == null, "Invalid encoded constant buffer");
+                    AddEdit(cursor, cursor, added.Encoded);
+                }
+                else
+                {
+                    Require(added.Vector != null && IsAlignedFloat4(added.Vector, added.ByteSize),
+                        "Split Unity binding requires one aligned Float4");
+                    Insert(cursor, writer =>
+                    {
+                        WriteName(writer, added.Name);
+                        writer.Write(added.ByteSize);
+                        writer.Write(1);
+                        WriteFloat4(writer, added.Vector);
+                        if (program.Version != 201609010) writer.Write(0);
+                    });
+                }
             }
-            int addedGroups = split.HasValue ? 1 : 0;
+            int addedGroups = addition.HasValue ? 1 : 0;
             if (dropped != addedGroups) Word(groupsOffset, groups - dropped + addedGroups);
             int bindingCountOffset = cursor, removedBindings = 0;
             var bindingCount = Integer();
@@ -364,6 +384,13 @@ namespace ShaderConversion
                         RequireValid(a == sampler && b == (dimension << 1 | multisampled), "Envelope texture layout mismatch: " + binding);
                         if (arrayTextures?.Contains(binding) == true) Word(fieldsOffset + 4, 10);
                     }
+                    if (mainShadow && textureAlias.HasValue && binding == textureAlias.Value.Source)
+                    {
+                        Require(dimension == 5 && sampler >= 0 && multisampled == 0, "Expected a single-sampled shadow texture array");
+                        if (program.Version == 201609010 || program.Version == 201708220)
+                            Word(fieldsOffset, 2 | (sampler << 8));
+                        else Word(fieldsOffset + 4, 4);
+                    }
                     if (removeCapture != null && binding == removeCapture)
                     {
                         Require(!removedTexture && multisampled == 0, "Unverified capture binding");
@@ -387,11 +414,11 @@ namespace ShaderConversion
                 && seenSamplers.Count == Items(record, "m_Samplers").Count && seenStructured.Count == structured.Count, "Trailing or missing Unity binding records");
             RequirePreserved(!textureAlias.HasValue || renamedTexture, "Missing source texture binding for the requested alias.");
             RequirePreserved(dropped == removedBindings, "Merged buffer group and binding counts differ");
-            if (split is { } bindingToAdd)
+            if (addition is { } bindingToAdd)
             {
                 Require(bindingCount < 1024 && bindingToAdd.Slot >= 0 && bindingToAdd.Slot < D3D11CurrentUrpForwardAdapter.BindableConstantBufferCount
                     && buffers.Values.All(buffer => Number(buffer, "m_Index") != bindingToAdd.Slot),
-                    "Split Unity binding requires an unowned constant-buffer slot");
+                    "New Unity binding requires an unowned constant-buffer slot");
                 Insert(cursor, writer =>
                 {
                     WriteName(writer, bindingToAdd.Name);

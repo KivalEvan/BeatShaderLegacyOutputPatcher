@@ -66,6 +66,10 @@ namespace ShaderConversion
         }
 
         internal static Unity2021ShaderInspection Inspect(AssetTypeValueField tree, bool validatePartial = false)
+            => Inspect(tree, out _, validatePartial);
+
+        internal static Unity2021ShaderInspection Inspect(AssetTypeValueField tree, out ShaderProgramLayout layout,
+            bool validatePartial = false, bool converted = false)
         {
             var schema = ShaderSerializationSchema.Read(tree);
             var form = Field(tree, "m_ParsedForm");
@@ -84,9 +88,10 @@ namespace ShaderConversion
             // establish 0 (overridable/global) and 1 (local). Other bits remain
             // outside this bounded reader's verified contract.
             if (!validatePartial) Require(flags.All(f => f == 0 || f == 1), "Unsupported 2021 shader keyword flags");
+            layout = ShaderProgramLayout.Read(tree, 12, converted: converted);
             var result = new Unity2021ShaderInspection
             {
-                Entries = LegacyUnlitRule.Programs(tree, 12),
+                Entries = layout.TargetPrograms,
                 Programs = new Dictionary<int, UnityProgram>(), Parameters = new Dictionary<int, Unity2021Parameters>(),
                 KeywordNames = names, KeywordFlags = flags, StageCounts = Items(tree, "stageCounts").Select(Number).ToArray()
             };

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -66,7 +65,13 @@ namespace ShaderConversion
             };
             if (shaders.MaximumInputBytes <= 0 || shaders.MaximumDecompressedBundleBytes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(options), "Resource limits must be positive.");
-            policy = new BundleUpdateOptions { StripScripts = options?.StripScripts == true, ShaderOptions = shaders };
+            policy = new BundleUpdateOptions
+            {
+                StripScripts = options?.StripScripts == true,
+                UpgradeSerializedFields = options?.UpgradeSerializedFields == true,
+                ConvertShaders = options?.ConvertShaders ?? true,
+                ShaderOptions = shaders
+            };
             if (policy.StripScripts && shaders.MaximumDecompressedBundleBytes > int.MaxValue - ScriptStripDirectoryMetadataAllowanceBytes - ScriptStripAdditionalArchiveAllowanceBytes)
                 throw new ArgumentOutOfRangeException(nameof(options), "Script stripping requires an expanded-byte limit with room for archive metadata in a managed byte array.");
             if (policy.StripScripts && options.RemovedExternalScripts != null)
@@ -88,7 +93,8 @@ namespace ShaderConversion
         {
             token.ThrowIfCancellationRequested();
             if (snapshot.Length > policy.ShaderOptions.MaximumInputBytes) return Oversized(snapshot);
-            var sourceHash = Hash(snapshot);
+            // With no strip stage the converter hashes the same immutable snapshot.
+            var sourceHash = policy.StripScripts ? Hash(snapshot) : null;
             BundleScriptStripper.Report stripping = null;
             if (policy.StripScripts)
             {
@@ -106,11 +112,13 @@ namespace ShaderConversion
                 { return StripFailure("InvalidBundle", exception.Message); }
             }
             token.ThrowIfCancellationRequested();
-            var conversion = BundleConverter.ConvertUpdateSnapshot(snapshot, policy.ShaderOptions, token);
-            var diagnostics = conversion.Diagnostics.Select(d => new BundleUpdateDiagnostic(
-                BundleUpdateStage.ShaderConversion, d.Code, d.Message, d.SerializedFile, d.ShaderPathId, d.RuleAttempts)).ToList().AsReadOnly();
-            return new BundleUpdateResult(conversion.BundleBytes, sourceHash, conversion.OutputSha256,
-                stripping, conversion, diagnostics);
+            var conversion = BundleConverter.ConvertUpdateSnapshot(snapshot, policy, token);
+            var stage = policy.ConvertShaders ? BundleUpdateStage.ShaderConversion : BundleUpdateStage.BundlePreparation;
+            var diagnostics = new List<BundleUpdateDiagnostic>(conversion.Diagnostics.Count);
+            foreach (var d in conversion.Diagnostics)
+                diagnostics.Add(new BundleUpdateDiagnostic(stage, d.Code, d.Message, d.SerializedFile, d.ShaderPathId, d.RuleAttempts));
+            return new BundleUpdateResult(conversion.BundleBytes, sourceHash ?? conversion.SourceSha256, conversion.OutputSha256,
+                stripping, policy.ConvertShaders ? conversion : null, diagnostics.AsReadOnly(), conversion.RemappedSerializedFields);
 
             BundleUpdateResult StripFailure(string code, string message) => new BundleUpdateResult(null,
                 sourceHash, null, null, null, new[] { new BundleUpdateDiagnostic(BundleUpdateStage.ScriptStripping, code, message) });

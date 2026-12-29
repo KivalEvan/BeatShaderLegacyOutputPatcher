@@ -41,7 +41,7 @@ namespace ShaderConversion
                 && !source.Plan.BaseBuffer.HasValue && !source.Plan.StructuredBufferRegister.HasValue
                 && source.Plan.StructuredBufferByteStride == 0 && source.Plan.Buffers.All(buffer => buffer.ElementStrideRows == 0);
 
-        private static void ReadOriginalSpiUnshadowedLayout(AssetTypeValueField record, int stage,
+        internal static void ReadOriginalSpiUnshadowedLayout(AssetTypeValueField record, int stage,
             OriginalSpiPipelineSourceLayout layout, Func<long, string> name,
             Dictionary<string, AssetTypeValueField> properties, string version, bool bloomFog)
         {

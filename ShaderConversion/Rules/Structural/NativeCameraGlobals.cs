@@ -84,11 +84,12 @@ namespace ShaderConversion
         // Work on the destination clone only. UnityBindings still checks the full
         // untouched source envelope before replacing these groups in one edit.
         internal static NativeGlobalLayout Merge(AssetTypeValueField record, Func<long, string> name,
-            Func<string, long> index, List<BufferBindingEdit> edits, int version)
+            Func<string, long> index, List<BufferBindingEdit> edits, int version, bool includeQualifiedFog = false)
         {
             var groups = Items(record, "m_ConstantBuffers");
             string Name(AssetTypeValueField field) => name(Number(field, "m_NameIndex"));
-            var sources = groups.Where(g => IsSource(Name(g))).ToList();
+            bool Moves(AssetTypeValueField field) => IsSource(Name(field)) || includeQualifiedFog && Name(field) == "UnityFog";
+            var sources = groups.Where(Moves).ToList();
             if (sources.Count == 0) return null;
 
             var bindings = Items(record, "m_ConstantBufferBindings");
@@ -130,8 +131,8 @@ namespace ShaderConversion
                 }
             }
             Require(layout.Rows > 0 && layout.Rows <= 4096 && fields.Count <= 1024, "Combined global buffer exceeds D3D11 or Unity bounds");
-            ReplaceArray(Array(Field(record, "m_ConstantBuffers")), groups.Where(g => g == target || !IsSource(Name(g))).ToList());
-            ReplaceArray(Array(Field(record, "m_ConstantBufferBindings")), bindings.Where(b => b == binding || !IsSource(Name(b))).ToList());
+            ReplaceArray(Array(Field(record, "m_ConstantBuffers")), groups.Where(g => g == target || !Moves(g)).ToList());
+            ReplaceArray(Array(Field(record, "m_ConstantBufferBindings")), bindings.Where(b => b == binding || !Moves(b)).ToList());
             ReplaceArray(Array(Field(target, "m_VectorParams")), vectors);
             ReplaceArray(Array(Field(target, "m_MatrixParams")), matrices);
             SetNumber(Field(target, "m_Size"), layout.Rows * 16);
@@ -142,12 +143,12 @@ namespace ShaderConversion
             return layout;
         }
 
-        private static byte[] EncodeGroup(List<AssetTypeValueField> vectors, List<AssetTypeValueField> matrices,
-            int rows, int version, Func<AssetTypeValueField, string> name)
+        internal static byte[] EncodeGroup(List<AssetTypeValueField> vectors, List<AssetTypeValueField> matrices,
+            int rows, int version, Func<AssetTypeValueField, string> name, string group = Globals)
         {
             using var stream = new MemoryStream();
             using var writer = new BinaryWriter(stream);
-            String(Globals);
+            String(group);
             writer.Write(rows * 16);
             writer.Write(vectors.Count + matrices.Count);
             foreach (var value in vectors) Write(value, false);

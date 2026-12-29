@@ -384,7 +384,7 @@ namespace ShaderConversion
         // source cohort and independently proves all selected original/generated links.
         internal static Stage PrepareNativeCohort(AssetTypeValueField record, UnityProgram envelope, bool vertex,
             Func<long, string> name, Dictionary<string, AssetTypeValueField> properties, bool retainMixedMaterialGroups = false,
-            string captureBinding = null)
+            string captureBinding = null, Func<string, bool> retainUserUniform = null)
         {
             Require(envelope.Version == 201806140 && Number(record, "m_ShaderHardwareTier") >= 1
                 && Number(record, "m_ShaderHardwareTier") <= 3, "Typed native cohort envelope/model/tier differs from the native-field schema");
@@ -395,7 +395,7 @@ namespace ShaderConversion
                     && Items(record, "m_ConstantBuffers").Any(group => RequiresNativeMixedFloatGroupRetention(group, name, properties)) };
             if (stage.RetainsMixedMaterialGroups) ValidateMixedGroupChannels(record, envelope, vertex);
             stage.Plan = Plan(record, vertex, false, name, properties, out stage.Mappings, out stage.Eyes, out stage.Target,
-                false, false, mixedGroups: stage.RetainsMixedMaterialGroups, captureBinding: captureBinding);
+                false, false, mixedGroups: stage.RetainsMixedMaterialGroups, captureBinding: captureBinding, retainUserUniform: retainUserUniform);
             Require(!vertex || stage.Mappings.Any(mapping => mapping.Target == "unity_StereoMatrixVP"),
                 "Typed native cohort vertex lacks an original native VP field");
             stage.Converted = D3D11MonoToSpiRetargeter.ConvertNativeFields(envelope.Dxbc, stage.Plan,
@@ -462,7 +462,7 @@ namespace ShaderConversion
             => BufferRequirements(stage, name, properties, pass, false, stage.RetainsMixedMaterialGroups);
 
         private static ProgramRetargetingPlan Plan(AssetTypeValueField record, bool vertex, bool shadow, Func<long, string> name,
-            Dictionary<string, AssetTypeValueField> properties, out List<Mapping> mappings, out List<BufferScalarLocation> eyes, out int target, bool originalBanks, bool extendedNativeFields, FieldAnalysis fieldAnalysis = null, bool mixedGroups = false, bool allowDraw160 = false, string captureBinding = null, Stage scalarCamera = null)
+            Dictionary<string, AssetTypeValueField> properties, out List<Mapping> mappings, out List<BufferScalarLocation> eyes, out int target, bool originalBanks, bool extendedNativeFields, FieldAnalysis fieldAnalysis = null, bool mixedGroups = false, bool allowDraw160 = false, string captureBinding = null, Stage scalarCamera = null, Func<string, bool> retainUserUniform = null)
         {
             mappings = new List<Mapping>(); eyes = new List<BufferScalarLocation>(); var buffers = new List<ConstantBufferSlot>();
             foreach (string field in new[] { "m_VectorParams", "m_MatrixParams", "m_BufferParams", "m_UAVParams" })
@@ -493,6 +493,9 @@ namespace ShaderConversion
                         && IsNamedGlobalTexture(record, fieldName.Substring(0, fieldName.Length - 3), name, properties, captureBinding);
                     bool gameValue = !originalBanks && !matrix && semantic == "$Globals" && !properties.ContainsKey(fieldName)
                         && NativeBindingRequirements.HasGameValue(fieldName);
+                    bool userUniform = retainUserUniform != null && semantic == "$Globals" && !matrix && array == 0
+                        && Number(field, "m_Type") == 0 && dimension >= 1 && dimension <= 4 && !properties.ContainsKey(fieldName)
+                        && retainUserUniform(fieldName);
                     bool unobservable = false;
                     if (!native && !raw && !material && fieldAnalysis != null && !matrix && array == 0
                         && (Number(field, "m_Type") == 0 || Number(field, "m_Type") == 1))
@@ -509,7 +512,7 @@ namespace ShaderConversion
                             Register = slot, Offset = offset, Bytes = dimension * 4 });
                     }
                     if (gameValue && !unobservable) NativeBindingRequirements.GameValue(fieldName, dimension, (int)Number(field, "m_Type"), array);
-                    if (!(native || raw || material || gameValue || unobservable || mixed || namedGlobal))
+                    if (!(native || raw || material || gameValue || userUniform || unobservable || mixed || namedGlobal))
                     {
                         // Keep native precedence and the original field address. The runtime still
                         // needs a complete group and proof of every stored Material owner.
@@ -568,7 +571,10 @@ namespace ShaderConversion
                 RequireValid(slot >= 0 && slot < 128 && sampler >= -1 && sampler < 16, "Invalid static MONO resource/sampler slot");
                 textures.Add(new TextureSlot(slot, dimension == 2 ? 3 : dimension == 3 ? 5 : 6)); if (sampler >= 0) samplers.Add(sampler);
             }
-            foreach (int slot in ReadInlineSamplerSlots(record, samplers, originalBanks)) samplers.Add(slot);
+            var inlineSamplers = retainUserUniform == null
+                ? ReadInlineSamplerSlots(record, samplers, originalBanks)
+                : ReadRetainedInlineSamplerSlots(record, samplers, originalBanks, retainTypedSampler: true);
+            foreach (int slot in inlineSamplers) samplers.Add(slot);
             var channels = Field(record, "m_Channels");
             if (!vertex) Require(Number(channels, "m_SourceMap") == 0 && Items(channels, "m_Channels").Count == 0, "Static MONO fragment has mesh channels");
             else RequireValid(Items(channels, "m_Channels").Select(p => Number(p, "source")).Distinct().Count() == Items(channels, "m_Channels").Count
@@ -635,13 +641,21 @@ namespace ShaderConversion
         }
 
         private static int[] ReadInlineSamplerSlots(AssetTypeValueField record, ISet<int> textureSamplers, bool originalBanks)
+            => ReadRetainedInlineSamplerSlots(record, textureSamplers, originalBanks, retainTypedSampler: false);
+
+        private static int[] ReadRetainedInlineSamplerSlots(AssetTypeValueField record, ISet<int> textureSamplers,
+            bool originalBanks, bool retainTypedSampler)
         {
             var slots = new HashSet<int>();
             foreach (var sampler in Items(record, "m_Samplers"))
             {
                 long slot = Number(sampler, "bindPoint"), descriptor = Number(sampler, "sampler");
                 RequireValid(slot >= 0 && slot < 16 && slots.Add((int)slot), "Invalid or duplicate static MONO inline sampler slot");
-                Require(descriptor == 1 || descriptor == 2, "Unsupported static MONO inline sampler descriptor");
+                // This route keeps native encoded state in the full original sampler record
+                // and envelope. It does not interpret or publish a replacement sampler.
+                const long retainedInlineDescriptor = 85;
+                Require(descriptor == 1 || descriptor == 2 || retainTypedSampler && descriptor == retainedInlineDescriptor,
+                    "Unsupported static MONO inline sampler descriptor");
                 // Native state remains encoded in the round-tripped Unity binding and
                 // unchanged record. A typed route cannot infer precedence over a texture sampler.
                 Require(originalBanks || !textureSamplers.Contains((int)slot), "Static MONO inline sampler overlaps a texture-owned sampler slot");

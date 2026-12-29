@@ -73,18 +73,17 @@ namespace ShaderConversion.Core
                 {
                     if (IsDeclaration(instruction.Opcode) || instruction.Opcode == Ret) continue;
                     bool lowProduct = wholeBuffer && instruction.Opcode == Imul && instruction.Operands[0].Kind == Null;
-                    const int lessThan = 49, unsignedShiftRight = 85;
-                    Require(LinearFieldPropagation(instruction.Opcode) || lowProduct ||
+                    const int lessThan = 49, sinCos = 77, unsignedShiftRight = 85;
+                    bool trigonometry = wholeBuffer && instruction.Opcode == sinCos;
+                    Require(LinearFieldPropagation(instruction.Opcode) || lowProduct || trigonometry ||
                         wholeBuffer && (instruction.Opcode == lessThan || instruction.Opcode == unsignedShiftRight),
                         "Vertex field observability does not prove opcode "
                         + instruction.Opcode + " at word " + instruction.Offset);
                     var operands = instruction.Operands;
                     Require(operands.Length >= 2, "Vertex field observability requires one linear destination");
-                    var destination = operands[lowProduct ? 1 : 0];
-                    Require((destination.Kind == Temp || destination.Kind == Output) && destination.Indices.Length == 1
-                        && destination.Selection == 0, "Vertex field observability does not prove this destination");
+                    int sourceStart = lowProduct || trigonometry ? 2 : 1;
                     bool depends = false;
-                    for (int index = lowProduct ? 2 : 1; index < operands.Length; index++)
+                    for (int index = sourceStart; index < operands.Length; index++)
                     {
                         foreach (var operand in operands[index].Walk())
                         {
@@ -99,14 +98,21 @@ namespace ShaderConversion.Core
                             if (operand.Kind != Temp && operand.Kind != Output) continue;
                             Require(operand.Indices.Length == 1, "Vertex field observability does not prove this register index");
                             if (tainted.TryGetValue(Tuple.Create(operand.Kind, operand.Indices[0].Immediate), out int lanes))
-                                depends |= (lanes & FieldOperandReadMask(instruction, index, operand, vertex.AnalysisPlan)) != 0;
+                                depends |= (lanes & (trigonometry ? 15 : FieldOperandReadMask(instruction, index, operand, vertex.AnalysisPlan))) != 0;
                         }
                     }
-                    uint register = destination.Indices[0].Immediate; int written = destination.Components;
-                    var key = Tuple.Create(destination.Kind, register); tainted.TryGetValue(key, out int old);
-                    tainted[key] = old & ~written | (depends ? written : 0);
-                    Require(destination.Kind != Output || !depends || !observable.TryGetValue(register, out int used) || (used & written) == 0,
-                        "Vertex field reaches an observable output at word " + instruction.Offset);
+                    for (int index = lowProduct ? 1 : 0; index < sourceStart; ++index)
+                    {
+                        var destination = operands[index];
+                        if (trigonometry && destination.Kind == Null) continue;
+                        Require((destination.Kind == Temp || destination.Kind == Output) && destination.Indices.Length == 1
+                            && destination.Selection == 0, "Vertex field observability does not prove this destination");
+                        uint register = destination.Indices[0].Immediate; int written = destination.Components;
+                        var key = Tuple.Create(destination.Kind, register); tainted.TryGetValue(key, out int old);
+                        tainted[key] = old & ~written | (depends ? written : 0);
+                        Require(destination.Kind != Output || !depends || !observable.TryGetValue(register, out int used) || (used & written) == 0,
+                            "Vertex field reaches an observable output at word " + instruction.Offset);
+                    }
                 }
                 fieldRead = read;
                 return new ProgramValidationResult(ProgramRejectionKind.None, new string[0]);

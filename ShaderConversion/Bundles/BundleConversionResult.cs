@@ -66,6 +66,8 @@ namespace ShaderConversion
             AnimatorTransformProof = animatorTransformProof;
         }
 
+        internal int RemappedSerializedFields { get; set; }
+
         /// <summary>True when every shader converted and preservation checks passed.</summary>
         public bool Success => HasOutput && !IsPartial;
         /// <summary>True when verified output exists, including an explicitly requested partial conversion.</summary>

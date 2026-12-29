@@ -14,7 +14,7 @@ namespace ShaderConversion
     {
         // One scan over the immutable source. Hold only shaders containing a capture.
         // A named capture belongs to the camera, even when several shaders share it.
-        private sealed class SceneColorPlan
+        private sealed partial class SceneColorPlan
         {
             private sealed class Capture
             {
@@ -45,14 +45,64 @@ namespace ShaderConversion
             internal StereoProgramRepairs Repairs;
             internal MissingAuxiliaryShadowProfile ShadowProfile;
             internal DirectionalLightingPlan Directional;
+            internal TextScalePlan TextScale;
             private readonly SortedDictionary<long, AssetTypeValueField> shadowCandidates = new SortedDictionary<long, AssetTypeValueField>();
             internal void ExcludeFullscreen(long shader)
             {
+                if (shader == trailShader) CheckTrailQueue = false;
+                TextScale?.Exclude(shader);
                 eyeCandidates.Remove(shader);
                 shadowCandidates.Remove(shader);
                 Directional?.Exclude(shader);
             }
-            internal bool Empty => records.Count == 0;
+            internal bool Empty => records.Count == 0 && !HasTrailQueue;
+
+            // A queue above RenderQueueRange.maximumBound falls outside every native
+            // URP draw list. Only move an isolated, inherited trail to a free final slot.
+            internal bool CheckTrailQueue;
+            private long trailShader, trailMaterial;
+            private AssetTypeValueField inheritedTrail;
+            private bool hasTrailOwner;
+            private bool HasTrailQueue => CheckTrailQueue && inheritedTrail != null;
+            internal bool TracksTrail(long material) => HasTrailQueue && trailMaterial == material;
+
+            private void ObserveTrailQueue(long id, AssetTypeValueField sub, bool single)
+            {
+                long queue;
+                try { queue = ShaderQueue(Tag(sub, "Queue")); }
+                catch (UnsupportedShaderException) { CheckTrailQueue = false; return; }
+                if (queue < LastTransparent) return;
+                if (!single || queue == LastTransparent || queue > int.MaxValue || trailShader != 0) CheckTrailQueue = false;
+                else trailShader = id;
+            }
+
+            internal void ObserveTrailMaterial(long shader, long id, AssetTypeValueField material)
+            {
+                var field = material["m_CustomRenderQueue"];
+                if (field.IsDummy) { CheckTrailQueue = false; return; }
+                long custom = Number(field);
+                if (custom >= LastTransparent) CheckTrailQueue = false;
+                if (!CheckTrailQueue || custom != -1 || shader != trailShader) return;
+                if (inheritedTrail != null) CheckTrailQueue = false;
+                inheritedTrail = material;
+                trailMaterial = id;
+            }
+
+            internal void RecordTrailOwner(AssetTypeValueField renderer)
+            {
+                if (renderer == null || Items(renderer, "m_Materials").Count != 2) CheckTrailQueue = false;
+                else hasTrailOwner = true;
+            }
+
+            internal void ApplyTrailQueue(AssetsFile file, StereoBlitResult result, Action<AssetFileInfo, AssetTypeValueField> commit)
+            {
+                if (!HasTrailQueue || !hasTrailOwner) return;
+                SetNumber(Field(inheritedTrail, "m_CustomRenderQueue"), LastTransparent);
+                commit(file.GetAssetInfo(trailMaterial), inheritedTrail);
+                result.BoundedTrailMaterials = 1;
+            }
+            internal bool AllowBlitDepth;
+            internal HashSet<long> BlitDepthReaders;
             internal StereoRenderingInputs ReservedInputs { get; private set; }
             internal bool Contains(long id) => records.ContainsKey(id);
             internal void RecordMaterialReference(long id)
@@ -75,8 +125,14 @@ namespace ShaderConversion
                     if (schema.IsPlayer) packedShaders.Add(info.PathId);
                     var form = Field(shader, "m_ParsedForm");
                     foreach (var prop in Items(Field(form, "m_PropInfo"), "m_Props")) properties.Add(Text(prop, "m_Name"));
+                    TextScale?.Consider(info.PathId, form);
                     foreach (var pair in ShaderSerializationSchema.NonModifiableTextures(shader)) properties.Add(Text(pair, "first"));
                     var subs = Items(form, "m_SubShaders");
+                    if (CheckTrailQueue)
+                        foreach (var sub in subs) ObserveTrailQueue(info.PathId, sub, subs.Count == 1 && !schema.IsPlayer);
+                    bool canProduce = DiscoverLayers && !schema.IsPlayer;
+                    if ((canProduce || ForegroundPrefabs?.Count > 0) && subs.Count == 1)
+                        ObserveLayerShader(info.PathId, subs[0], canProduce);
                     bool eligible = repairStaticEyes && !schema.IsPlayer && subs.Count == 1;
                     bool originalMono = false;
                     var requested = schema.IsPlayer ? StereoProgramRepairs.None : Repairs;
@@ -85,6 +141,11 @@ namespace ShaderConversion
                         var passes = Items(sub, "m_Passes");
                         foreach (var pass in passes)
                         {
+                            if ((Prefix != null || DiscoverLayers) && HasReservedMode(pass))
+                            {
+                                Prefix = null;
+                                DiscoverLayers = false;
+                            }
                             if (requested != StereoProgramRepairs.None)
                             {
                                 long mask = Number(pass, "m_ProgramMask");
@@ -136,9 +197,11 @@ namespace ShaderConversion
                             });
                         }
                     }
-                    Directional?.RecordShader(info.PathId, shader, schema,
-                        records.TryGetValue(info.PathId, out var captured) ? captured.Passes.Children[captured.Index] : null,
-                        captured?.Binding);
+                    if (Directional != null && !Directional.TryRecordImportedDirectionalBase(
+                        info.PathId, shader, schema, manager, assets, member))
+                        Directional.RecordShader(info.PathId, shader, schema,
+                            records.TryGetValue(info.PathId, out var captured) ? captured.Passes.Children[captured.Index] : null,
+                            captured?.Binding);
                     // An owned forward base and its additive companion can share the
                     // static-eye proof. The complete source pair is checked on both passes.
                     bool forwardPair = !eligible && !originalMono && requested == StereoProgramRepairs.None &&
@@ -152,6 +215,8 @@ namespace ShaderConversion
                         TryOmitMissingAuxiliaryShadow(shader, ShadowProfile, externals))
                         shadowCandidates.Add(info.PathId, shader);
                 }
+                // Keep the ordinary material walk free of trail queue lookups.
+                if (trailShader == 0) CheckTrailQueue = false;
                 if (records.Count != 0 && packedShaders.Count != 0)
                 {
                     var aliases = new HashSet<string>(records.Values.Select(record => record.Binding), StringComparer.Ordinal);
@@ -206,12 +271,50 @@ namespace ShaderConversion
                     }
                 }
 
+                // The stock copy is shared. An independent consumer must keep its
+                // original opaque-only image, including bindings in player banks.
+                if (DiscoverLayers && hasAlpha && records.Count != 0 && !AliasAvailable("_CameraOpaqueTexture"))
+                    DiscoverLayers = false;
+                if (Directional?.HasOpaqueDepthCandidate == true)
+                    Directional.OpaqueDepthAliasAvailable = AliasAvailable(StereoBlitResult.OpaqueDepthTexture);
+                if (AllowBlitDepth && mentions.TryGetValue(OriginalSpiCaptureCameraAliasProof.DepthTexture, out var readersOfDepth) &&
+                    (ReservedInputs & StereoRenderingInputs.NativeTransparentDepth) == 0 &&
+                    AliasAvailable(StereoBlitResult.OpaqueDepthTexture))
+                    BlitDepthReaders = readersOfDepth;
+                if (Directional != null && Directional.SpotResourceFileId != 0 &&
+                    !AliasAvailable(StereoDirectionalLightingRequirement.DefaultSpot))
+                    Directional.SpotResourceFileId = 0;
                 if (Reserved(StereoBlitResult.FullscreenCameraBuffer))
                     ReservedInputs |= StereoRenderingInputs.FullscreenCamera;
                 if (Directional != null && (Reserved(DirectionalLightingPlan.BufferName) || Reserved(DirectionalLightingPlan.ColorName)))
                     ReservedInputs |= StereoRenderingInputs.DirectionalLighting;
                 if (Directional != null && StereoDirectionalLightingRequirement.PunctualNames.Any(Reserved))
                     ReservedInputs |= StereoRenderingInputs.PunctualLighting;
+                if (Directional?.NeedsShadowAlias == true)
+                    Directional.ShadowAliasAvailable = AliasAvailable(DirectionalLightingPlan.AbsentLegacyScreenShadow);
+
+                bool AliasAvailable(string alias) => !Reserved(alias) && !Reserved(alias + "_TexelSize") &&
+                    !Reserved(alias + "_ST") && !Reserved(alias + "_HDR") && !PackedShaderReservesAlias(alias);
+
+                // Mixed archives can carry names only in the player parameter bank.
+                // Inspect it only when an ordinary MONO candidate needs a private name.
+                bool PackedShaderReservesAlias(string alias)
+                {
+                    if (packedShaders.Count == 0) return false;
+                    var aliases = new HashSet<string>(StringComparer.Ordinal) { alias, alias + "_ST", alias + "_HDR" };
+                    foreach (long id in packedShaders)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        try
+                        {
+                            var shader = manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+                            var names = PackedSceneColorProof.Inspect(shader, aliases, null, token);
+                            if (names.Reads.Count != 0 || names.OtherNames.Count != 0) return true;
+                        }
+                        catch (UnsupportedShaderException) { return true; }
+                    }
+                    return false;
+                }
 
                 bool Reserved(string name)
                 {
@@ -349,11 +452,19 @@ namespace ShaderConversion
                 return result;
             }
 
-            private static int RenderQueue(long customQueue, string tag)
+            private const int LastTransparent = 5000;
+            private static readonly char[] QueueOffsets = { '+', '-' };
+
+            internal static int RenderQueue(long customQueue, string tag)
             {
-                if (customQueue != -1) return customQueue >= 0 && customQueue <= 5000 ? (int)customQueue : -1;
+                long queue = customQueue == -1 ? ShaderQueue(tag) : customQueue;
+                return queue >= 0 && queue <= LastTransparent ? (int)queue : -1;
+            }
+
+            private static long ShaderQueue(string tag)
+            {
                 if (string.IsNullOrEmpty(tag)) return 2000;
-                int start = tag.IndexOfAny(new[] { '+', '-' });
+                int start = tag.IndexOfAny(QueueOffsets);
                 string family = (start < 0 ? tag : tag.Substring(0, start)).Trim();
                 int basis;
                 if (int.TryParse(family, NumberStyles.None, CultureInfo.InvariantCulture, out int numeric)) basis = numeric;
@@ -366,13 +477,14 @@ namespace ShaderConversion
                 int offset = 0;
                 if (start >= 0 && !int.TryParse(tag.Substring(start), NumberStyles.AllowLeadingSign,
                     CultureInfo.InvariantCulture, out offset)) return -1;
-                long queue = (long)basis + offset;
-                return queue >= 0 && queue <= 5000 ? (int)queue : -1;
+                return (long)basis + offset;
             }
 
-            internal void RecordOwner(long id, long materialId, AssetTypeValueField material)
+            internal void RecordOwner(long id, long materialId, AssetTypeValueField material, bool chartSkybox)
             {
-                Directional?.RecordMaterial(id, materialId, material);
+                TextScale?.Record(id, materialId, material);
+                if (Prefix != null) RecordPrefixMaterial(id, materialId, material);
+                Directional?.RecordMaterial(id, materialId, material, chartSkybox);
                 if (!records.TryGetValue(id, out var c)) return;
                 ++c.Owners;
                 bool enabled = true;
@@ -454,8 +566,11 @@ namespace ShaderConversion
                     names.Add(c.Binding);
                     if (c.TexelSize) sizes.Add(c.Binding + "_TexelSize");
                 }
-                // Move only proved readers, keeping equal queues together. No renderer
-                // callbacks, material clones, shader tags or per-object copies are needed.
+                // Keep the foreground out of the snapshot without another screen copy.
+                // Equal source queues remain tied, including across material owners.
+                int readerQueues = earlyReaders.Count;
+                if (foreground != null && readerQueues != 0)
+                    TryAppendForeground(manager, assets, token);
                 int nextQueue = FirstTransparent;
                 foreach (var owners in earlyReaders.Values)
                 {
@@ -466,7 +581,8 @@ namespace ShaderConversion
                         byte[] data = owner.material.WriteToByteArray(member.Endianness);
                         assets.file.GetAssetInfo(owner.id).SetNewData(data);
                         member.Objects[owner.id].Payload = BundleScriptStripper.ObjectSpan.FromBytes(data);
-                        ++result.DeferredCaptureMaterials;
+                        if (nextQueue - FirstTransparent < readerQueues) ++result.DeferredCaptureMaterials;
+                        else ++result.DeferredForegroundMaterials;
                     }
                     ++nextQueue;
                 }
@@ -478,7 +594,8 @@ namespace ShaderConversion
                         if (!member.Endianness && Directional?.CanComposeCapture(c.Id, c.Reader) == true)
                         {
                             var blend = Directional.RequiredSpriteBlend(c.Id);
-                            c.Shader = Directional.ComposeStereo(c.Id, c.Shader, null, member.UnityVersion, VerifyCapture);
+                            c.Shader = Directional.ComposeStereo(c.Id, c.Shader, null, member.UnityVersion, VerifyCapture,
+                                unreadCapture: !c.Reader);
                             c.Passes = PassArray(c.Shader);
 
                             void VerifyCapture(AssetTypeValueField shader)
@@ -526,6 +643,8 @@ namespace ShaderConversion
                     {
                         if (!MarkerlessPointTopologyRepair.TryRepair(candidate.Shader, member.UnityVersion, out shader, out int count)) continue;
                         result.PointTopologyPrograms += count;
+                        if (!member.Endianness && Directional?.CanComposeTessellation(entry.Key, shader) == true)
+                            shader = Directional.ComposeStereo(entry.Key, shader, null, member.UnityVersion);
                     }
                     else
                     {
@@ -546,6 +665,7 @@ namespace ShaderConversion
                             if (compose) shader = Directional.ComposeStereo(entry.Key, shader, pending, member.UnityVersion,
                                 requireForward: candidate.ForwardPair);
                             if (shader == null) continue;
+                            if (!member.Endianness) Directional?.RouteRepairedGeometryPair(entry.Key, shader);
                             if (candidate.ForwardPair) ++result.RepairedEyeShaders;
                         }
                     }

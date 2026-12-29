@@ -71,7 +71,8 @@ namespace ShaderConversion.Core
             }
             Require(declarations == 1, "Current native stereo requires one exact original bank declaration");
             return SerializeContainer(source.Sections.Select(section => section.Tag == "SHDR" || section.Tag == "SHEX"
-                ? new Section(section.Tag, EncodeShader(source.Shader.Version, output)) : section).ToArray());
+                ? new Section(section.Tag, stage is 2 or 3 or 4 ? DxbcOriginalPipelineFormat.EncodeLinkedStage(source.Shader.Version, output, stage)
+                    : EncodeShader(source.Shader.Version, output)) : section).ToArray());
         }
     }
 }

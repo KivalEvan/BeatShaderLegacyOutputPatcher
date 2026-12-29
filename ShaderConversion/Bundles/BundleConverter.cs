@@ -105,11 +105,11 @@ namespace ShaderConversion
             return Task.Run(() => ConvertSnapshot(input, limits, token), token);
         }
 
-        // BundleUpdater owns both snapshots. A valid shader-free bundle needs no shader edits.
-        internal static BundleConversionResult ConvertUpdateSnapshot(byte[] input, BundleConversionOptions options, CancellationToken token)
+        // BundleUpdater owns both snapshots. Even a shader-free bundle can need field upgrades.
+        internal static BundleConversionResult ConvertUpdateSnapshot(byte[] input, BundleUpdateOptions policy, CancellationToken token)
         {
-            if (input.Length > options.MaximumInputBytes) return Oversized(input);
-            return ConvertSnapshot(input, options, token, allowShaderFreeBundle: true);
+            if (input.Length > policy.ShaderOptions.MaximumInputBytes) return Oversized(input);
+            return ConvertSnapshot(input, policy.ShaderOptions, token, allowShaderFreeBundle: true, update: policy);
         }
 
         internal static BundleConversionResult ConvertForPreparation(byte[] input, BundleConversionOptions options,
@@ -169,9 +169,12 @@ namespace ShaderConversion
             IReadOnlyDictionary<string, HashSet<long>> fontExcludedShaders = null, bool allowShaderFreeBundle = false,
             Action<AssetBundleFile> acceptExpanded = null, bool directLoadOnly = false,
             Func<ShaderConversionReport, string> rejectShader = null, bool recoverUnsupportedShaders = false,
-            Action<AssetsManager, AssetsFileInstance, string, BundleFileInstance, string> inspectRejectedMember = null)
+            Action<AssetsManager, AssetsFileInstance, string, BundleFileInstance, string> inspectRejectedMember = null,
+            BundleUpdateOptions update = null)
         {
             using var measurement = ConversionMeasurements.BeginSpan("conversion.standalone");
+            int renamed = 0;
+            bool convertShaders = update?.ConvertShaders ?? true;
 
             token.ThrowIfCancellationRequested();
             var sourceHash = Hash(input);
@@ -186,9 +189,9 @@ namespace ShaderConversion
                 Reject(input.Length <= options.MaximumInputBytes, "UnsupportedBundle", "Input exceeds MaximumInputBytes.");
                 var bundle = Load(manager, input, "input.bundle", options, token);
                 sourceReader = SelectCanonicalReader(bundle, input, options, token);
-                var animatorProofBuilder = new AnimatorTransformProofBuilder(sourceHash);
+                var animatorProofBuilder = convertShaders ? new AnimatorTransformProofBuilder(sourceHash) : null;
                 var original = directLoadOnly ? null : Capture(manager, bundle, token, animatorProofBuilder);
-                var animatorTransformProof = directLoadOnly ? null : animatorProofBuilder.Build();
+                var animatorTransformProof = directLoadOnly ? null : animatorProofBuilder?.Build();
                 var recoverySources = recoverUnsupportedShaders
                     ? new List<(int Member, long Shader, AssetsFileReader Reader, AssetTypeTemplateField Template)>()
                     : null;
@@ -204,8 +207,15 @@ namespace ShaderConversion
                     currentShader = null;
                     if (!SerializedMemberValidation.IsSerializedFile(bundle.file, index)) continue;
                     var assets = ReadAssetsFile(manager, bundle, index);
-                    var shaders = assets.file.GetAssetsOfType(AssetClassID.Shader);
-                    if (shaders.Count == 0) continue;
+                    var shaders = convertShaders ? assets.file.GetAssetsOfType(AssetClassID.Shader) : null;
+                    int fields = update?.UpgradeSerializedFields == true
+                        ? UpgradeSerializedFields(manager, assets, original[index], token, fontOnly: false, out _) : 0;
+                    renamed += fields;
+                    if (shaders == null || shaders.Count == 0)
+                    {
+                        if (fields != 0) PublishMember(index, assets);
+                        continue;
+                    }
                     Reject(assets.file.Metadata.TypeTreeEnabled, "UnsupportedBundle", "Serialized shader type trees are required; no class database is embedded in the library.");
                     using var templateFingerprints = ShaderSerializationSchema.ReuseOwnedTemplateFingerprints();
                     HashSet<long> nativeGrabPasses = null;
@@ -414,14 +424,14 @@ namespace ShaderConversion
                 }
                 else if (diagnostics.Count > 0 && (!options.AllowPartialConversion || reports.Count == 0))
                     return new BundleConversionResult(null, sourceHash, null, reports.AsReadOnly(), diagnostics.AsReadOnly(), 0);
-                if (allowShaderFreeBundle && reports.Count == 0)
+                if (allowShaderFreeBundle && reports.Count == 0 && renamed == 0)
                 {
                     token.ThrowIfCancellationRequested();
                     return new BundleConversionResult(input, sourceHash, sourceHash, reports.AsReadOnly(), diagnostics.AsReadOnly(),
                         original.Where(member => member.Objects != null).Sum(member => member.Objects.Count),
                         animatorTransformProof: animatorTransformProof);
                 }
-                Reject(reports.Count > 0, "UnsupportedBundle", "The bundle contains no serialized Shader objects to convert.");
+                Reject(reports.Count > 0 || renamed != 0, "UnsupportedBundle", "The bundle contains no serialized Shader objects to convert.");
                 if (directLoadOnly)
                 {
                     // A non-direct result emits no archive. Capture and validate every retained object
@@ -490,6 +500,7 @@ namespace ShaderConversion
                 }
                 var result = new BundleConversionResult(output, sourceHash, output == null ? null : Hash(output),
                     reports.AsReadOnly(), diagnostics.AsReadOnly(), preserved, preservedShaders, animatorTransformProof);
+                result.RemappedSerializedFields = renamed;
                 if (publishExpanded) result.MarkVerifiedForPublication();
                 return result;
 

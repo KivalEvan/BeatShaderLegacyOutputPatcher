@@ -15,6 +15,9 @@ namespace ShaderConversion
     {
         internal ShaderValidationFailure Failure { get; }
         internal ShaderValidationException(string message, ShaderValidationFailure failure = ShaderValidationFailure.InvalidData)
-            : base(message) { Failure = failure; }
+            : this(message, failure, null) { }
+
+        internal ShaderValidationException(string message, ShaderValidationFailure failure, Exception innerException)
+            : base(message, innerException) { Failure = failure; }
     }
 }

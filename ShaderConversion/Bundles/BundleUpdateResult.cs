@@ -9,6 +9,15 @@ namespace ShaderConversion
         /// <remarks>Script-driven behavior is removed, not recovered. Only returned bytes change.</remarks>
         public bool StripScripts { get; set; }
 
+        /// <summary>Convert supported shaders. Enabled by default. Disable to keep every shader
+        /// byte-identical when only updating serialized data for a compatible renderer.</summary>
+        public bool ConvertShaders { get; set; } = true;
+
+        /// <summary>Apply verified field migrations before publishing the bundle. Off by default.
+        /// Only retained types with an embedded matching layout qualify. Currently covers legacy
+        /// TextMeshPro font and sprite materials, compatible sprite glyph tables and wrapping mode.</summary>
+        public bool UpgradeSerializedFields { get; set; }
+
         /// <summary>Shader policy and byte budgets, or null for strict conversion defaults. Copied when an update starts.</summary>
         /// <remarks>The input and decompressed-byte limits also apply to bundle preparation. When stripping,
         /// the decompressed limit must not exceed Int32.MaxValue minus 32 MiB and 4,096 bytes of archive overhead.
@@ -28,7 +37,9 @@ namespace ShaderConversion
         /// <summary>Removal of scripts and repair of retained references.</summary>
         ScriptStripping,
         /// <summary>Existing compiled-shader conversion and preservation checks.</summary>
-        ShaderConversion
+        ShaderConversion,
+        /// <summary>Bundle validation and field upgrades when shader conversion is disabled.</summary>
+        BundlePreparation
     }
 
     /// <summary>A stage-qualified bundle update rejection or partial-conversion diagnostic.</summary>
@@ -61,10 +72,11 @@ namespace ShaderConversion
     {
         internal BundleUpdateResult(byte[] bytes, string sourceHash, string outputHash,
             BundleScriptStripper.Report stripping, BundleConversionResult conversion,
-            IReadOnlyList<BundleUpdateDiagnostic> diagnostics)
+            IReadOnlyList<BundleUpdateDiagnostic> diagnostics, int remappedFields = 0)
         {
             BundleBytes = bytes; SourceSha256 = sourceHash; OutputSha256 = outputHash;
             ScriptStripping = stripping; ShaderConversion = conversion; Diagnostics = diagnostics;
+            RemappedSerializedFields = remappedFields;
         }
 
         /// <summary>True when all requested stages passed without partial shader output.</summary>
@@ -72,7 +84,9 @@ namespace ShaderConversion
         /// <summary>True when final caller-owned bytes exist. Failed later stages never release earlier prepared bytes.</summary>
         public bool HasOutput => BundleBytes != null;
         /// <summary>True only for an explicitly requested partial shader conversion.</summary>
-        public bool IsPartial => HasOutput && ShaderConversion.IsPartial;
+        public bool IsPartial => HasOutput && ShaderConversion?.IsPartial == true;
+        /// <summary>Number of serialized field definitions renamed in the verified output, independent of instance count.</summary>
+        public int RemappedSerializedFields { get; }
         /// <summary>Final caller-owned UnityFS bytes, or null on rejection.</summary>
         public byte[] BundleBytes { get; }
         /// <summary>SHA-256 of the original input, before any requested preparation.</summary>
@@ -81,10 +95,10 @@ namespace ShaderConversion
         public string OutputSha256 { get; }
         /// <summary>Script-removal evidence, or null when not requested or stripping failed. A report alone is not released output.</summary>
         public BundleScriptStripper.Report ScriptStripping { get; }
-        /// <summary>Shader-stage evidence and runtime obligations, or null if an earlier stage failed.</summary>
-        /// <remarks>Its SourceSha256 identifies the prepared input. Valid bundles with no Shader objects pass through this stage unchanged.</remarks>
+        /// <summary>Shader-stage evidence and runtime obligations, or null when disabled or an earlier stage failed.</summary>
+        /// <remarks>Its SourceSha256 identifies the prepared input. A shader-free bundle can still receive field upgrades.</remarks>
         public BundleConversionResult ShaderConversion { get; }
-        /// <summary>Original-input Animator transform proof, or null when a prior script-stripping stage changed the source graph.</summary>
+        /// <summary>Original-input Animator transform proof, or null when shader conversion is disabled or scripts were stripped.</summary>
         public AnimatorTransformProof AnimatorTransformProof => ScriptStripping == null ? ShaderConversion?.AnimatorTransformProof : null;
         /// <summary>Stage-qualified diagnostics. Runtime services remain separate from these structural update results.</summary>
         public IReadOnlyList<BundleUpdateDiagnostic> Diagnostics { get; }

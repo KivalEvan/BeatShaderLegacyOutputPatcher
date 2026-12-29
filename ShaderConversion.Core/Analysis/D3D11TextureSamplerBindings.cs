@@ -26,7 +26,7 @@ namespace ShaderConversion.Core
             IReadOnlyList<int> samplers, int textureRegister, bool allowCubeResourceInfo)
         {
             if (program == null || textures == null || samplers == null) throw new ArgumentNullException();
-            var source = DxbcOriginalPipelineFormat.Parse((byte[])program.Clone(), 0);
+            var source = DxbcOriginalPipelineFormat.BorrowForValidation((byte[])program.Clone(), 0);
             var code = source.Shader.Instructions;
             var declarations = new Dictionary<uint, int>(); var declaredSamplers = new HashSet<uint>();
             foreach (var instruction in code)
@@ -52,17 +52,19 @@ namespace ShaderConversion.Core
                 && samplers.All(sampler => declaredSamplers.Contains((uint)sampler)) && declarations.ContainsKey((uint)textureRegister),
                 "Texture sampler declarations differ from complete metadata");
             var used = new HashSet<int>();
-            foreach (var instruction in code.Where(value => !IsDeclaration(value.Opcode)))
+            foreach (var instruction in code)
             {
-                var resources = instruction.Operands.SelectMany(operand => operand.Walk()).Where(operand => operand.Kind == Resource || operand.Kind == Sampler).ToArray();
-                Require(resources.All(operand => IsRegister(operand, operand.Kind) && operand.Modifier == 0),
-                    "Texture sampler proof excludes indirect or modified resource/sampler aliases");
-                if (!resources.Any(operand => operand.Kind == Resource && operand.Indices[0].Immediate == textureRegister)) continue;
+                if (IsDeclaration(instruction.Opcode)) continue;
+                int resources = 0;
+                bool selected = false;
+                foreach (var operand in instruction.Operands)
+                    Inspect(operand, textureRegister, ref resources, ref selected);
+                if (!selected) continue;
                 // The parser has already validated the direct RESINFO resource and declaration.
                 // A cube-size query uses the same view without introducing a sampler binding.
                 if (allowCubeResourceInfo && instruction.Opcode == ResInfo && declarations[(uint)textureRegister] == 6) continue;
                 Require((instruction.Opcode == 69 || instruction.Opcode == 72 || instruction.Opcode == SampleD || instruction.Opcode == SampleB)
-                    && instruction.Operands.Length >= 4 && resources.Length == 2
+                    && instruction.Operands.Length >= 4 && resources == 2
                     && IsRegister(instruction.Operands[2], Resource, (uint)textureRegister) && IsRegister(instruction.Operands[3], Sampler)
                     && declaredSamplers.Contains(instruction.Operands[3].Indices[0].Immediate),
                     "Selected texture has a nonordinary sample or an undeclared sampler use");
@@ -71,6 +73,21 @@ namespace ShaderConversion.Core
             }
             Require(used.Count != 0, "Selected texture has no executable ordinary sample");
             return Array.AsReadOnly(used.OrderBy(value => value).ToArray());
+        }
+
+        // A relative index can itself contain a resource operand. Include it in
+        // the same direct-register and alias checks without materializing a list.
+        private static void Inspect(Operand operand, int texture, ref int resources, ref bool selected)
+        {
+            if (operand.Kind == Resource || operand.Kind == Sampler)
+            {
+                Require(IsRegister(operand, operand.Kind) && operand.Modifier == 0,
+                    "Texture sampler proof excludes indirect or modified resource/sampler aliases");
+                ++resources;
+                if (operand.Kind == Resource && operand.Indices[0].Immediate == texture) selected = true;
+            }
+            foreach (var index in operand.Indices)
+                if (index.Relative != null) Inspect(index.Relative, texture, ref resources, ref selected);
         }
     }
 }

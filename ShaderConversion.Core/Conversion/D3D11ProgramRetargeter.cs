@@ -28,14 +28,17 @@ namespace ShaderConversion.Core
         internal static StageConversionResult ConvertWithOriginalVertexId(byte[] program, ProgramRetargetingPlan plan)
             => ConvertCore(program, plan, true);
 
+        internal static StageConversionResult ConvertWithTypedOriginalVertexId(byte[] program, ProgramRetargetingPlan plan)
+            => ConvertCore(program, plan, true, typedOriginalVertexId: true);
+
         internal static StageConversionResult ConvertWithNativeGlobals(byte[] program, ProgramRetargetingPlan plan,
             NativeGlobalLayout globals) => ConvertCore(program, plan, false, globals);
 
-        private static StageConversionResult ConvertCore(byte[] program, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null)
+        private static StageConversionResult ConvertCore(byte[] program, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null, bool typedOriginalVertexId = false)
         {
             if (program == null) throw new ArgumentNullException(nameof(program));
             if (plan == null) throw new ArgumentNullException(nameof(plan));
-            try { return Rewrite((byte[])program.Clone(), plan, originalVertexId, globals); }
+            try { return Rewrite((byte[])program.Clone(), plan, originalVertexId, globals, typedOriginalVertexId); }
             catch (UnsupportedProgramException exception) { return new StageConversionResult(null, null, new[] { exception.Message }, exception.Kind); }
         }
 
@@ -180,8 +183,18 @@ namespace ShaderConversion.Core
             byte[] fragmentProgram, ProgramRetargetingPlan fragmentPlan)
             => ValidateOriginalStaticOrParticleLink(vertexProgram, vertexPlan, fragmentProgram, fragmentPlan, true, true);
 
+        internal static ProgramValidationResult ValidatePackedMeshVertexIdLink(byte[] vertexProgram, ProgramRetargetingPlan vertexPlan,
+            byte[] fragmentProgram, ProgramRetargetingPlan fragmentPlan)
+            => ValidateOriginalStaticOrParticleLink(vertexProgram, vertexPlan, fragmentProgram, fragmentPlan, true, true,
+                retainSourceLoops: true, typedOriginalVertexId: true);
+
+        internal static ProgramValidationResult ValidatePackedMeshVertexInstanceStaticFragmentLink(byte[] vertexProgram, ProgramRetargetingPlan vertexPlan,
+            byte[] fragmentProgram, ProgramRetargetingPlan fragmentPlan)
+            => ValidateOriginalStaticOrParticleLink(vertexProgram, vertexPlan, fragmentProgram, fragmentPlan, true,
+                vertexInstanceStaticFragment: true, retainSourceLoops: true);
+
         private static ProgramValidationResult ValidateOriginalStaticOrParticleLink(byte[] vertexProgram, ProgramRetargetingPlan vertexPlan,
-            byte[] fragmentProgram, ProgramRetargetingPlan fragmentPlan, bool allowStaticSm5, bool originalVertexId = false, bool vertexInstanceStaticFragment = false, bool retainSourceLoops = false)
+            byte[] fragmentProgram, ProgramRetargetingPlan fragmentPlan, bool allowStaticSm5, bool originalVertexId = false, bool vertexInstanceStaticFragment = false, bool retainSourceLoops = false, bool typedOriginalVertexId = false)
         {
             if (vertexProgram == null || fragmentProgram == null || vertexPlan == null || fragmentPlan == null) throw new ArgumentNullException();
             try
@@ -206,7 +219,7 @@ namespace ShaderConversion.Core
                     else Require(model == sourceModel, "Original vertex/fragment shader models must match");
                     var inputs = DecodeSignature(sections.Single(s => s.Tag == "ISGN").Data);
                     var outputs = DecodeSignature(sections.Single(s => s.Tag == "OSGN").Data);
-                    Validate(shader, inputs, outputs, plan, originalVertexId);
+                    Validate(shader, inputs, outputs, plan, originalVertexId, typedOriginalVertexId);
                     if (!output && vertexInstanceStaticFragment && vertexPlan.InstanceStage.TransfersInstanceId)
                         Require(DxbcInstanceStageProof.IsSignatureOnlyCarrier(shader, inputs, false),
                             "Original static fragment requires an unread, undeclared instance carrier");
@@ -273,14 +286,14 @@ namespace ShaderConversion.Core
             internal bool CheckedStereoRows;
         }
 
-        private static Layout Validate(Shader shader, SignatureElement[] inputs, SignatureElement[] outputs, ProgramRetargetingPlan plan, bool originalVertexId = false)
+        private static Layout Validate(Shader shader, SignatureElement[] inputs, SignatureElement[] outputs, ProgramRetargetingPlan plan, bool originalVertexId = false, bool typedOriginalVertexId = false)
         {
             DxbcProgramModel.RequireStage(shader.Version, plan.Stage);
             RequireValid(plan.Buffers.All(b => b != null) && plan.Textures.All(t => t != null)
                 && plan.EyeLocations.All(e => e != null) && plan.StereoRows.All(r => r != null)
                 && plan.SignedScalarInputRanges.All(r => r != null), "Null metadata binding descriptor");
             Require(!originalVertexId || (plan.Stage == 0 || plan.Stage == 1) && !plan.StereoBuffer.HasValue
-                && plan.StereoRows.Count == 0 && plan.Buffers.All(b => b.ReadableMasks == null)
+                && plan.StereoRows.Count == 0 && (typedOriginalVertexId || plan.Buffers.All(b => b.ReadableMasks == null))
                 && plan.Textures.All(t => !t.StereoArray) && plan.PerEyeScalarTail == null
                 && plan.SignedScalarInputRanges.Count == 0 && plan.ObjectInstancing == null
                 && plan.InstanceStage == null && plan.ProceduralParticle == null,
@@ -750,7 +763,7 @@ namespace ShaderConversion.Core
                 && shift.Kind == Immediate32 && shift.Literals.Length == 1 && shift.Literals[0] == 2;
         }
 
-        private static StageConversionResult Rewrite(byte[] data, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null)
+        private static StageConversionResult Rewrite(byte[] data, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null, bool typedOriginalVertexId = false)
         {
             var sections = ParseContainer(data); var tags = new HashSet<string>(sections.Select(s => s.Tag), StringComparer.Ordinal);
             var codeSection = DxbcProgramModel.ShaderSection(sections);
@@ -763,7 +776,7 @@ namespace ShaderConversion.Core
             ValidateChecksum(data);
             var shader = BorrowDecodedShader(codeSection.Data); var inputs = DecodeSignature(byTag["ISGN"]); var outputs = DecodeSignature(byTag["OSGN"]);
             var writesDepth = DxbcDepthOutput.Validate(shader, inputs, outputs);
-            var layout = Validate(shader, inputs, outputs, plan, originalVertexId);
+            var layout = Validate(shader, inputs, outputs, plan, originalVertexId, typedOriginalVertexId);
             IEnumerable<Operand> ExecutableOperands()
             {
                 foreach (var instruction in shader.Instructions)

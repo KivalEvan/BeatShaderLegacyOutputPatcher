@@ -35,6 +35,16 @@ internal static class StageInterfaceRecoveryRegressions
             var proof = D3D11OriginalSpiPipelineSource.ValidateLink([LayerVertex(1, constantLayer: true), LayerPixel(0)], [Pipeline(1), Pipeline(0)], out _);
             Check(!proof.Success, "Constant layer acquired an eye fact.");
         });
+        run("Uniform-count vertex loops preserve untouched eye lanes only", () =>
+        {
+            var plan = new OriginalSpiPipelineStagePlan(1, true, [new Original2021Buffer(0, 1, [4])], [], [], null, [], null);
+            ProgramValidationResult Link(uint step, bool overwriteEye = false) =>
+                D3D11OriginalSpiPipelineSource.ValidateLink([CountedVertex(step, overwriteEye), LayerPixel(0)], [plan, Pipeline(0)], out _);
+            var valid = Link(1);
+            Check(valid.Success, string.Join("; ", valid.Diagnostics));
+            Check(!Link(0).Success && !Link(2).Success, "A stalled or wrapping counter was accepted.");
+            Check(!Link(1, true).Success, "A write in the loop retained the old eye fact.");
+        });
         run("Native layer packing does not remap ordinary varying components", () =>
         {
             var proof = D3D11Original2021Source.ValidateLink(FloatVertex(ordinaryLane: 1), Mono(1), FloatPixel(ordinaryLane: 0), Mono(0));
@@ -344,6 +354,22 @@ internal static class StageInterfaceRecoveryRegressions
              Instruction(54, OutputDestination(1, 0), InputSelectOne(ordinaryLane, 1)), Instruction(62)]);
     }
 
+    private static byte[] CountedVertex(uint step, bool overwriteEye)
+    {
+        var counter = RegisterOperand(0, 2, 2, 1, 0);
+        return LayerFeature(BuildProgram(1, [new SignatureEntry("SV_InstanceID", 0, 8, 1, 0, 1, 1)],
+            [new SignatureEntry("SV_POSITION", 0, 1, 3, 0, 15, 0), new SignatureEntry("SV_RenderTargetArrayIndex", 0, 4, 1, 1, 1, 14)],
+            [Instruction(89, RegisterOperand(8, 2, 1, 0xe4, 0, 1)),
+             InstructionWithSuffix(96, [8], RegisterOperand(1, 2, 0, 1, 0)),
+             InstructionWithSuffix(103, [1], OutputDestination(15, 0)), InstructionWithSuffix(103, [4], OutputDestination(1, 1)),
+             TemporaryDeclaration(1), Instruction(1, Destination(1, 0), InputSelectOne(0, 0), ImmediateScalar(1)),
+             Instruction(54, Destination(2, 0), ImmediateScalar(0)), Instruction(48),
+             Instruction(33, Destination(4, 0), counter, RegisterOperand(8, 2, 2, 2, 0, 0)),
+             InstructionWithSuffix(3 | 1u << 18, [], RegisterOperand(0, 2, 2, 2, 0)),
+             Instruction(54, Destination(overwriteEye ? 1 : 8, 0), ImmediateScalar(0)),
+             Instruction(30, Destination(2, 0), counter, ImmediateScalar(step)), Instruction(22),
+             Position(), Instruction(54, OutputDestination(1, 1), RegisterOperand(0, 2, 2, 0, 0)), Instruction(62)]));
+    }
     private static byte[] LayerVertex(int layerLane, bool constantLayer = false, bool constantCarrier = false, bool phantomCarrier = false)
     {
         int mask = 1 << layerLane, carrierMask = layerLane == 0 ? 2 : 1;

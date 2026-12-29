@@ -37,7 +37,7 @@ namespace ShaderConversion
         internal static bool TryPrepare(AssetTypeValueField source, string version, bool sharedViewportZero,
             bool deferTable, out AssetTypeValueField repaired, out List<byte[]> pending, out string diagnostic,
             StereoProgramRepairs repairs = StereoProgramRepairs.None, bool allowStatic = true, StereoBlitResult report = null,
-            Func<AssetTypeValueField, bool> nativeCameraPass = null, bool requireCameraPositionOnly = false)
+            Func<AssetTypeValueField, bool> nativeCameraPass = null, bool requireCameraPositionOnly = false, bool allowGeometryCohort = false)
         {
             pending = null;
             if (source == null || version == null) throw new ArgumentNullException(source == null ? nameof(source) : nameof(version));
@@ -71,7 +71,7 @@ namespace ShaderConversion
                         simple &= rows.Count == 2 && rows.Count(row => Items(row, keywords).Select(Number).SequenceEqual(new[] { spiIndex })) == 1
                             && rows.Count(row => Items(row, keywords).Count == 0) == 1
                             && (schema.EntrySize == 8 || rows.All(row => Items(row, "m_LocalKeywordIndices").Count == 0));
-                        Require(simple || !geometry && (allowStatic || repairs != StereoProgramRepairs.None),
+                        Require(simple || (geometry ? allowGeometryCohort && allowStatic : allowStatic || repairs != StereoProgramRepairs.None),
                             "Static pairing requires one plain MONO and one plain SPI record per stage");
                         foreach (var row in rows)
                         {

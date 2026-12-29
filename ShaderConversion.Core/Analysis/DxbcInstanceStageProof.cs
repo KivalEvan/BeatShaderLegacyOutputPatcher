@@ -84,7 +84,7 @@ namespace ShaderConversion.Core
                     "Original instance transfer was declared absent but has a declared or consumed carrier");
             var proof = new DxbcInstanceStageProof { InputRegister = input == null ? -1 : (int)input.Register };
             Require(shader.Instructions.Count(i => i.Opcode == Ret) == 1 && shader.Instructions.Last().Opcode == Ret
-                && !shader.Instructions.Any(i => (!instance.AllowsInstanceIndependentFragmentLoops && (i.Opcode == 48 || i.Opcode == 22 || i.Opcode == Break || i.Opcode == 3)) || DxbcStructuredControlFlow.IsSwitchToken(i.Opcode)),
+                && !shader.Instructions.Any(i => (!instance.AllowsInstanceIndependentLoops && (i.Opcode == 48 || i.Opcode == 22 || i.Opcode == Break || i.Opcode == 3)) || DxbcStructuredControlFlow.IsSwitchToken(i.Opcode)),
                 "Original instance definitions require acyclic IF/ELSE flow and one terminal return");
             var flow = DxbcStructuredControlFlow.Create(shader);
             var inputDeclarations = shader.Instructions.Where(i => i.Opcode >= 95 && i.Opcode <= 100 && i.Operands[0].Kind == Input && input != null && i.Operands[0].Indices.Last().Immediate == input.Register).ToArray();
@@ -134,7 +134,7 @@ namespace ShaderConversion.Core
                 bool inLoop = flow.EnclosingLoops[at] >= 0;
                 if (op == 48)
                 {
-                    Require(instance.AllowsInstanceIndependentFragmentLoops, "Original instance loop has no measured opt-in");
+                    Require(instance.AllowsInstanceIndependentLoops, "Original instance loop has no measured opt-in");
                     var stable = state.Copy();
                     for (int i = at + 1; i < flow.Ends[at]; i++)
                     foreach (var destination in shader.Instructions[i].Operands.Take(DxbcStructuredControlFlow.DestinationCount(shader.Instructions[i].Opcode)).Where(o => o.Kind == Temp))

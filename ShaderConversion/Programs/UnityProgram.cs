@@ -16,7 +16,10 @@ namespace ShaderConversion
         }
 
         internal UnsupportedShaderException(string message, IReadOnlyList<ShaderRuleAttempt> attempts)
-            : base(message) { RuleAttempts = attempts; }
+            : this(message, null, attempts) { }
+
+        internal UnsupportedShaderException(string message, Exception innerException, IReadOnlyList<ShaderRuleAttempt> attempts)
+            : base(message, innerException) { RuleAttempts = attempts; }
 
         internal IReadOnlyList<ShaderRuleAttempt> RuleAttempts { get; }
     }

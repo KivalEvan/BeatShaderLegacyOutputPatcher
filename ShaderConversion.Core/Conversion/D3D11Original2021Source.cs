@@ -428,6 +428,11 @@ namespace ShaderConversion.Core
         public static ProgramValidationResult ValidateLink(byte[] vertex, Original2021StagePlan vertexPlan, byte[] pixel, Original2021StagePlan pixelPlan)
             => ValidateLinkCore(vertex, vertexPlan, pixel, pixelPlan, null);
 
+        // A native derivative that only relocates buffers cannot add a missing eye route.
+        internal static ProgramValidationResult ValidateRoutedLink(byte[] vertex, Original2021StagePlan vertexPlan,
+            byte[] pixel, Original2021StagePlan pixelPlan)
+            => ValidateLinkCore(vertex, vertexPlan, pixel, pixelPlan, null, requireLayer: true);
+
         // Only callers that have proved the exact flat UInt32 lanes from the paired
         // vertex program may pass these pixel-input masks.
         internal static ProgramValidationResult ValidateLinkWithFlatEyeInputs(byte[] vertex, Original2021StagePlan vertexPlan,
@@ -442,7 +447,7 @@ namespace ShaderConversion.Core
 
         private static ProgramValidationResult ValidateLinkCore(byte[] vertex, Original2021StagePlan vertexPlan,
             byte[] pixel, Original2021StagePlan pixelPlan, IReadOnlyDictionary<uint, int> flatEyeInputs,
-            bool preserveLiteralCameraBasis = false)
+            bool preserveLiteralCameraBasis = false, bool requireLayer = false)
         {
             ConversionMeasurements.Add("proof.original2021.link.attempts");
 
@@ -464,6 +469,8 @@ namespace ShaderConversion.Core
                 var p = pixelSource == null ? ReadWithArrayBounds(pixelBytes, pixelPlan, flatEyeInputs: flatEyeInputs,
                     preserveLiteralCameraBasis: preserveLiteralCameraBasis) : null;
                 var outputs = vertexSource == null ? v.Outputs : vertexSource.Signature;
+                if (requireLayer) Require(outputs.Any(output => output.SystemValue == RenderTargetArrayIndex),
+                    "Native SPI requires an authored render-target array layer");
                 var inputs = pixelSource == null ? p.Inputs : pixelSource.Signature;
                 RequireLinkModes(vertexSource == null ? v.Shader.Version : vertexSource.Version,
                     pixelSource == null ? p.Shader.Version : pixelSource.Version,

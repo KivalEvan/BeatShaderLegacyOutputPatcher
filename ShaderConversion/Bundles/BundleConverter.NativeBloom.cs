@@ -39,13 +39,16 @@ namespace ShaderConversion
             }
 
             private static int RegisterPassName(Candidate item, Dictionary<long, string> indices, string name)
+                => RegisterPassName(item.Pass, indices, name);
+
+            private static int RegisterPassName(AssetTypeValueField pass, Dictionary<long, string> indices, string name)
             {
                 Require(!indices.ContainsValue(name), "A private pass binding already exists");
                 long last = indices.Keys.Max();
-                RequireLimit(last < int.MaxValue, "Native bloom name index exceeds range");
+                RequireLimit(last < int.MaxValue, "Pass name index exceeds range");
                 int index = (int)last + 1;
                 indices.Add(index, name);
-                var entries = Array(Field(item.Pass, "m_NameIndices"));
+                var entries = Array(Field(pass, "m_NameIndices"));
                 bool sorted = entries.Children.Select(pair => Text(pair, "first")).SequenceEqual(
                     entries.Children.Select(pair => Text(pair, "first")).OrderBy(n => n, StringComparer.Ordinal));
                 AppendPair(entries, name, index);
@@ -61,6 +64,13 @@ namespace ShaderConversion
             {
                 var v = OriginalSpiSourceLayout.Read(vertex, name, 1, true);
                 var p = OriginalSpiSourceLayout.Read(fragment, name, 0, true);
+                PrepareBloomPair(vertex, vs, ps, name, targetName, v, p);
+            }
+
+            private static void PrepareBloomPair(AssetTypeValueField vertex, UnityProgram vs, UnityProgram ps,
+                Func<long, string> name, int targetName, OriginalSpiSourceLayout v, OriginalSpiSourceLayout p,
+                bool signedPhysicalEye = false)
+            {
                 OriginalSpsSourceBuffer Bank(OriginalSpiSourceLayout stage, string key)
                 {
                     var match = stage.Buffers.SingleOrDefault(b => b.Layout.SourceBufferName == key);
@@ -81,7 +91,7 @@ namespace ShaderConversion
                 Require(texture != null && texture.UnityDimension == 2 && texture.SamplerRegister >= 0,
                     "Native bloom requires a sampled single-slice Texture2D");
                 var proof = D3D11ProgramRetargeter.ValidateNativeBloomPair(vs.Dxbc, v.Plan, ps.Dxbc, p.Plan,
-                    x, y, offset, projection, texture.Register, texture.SamplerRegister);
+                    x, y, offset, projection, texture.Register, texture.SamplerRegister, signedPhysicalEye);
                 RequireProgram(proof.RejectionKind, "Native bloom pair: " + string.Join("; ", proof.Diagnostics));
 
                 int size = globals.Layout.ByteSize;

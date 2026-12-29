@@ -96,6 +96,8 @@ namespace ShaderConversion.Core
             catch (UnsupportedProgramException error) { return new ProgramValidationResult(error.Kind, new[] { error.Message }); }
         }
 
+        internal static byte[] ProjectUnusedMeshInstanceTail(byte[] program) => Project(program).Bytes;
+
         private sealed class Source
         { internal byte[] Bytes, Signature; internal SignatureElement Tail; internal StageConversionResult Proof; }
 

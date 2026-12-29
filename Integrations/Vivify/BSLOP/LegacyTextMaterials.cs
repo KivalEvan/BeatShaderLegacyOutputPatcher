@@ -51,7 +51,10 @@ internal sealed class LegacyTextMaterials
         if (source == null || font.atlasTextures is not { Length: > 0 } atlases ||
             atlases[0] == null || material.mainTexture != atlases[0]) return;
 
-        var target = source.name switch { Full => _full, Mobile => _mobile, _ => null };
+        // A converted shader reads the current mesh layout and retains the
+        // authored atlas and blend even if no stock substitute exists.
+        bool converted = source.isSupported && material.GetTag("BSLOP_TEXT_UV", false, "") == "1";
+        var target = converted ? source : source.name switch { Full => _full, Mobile => _mobile, _ => null };
         if (target == null) return;
         if (source != target)
         {

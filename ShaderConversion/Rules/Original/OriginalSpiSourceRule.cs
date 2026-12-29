@@ -737,7 +737,7 @@ namespace ShaderConversion
         private static bool IsStereo(string key) => key.StartsWith("STEREO_", StringComparison.Ordinal)
             || key.StartsWith("UNITY_STEREO_", StringComparison.Ordinal) || key.StartsWith("UNITY_SINGLE_PASS_", StringComparison.Ordinal);
 
-        private static void RequireUsePass(AssetTypeValueField pass, int entrySize)
+        internal static void RequireUsePass(AssetTypeValueField pass, int entrySize)
         {
             string target = Text(pass, "m_UseName"); int separator = target.LastIndexOf('/');
             Require(target.IndexOf('\0') < 0 && separator > 0 && separator < target.Length - 1

@@ -9,6 +9,9 @@ internal sealed class LegacyCameraTargets
 {
     private readonly List<Camera> _cameras = new();
     private int _prepared, _live;
+    private readonly PostProcessing.LegacySceneInputs? _inputs;
+
+    internal LegacyCameraTargets(PostProcessing.LegacySceneInputs? inputs) => _inputs = inputs;
 
     internal void Prepare(GameObject prefab)
     {
@@ -16,7 +19,9 @@ internal sealed class LegacyCameraTargets
         foreach (var camera in _cameras)
         {
             var target = camera.targetTexture;
-            if (target == null || target.depthStencilFormat != GraphicsFormat.None ||
+            if (target == null) continue;
+            _inputs?.RegisterTarget(target);
+            if (target.depthStencilFormat != GraphicsFormat.None ||
                 target.graphicsFormat == GraphicsFormat.None)
                 continue;
 

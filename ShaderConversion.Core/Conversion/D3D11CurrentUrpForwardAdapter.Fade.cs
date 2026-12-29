@@ -134,14 +134,14 @@ namespace ShaderConversion.Core
             return Tuple.Create(input, instance);
         }
 
-        private static void RequireFadeEyeLink(Shader vertex, SignatureElement[] vertexInputs, SignatureElement[] vertexOutputs,
-            SignatureElement[] pixelInputs, Result result)
+        private static FadeDefinitions RequireFadeEyeLink(Shader vertex, SignatureElement[] vertexInputs, SignatureElement[] vertexOutputs,
+            SignatureElement[] pixelInputs, Result result, out FadeExpression instance)
         {
             var inputs = vertexInputs.Where(value => value.SystemValue == InstanceId && value.ComponentType == 1
                 && value.SemanticIndex == 0 && new[] { 1, 2, 4, 8 }.Contains(value.Mask)).ToArray();
             Require(inputs.Length == 1 && vertex.Instructions.Last().Opcode == Ret,
                 "Current forward requires its original genuine vertex instance input");
-            var definitions = new FadeDefinitions(vertex, DxbcStructuredControlFlow.Create(vertex));
+            var definitions = new FadeDefinitions(vertex, DxbcStructuredControlFlow.Create(vertex), result.MainLight);
             var physical = definitions.InputValue(inputs[0].Register, ScalarLane(inputs[0].Mask));
             var one = definitions.Constant(1);
             bool Eye(FadeExpression value) => ReferenceEquals(value, definitions.Operation(And, physical, one))
@@ -164,6 +164,8 @@ namespace ShaderConversion.Core
                 checked((int)producers[0].Register), ScalarLane(producers[0].Mask));
             Require(result.InstanceCarrierEye ? ReferenceEquals(produced, physical) : Eye(produced),
                 "Current forward fragment eye does not originate in the same physical instance as its vertex layer");
+            instance = physical;
+            return definitions;
         }
 
         private static bool ScalarDestination(Operand operand) => Direct(operand, Temp) && operand.Selection == 0
@@ -184,14 +186,16 @@ namespace ShaderConversion.Core
         {
             private const int MaximumWork = 65536, MaximumDepth = 256;
             private readonly Shader shader;
+            private readonly bool receiverVertex;
             private readonly List<int>[] predecessors;
             private readonly bool[] reachable;
             private readonly Dictionary<Tuple<int, int, int, int>, FadeExpression> definitions = new Dictionary<Tuple<int, int, int, int>, FadeExpression>();
             private readonly HashSet<Tuple<int, int, int, int>> active = new HashSet<Tuple<int, int, int, int>>();
             private readonly Dictionary<string, FadeExpression> expressions = new Dictionary<string, FadeExpression>(StringComparer.Ordinal);
             private int work, depth;
-            internal FadeDefinitions(Shader shader, DxbcStructuredControlFlow flow)
+            internal FadeDefinitions(Shader shader, DxbcStructuredControlFlow flow, bool receiverVertex = false)
             {
+                this.receiverVertex = receiverVertex;
                 this.shader = shader; int count = shader.Instructions.Length;
                 predecessors = Enumerable.Range(0, count + 1).Select(_ => new List<int>()).ToArray();
                 reachable = new bool[count + 1];
@@ -291,6 +295,9 @@ namespace ShaderConversion.Core
                 if (instruction.Opcode == Add || instruction.Opcode == Mul || instruction.Opcode == And || instruction.Opcode == Ishl
                     || instruction.Opcode == Divide)
                     return Operation(operation, Read(at, operands[1], lane), Read(at, operands[2], lane));
+                if (receiverVertex && instruction.Opcode == Bfi)
+                    return Operation(operation, Read(at, operands[1], lane), Read(at, operands[2], lane),
+                        Read(at, operands[3], lane), Read(at, operands[4], lane));
                 if (instruction.Opcode == Mad) return Operation(operation, Read(at, operands[1], lane), Read(at, operands[2], lane), Read(at, operands[3], lane));
                 if (instruction.Opcode == 75 || instruction.Opcode == UnsignedToFloat) return Operation(operation, Read(at, operands[1], lane));
                 return null;

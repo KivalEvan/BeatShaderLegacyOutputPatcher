@@ -23,10 +23,13 @@ namespace ShaderConversion.Core
             internal int FadeStart, SampleIndex, ScreenInput;
             internal int[] WorldInputs, WorldLanes;
             internal int EyeInput, EyeLane;
-            internal bool InstanceCarrierEye;
+            internal bool InstanceCarrierEye, MainLight;
         }
 
         internal static Result Adapt(byte[] original, OriginalSpiPipelineStagePlan plan, Addresses a)
+            => Adapt(original, plan, a, null);
+
+        private static Result Adapt(byte[] original, OriginalSpiPipelineStagePlan plan, Addresses a, MainLightReceiver receiver)
         {
             Require(plan != null && plan.Stage == 0 && plan.Stereo && plan.StereoBuffer.HasValue
                 && plan.StereoBanks.Any(bank => bank.SourceRow == 64 && bank.RowCount == 2),
@@ -52,7 +55,7 @@ namespace ShaderConversion.Core
                 Require(next < start || next > end || at == next - 1,
                     "Another control-flow edge enters the replaced fade block");
             foreach (var pair in fadeBlock.DiscardedWrites.Where(pair => pair.Value != 0))
-                DeadUntilWritten(code, flow, end + 1, pair.Key, pair.Value, plan);
+                DeadUntilWritten(code, flow, end + 1, pair.Key, pair.Value, plan.Textures);
             // All removed writes other than the fade result are dead. No hidden legacy bank read
             // outside that exact block can be silently replaced by the new engine ABI.
             Require(code.Select((instruction, at) => new { instruction, at }).All(item => IsDeclaration(item.instruction.Opcode)
@@ -105,14 +108,33 @@ namespace ShaderConversion.Core
                 .Any(dst=>Direct(dst,Temp)&&Register(dst)==fade&&dst.Selection==0&&(dst.Components&(1 << fadeLane))!=0)),
                 "Original fade result is overwritten before its recognized blend");
             int screen = ProveScreenCoordinates(source.Inputs, fadeBlock, sample, sampled.Operands[1]);
-            DeadUntilWritten(code, flow, sample + 1, shadowResult, sampled.Operands[0].Components & ~(1 << realtime.Components), plan);
+            DeadUntilWritten(code, flow, sample + 1, shadowResult, sampled.Operands[0].Components & ~(1 << realtime.Components), plan.Textures);
             int selector = Enumerable.Range(0, code.Length).Single(at => !IsDeclaration(code[at].Opcode)
                 && code[at].Operands.Any(o => At(o, a.SelectorBuffer, a.SelectorRow)));
 
+            int scratch = receiver == null ? -1 : MainLightReceiver.Verify(source.Shader, plan, a, sample, selector, baked, fadeBlock, screen, flow);
             var output = new List<Instruction>(); int colorReads = 0, lightReads = 0;
             for (int at = 0; at < code.Length; at++)
             {
                 var instruction = code[at];
+                if (receiver != null)
+                {
+                    if (IsDeclaration(instruction.Opcode))
+                    {
+                        output.Add(receiver.RewriteDeclaration(instruction, a, scratch));
+                        continue;
+                    }
+                    if (at == start)
+                    {
+                        receiver.EmitFade(output, a.Shadows, fadeBlock);
+                        at = end; continue;
+                    }
+                    if (at == sample)
+                    {
+                        receiver.EmitSample(output, a, fadeBlock, sampled, scratch);
+                        continue;
+                    }
+                }
                 if (at == start)
                 {
                     output.Add(Ins(31 | 0x40000, Scalar(Cb, a.Shadows, 2, 0)));
@@ -145,10 +167,12 @@ namespace ShaderConversion.Core
                     else if (At(operand, a.ColorBuffer, a.ColorRow) || At(operand, a.LightBuffer, a.LightRow))
                     {
                         bool color = At(operand, a.ColorBuffer, a.ColorRow);
+                        if (color) colorReads++; else lightReads++;
+                        if (receiver != null) continue;
                         var words = (uint[])operand.Words.Clone();
                         words[operand.Indices[0].WordOffset - operand.Start] = (uint)a.Shadows;
                         words[operand.Indices[1].WordOffset - operand.Start] = color ? 1u : 2u;
-                        operands[pos] = words; if (color) colorReads++; else lightReads++;
+                        operands[pos] = words;
                     }
                 }
                 output.Add(operands.SelectMany(o => o).SequenceEqual(instruction.Operands.SelectMany(o => o.Words))
@@ -160,7 +184,7 @@ namespace ShaderConversion.Core
             var result = SerializeContainer(sections);
             DxbcOriginalPipelineFormat.Parse(result, 0);
             return new Result { Program = result, FadeStart = start, SampleIndex = sample, ScreenInput = screen, WorldInputs = inputs, WorldLanes = lanes,
-                EyeInput = fadeBlock.EyeInput, EyeLane = fadeBlock.EyeLane, InstanceCarrierEye = fadeBlock.InstanceCarrierEye };
+                EyeInput = fadeBlock.EyeInput, EyeLane = fadeBlock.EyeLane, InstanceCarrierEye = fadeBlock.InstanceCarrierEye, MainLight = receiver != null };
         }
 
         private static int ProveScreenCoordinates(SignatureElement[] inputs, FadeBlock fade, int sample, Operand coordinates)
@@ -230,14 +254,20 @@ namespace ShaderConversion.Core
         // Authenticate the three values fed to the recognized fragment expression against
         // the unchanged VS: the exact column-major ObjectToWorld multiply/MAD tree, with
         // original operation ordering and position.w, followed only by lane moves.
-        internal static void VerifyWorldLink(byte[] vertex, int objectBuffer, byte[] pixel, Result result)
+        internal static void VerifyWorldLink(byte[] vertex, int objectBuffer, byte[] pixel, Result result,
+            int stereoBuffer = -1, int cameraBuffer = -1)
         {
             var vs = DxbcOriginalPipelineFormat.Parse(vertex, 1); var ps = DxbcOriginalPipelineFormat.Parse(pixel, 0);
-            RequireFadeEyeLink(vs.Shader, vs.Inputs, vs.Outputs, ps.Inputs, result);
+            var definitions = RequireFadeEyeLink(vs.Shader, vs.Inputs, vs.Outputs, ps.Inputs, result, out var physical);
             var positions = vs.Inputs.Where(input => input.Name.Equals("POSITION", StringComparison.OrdinalIgnoreCase)
                 && input.SemanticIndex == 0 && input.ComponentType == 3 && input.Mask == 15).ToArray();
             Require(positions.Length == 1, "Current forward world proof requires the exact original Float32 POSITION0.xyzw");
             int position = (int)positions[0].Register;
+            if (result.MainLight)
+            {
+                MainLightReceiver.VerifyProjection(vs, ps.Inputs, result, definitions, physical, position, objectBuffer, stereoBuffer, cameraBuffer);
+                return;
+            }
             var values = new Dictionary<string, string>();
             string Key(int kind, int register, int lane) => kind + ":" + register + ":" + lane;
             string Atom(int kind, int register, int row, int lane) => kind + ":" + register + ":" + row + ":" + lane;
@@ -292,8 +322,8 @@ namespace ShaderConversion.Core
             }
         }
 
-        private static void DeadUntilWritten(Instruction[] code, DxbcStructuredControlFlow flow, int start,
-            int register, int mask, OriginalSpiPipelineStagePlan plan)
+        internal static void DeadUntilWritten(Instruction[] code, DxbcStructuredControlFlow flow, int start,
+            int register, int mask, IReadOnlyList<TextureSlot> textures, Operand permitted = null, Operand second = null)
         {
             for (int lane = 0; lane < 4; lane++) if ((mask & 1 << lane) != 0)
             {
@@ -306,11 +336,13 @@ namespace ShaderConversion.Core
                     for (int pos = count; pos < instruction.Operands.Length; pos++)
                     {
                         var operand = instruction.Operands[pos];
+                        if (operand == permitted || operand == second) continue;
                         Require(!(Direct(operand, Temp) && Register(operand) == register
-                            && (D3D11OriginalSpiPipelineSource.ReadMask(instruction, pos, plan.Textures) & 1 << lane) != 0)
+                            && (D3D11OriginalSpiPipelineSource.ReadMask(instruction, pos, textures) & 1 << lane) != 0)
                             && operand.Walk().Skip(1).All(nested => !Direct(nested, Temp) || Register(nested) != register
                                 || nested.Selection == 2 && nested.Components != lane),
-                            "A discarded engine temporary is live outside the replaced block");
+                            permitted == null ? "A discarded engine temporary is live outside the replaced block"
+                                : "Another instruction uses an intermediate shadow scalar");
                     }
                     if (instruction.Operands.Take(count).Any(dst => Direct(dst, Temp) && Register(dst) == register
                         && dst.Selection == 0 && (dst.Components & 1 << lane) != 0)) continue;

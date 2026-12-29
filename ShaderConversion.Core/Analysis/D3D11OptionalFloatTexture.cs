@@ -34,6 +34,19 @@ namespace ShaderConversion.Core
             var validation = D3D11ProgramValidator.Validate(program);
             Require(validation.Success, "Optional Float32 resource program: " + string.Join("; ", validation.Diagnostics));
             var shader = DxbcOriginalPipelineFormat.Parse((byte[])program.Clone(), stage).Shader;
+            return CheckReads(shader, register, allowAvailability);
+        }
+
+        // The geometry link proof has already checked the stream declarations,
+        // OSG5 signature and executable. Only unsampled Float32 loads qualify.
+        internal static void RequireLinkedGeometryLoads(byte[] program, int register)
+        {
+            var shader = DxbcOriginalPipelineFormat.BorrowForValidation(program, 2).Shader;
+            Require(CheckReads(shader, register, false), "Geometry texture needs direct float loads");
+        }
+
+        private static bool CheckReads(Shader shader, int register, bool allowAvailability)
+        {
             var code = shader.Instructions;
             var declarations = code.Where(value => value.Opcode == 88 && value.Operands.Length == 1
                 && IsRegister(value.Operands[0], Resource, (uint)register)).ToArray();
@@ -47,7 +60,7 @@ namespace ShaderConversion.Core
             for (int at = 0; at < code.Length; at++)
             {
                 var instruction = code[at];
-                if (IsDeclaration(instruction.Opcode)) continue;
+                if (DxbcOriginalPipelineFormat.IsDeclaration(instruction.Opcode)) continue;
                 foreach (var resource in instruction.Operands.SelectMany(value => value.Walk()).Where(value => value.Kind == Resource))
                 {
                     Require(IsRegister(resource, Resource) && resource.Modifier == 0,

@@ -92,7 +92,7 @@ namespace ShaderConversion
             return register < 0 ? ((int Register, int Row)?)null : (register, projectionRow);
         }
 
-        private static int StereoVp(AssetTypeValueField row, Func<long, string> name)
+        internal static int StereoVp(AssetTypeValueField row, Func<long, string> name)
         {
             const string Group = "UnityStereoGlobals";
             var buffer = Buffer(row, name, Group);

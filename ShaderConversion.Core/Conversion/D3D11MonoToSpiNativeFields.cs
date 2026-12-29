@@ -104,12 +104,23 @@ namespace ShaderConversion.Core
             catch (UnsupportedProgramException error) { return new StageConversionResult(null, null, new[] { error.Message }, error.Kind); }
         }
 
-        private static StageConversionResult RewriteNativeFields(byte[] data, ProgramRetargetingPlan sourcePlan,
-            MonoNativeStereoField[] fields, int targetRegister, BufferScalarLocation[] eyeLocations, int? captureTextureRegister)
+        internal static StageConversionResult ConvertNativeMeshFields(byte[] program, ProgramRetargetingPlan sourcePlan,
+            IEnumerable<MonoNativeStereoField> fields, int targetRegister, bool allowVertexId)
         {
+            if (program == null || sourcePlan == null || fields == null) throw new ArgumentNullException();
+            try { return RewriteNativeFields((byte[])program.Clone(), sourcePlan, fields.ToArray(), targetRegister,
+                new BufferScalarLocation[0], null, mesh: true, allowVertexId: allowVertexId); }
+            catch (UnsupportedProgramException error) { return new StageConversionResult(null, null, new[] { error.Message }, error.Kind); }
+        }
+
+        private static StageConversionResult RewriteNativeFields(byte[] data, ProgramRetargetingPlan sourcePlan,
+            MonoNativeStereoField[] fields, int targetRegister, BufferScalarLocation[] eyeLocations, int? captureTextureRegister, bool mesh = false, bool allowVertexId = false)
+        {
+            var instances = sourcePlan.InstanceStage;
+            bool indexed = instances != null;
             RequireValid((sourcePlan.Stage == 0 || sourcePlan.Stage == 1) && !sourcePlan.StereoInstancing && !sourcePlan.ForwardEye
                 && sourcePlan.StereoBuffer == null && sourcePlan.StereoRows.Count == 0 && sourcePlan.EyeLocations.Count == 0
-                && sourcePlan.ObjectInstancing == null && sourcePlan.InstanceStage == null && sourcePlan.ProceduralParticle == null
+                && sourcePlan.ObjectInstancing == null && (!indexed || mesh && instances.Mode == OriginalObjectInstanceMode.OriginalMono) && sourcePlan.ProceduralParticle == null
                 && sourcePlan.PerEyeScalarTail == null && sourcePlan.SignedScalarInputRanges.Count == 0
                 && sourcePlan.Textures.All(t => !t.StereoArray), "Native-field source plan must preserve original static MONO inputs");
             RequireValid(!captureTextureRegister.HasValue || sourcePlan.Stage == 0 && sourcePlan.Textures.Count(texture =>
@@ -130,7 +141,8 @@ namespace ShaderConversion.Core
             var sourceSections = ParseContainer(data); var original = DecodeShader(DxbcProgramModel.ShaderSection(sourceSections).Data);
             Require((original.Version >> 16) == sourcePlan.Stage && ((original.Version & 0xffffu) == 0x40u || (original.Version & 0xffffu) == 0x50u),
                 "Native-field conversion requires original SM4 or SM5 stages");
-            Require(original.Instructions.All(i => i.Operands.SelectMany(o => o.Walk()).All(o => o.Indices.All(x => x.Relative == null))),
+            Require(original.Instructions.All(i => i.Operands.SelectMany(o => o.Walk()).All(o => o.Indices.All(x => x.Relative == null) ||
+                    indexed && o.Kind == Cb && instances.Arrays.Any(a => a.Register == o.Indices[0].Immediate))),
                 "Native-field conversion requires static original indices");
             foreach (var field in fields.Where(f => sourcePlan.Stage == 1 && f.TargetRow == 32))
                 Require(Enumerable.Range(field.SourceRow, 4).All(row => original.Instructions.Where(i => !IsDeclaration(i.Opcode)).SelectMany(i => i.Operands)
@@ -138,9 +150,10 @@ namespace ShaderConversion.Core
                     "Viewer native VP must retain all four original compiled matrix-row reads");
             var textures = sourcePlan.Textures.Select(texture => captureTextureRegister == texture.Register
                 ? new TextureSlot(texture.Register, texture.Dimension, stereoArray: true) : texture).ToArray();
+            var paired = instances?.PairPackedMesh();
             var spi = new ProgramRetargetingPlan(sourcePlan.Stage, sourcePlan.Buffers, textures, sourcePlan.Samplers,
-                eyeLocations, null, new StereoRowMapping[0], forwardEye: true);
-            var converted = D3D11ProgramRetargeter.Convert(data, spi);
+                eyeLocations, null, new StereoRowMapping[0], true, true, null, Array.Empty<SignedScalarInputRange>(), null, paired);
+            var converted = allowVertexId ? D3D11ProgramRetargeter.ConvertWithTypedOriginalVertexId(data, spi) : D3D11ProgramRetargeter.Convert(data, spi);
             if (!converted.Success) return converted;
             var sections = ParseContainer(converted.Program); var code = DxbcProgramModel.ShaderSection(sections);
             var shader = DecodeShader(code.Data);
@@ -167,7 +180,7 @@ namespace ShaderConversion.Core
                     var address = operand.Words.ToList(); address[0] |= 3u << 25;
                     address[operand.Indices[0].WordOffset - operand.Start] = (uint)targetRegister;
                     address[operand.Indices[1].WordOffset - operand.Start] = (uint)(mapping.TargetRow + operand.Indices[1].Immediate - mapping.SourceRow);
-                    address.AddRange(mapping.Rows == 4 ? new uint[] { 0x10001au, temporary } : Register(Temp, temporary, false));
+                    address.AddRange(mapping.Rows == 4 ? new uint[] { indexed ? 0x10002au : 0x10001au, temporary } : Register(Temp, temporary, false));
                     words.AddRange(address); edited = true;
                 }
                 words.AddRange(instruction.Suffix);
@@ -175,7 +188,7 @@ namespace ShaderConversion.Core
                 output.Add(edited ? DecodeInstruction(words.ToArray()) : instruction);
                 if (!strideInserted && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, temporary))
                 {
-                    if (fields.Any(f => f.Rows == 4)) output.Add(NewInstruction(Ishl, new[] { new uint[] { 0x100022u, temporary },
+                    if (fields.Any(f => f.Rows == 4)) output.Add(NewInstruction(Ishl, new[] { new uint[] { indexed ? 0x100042u : 0x100022u, temporary },
                         Register(Temp, temporary, false), new uint[] { 0x4001, 2 } }));
                     strideInserted = true;
                 }
@@ -191,7 +204,7 @@ namespace ShaderConversion.Core
                 var row = operand.Indices[1].Immediate; var mapping = fields.SingleOrDefault(f => row >= f.TargetRow && row < f.TargetRow + f.Rows);
                 var relative = operand.Indices[1].Relative;
                 RequireValid(mapping != null && relative != null && IsRegister(relative, Temp, temporary) && relative.Selection == 2
-                    && relative.Components == (mapping.Rows == 4 ? 1 : 0) && row + mapping.Rows < 66,
+                    && relative.Components == (mapping.Rows == 4 ? indexed ? 2 : 1 : 0) && row + mapping.Rows < 66,
                     "Final native-field address does not cover the exact two-eye bank");
             }
             var report = converted.Report; report.InsertedInstructionCount += (fields.Length == 0 ? 0 : 1) + (fields.Any(f => f.Rows == 4) ? 1 : 0);
