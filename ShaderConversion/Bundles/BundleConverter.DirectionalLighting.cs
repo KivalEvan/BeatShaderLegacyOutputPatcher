@@ -57,6 +57,21 @@ namespace ShaderConversion
 
     public static partial class BundleConverter
     {
+        private static DirectionalLightingPlan PrepareForwardPlan(AssetsManager manager, AssetsFileInstance assets,
+            StereoRenderingInputs inputs, StereoProgramRepairs repairs, bool sharedViewport, bool repairStaticEyes,
+            CancellationToken token)
+        {
+            bool lit = (inputs & StereoRenderingInputs.DirectionalLighting) != 0;
+            bool unlit = (repairs & StereoProgramRepairs.UnlitForwardBase) != 0;
+            if (!lit && !unlit) return null;
+            var plan = new DirectionalLightingPlan(lit, unlit, sharedViewport, repairStaticEyes, repairs,
+                (inputs & StereoRenderingInputs.NativeBloomFog) != 0,
+                (inputs & StereoRenderingInputs.NativeTransparentDepth) != 0,
+                (inputs & StereoRenderingInputs.OpaqueDepthPrepass) != 0);
+            plan.ReadLightKinds(manager, assets, token, inputs);
+            return plan;
+        }
+
         private sealed partial class DirectionalLightingPlan
         {
             internal const string BufferName = "BSLOP_DirectionalLighting";
@@ -473,8 +488,12 @@ namespace ShaderConversion
             // result intact on failure and publish just one final compressed table.
             internal AssetTypeValueField ComposeStereo(long id, AssetTypeValueField repaired, List<byte[]> pending, string version,
                 Action<AssetTypeValueField> verify = null, bool requireForward = false, bool unreadCapture = false)
+                => ComposeStereo(id, repaired, pending, version, out _, verify, requireForward, unreadCapture);
+
+            private AssetTypeValueField ComposeStereo(long id, AssetTypeValueField repaired, List<byte[]> pending, string version,
+                out Candidate candidate, Action<AssetTypeValueField> verify, bool requireForward, bool unreadCapture)
             {
-                var candidate = candidates[id];
+                candidate = candidates[id];
                 if (requireForward) candidate = candidate.CopySinglePass();
                 else candidates.Remove(id);
                 if (candidate.Route is ForwardRoute.LitBillboard or ForwardRoute.LitSurface)
@@ -950,7 +969,7 @@ namespace ShaderConversion
                     return;
                 }
                 var disabled = Items(material, "disabledShaderPasses");
-                if (candidate.PackedCapture)
+                if (candidate.PackedCapture || StandaloneMeshes && candidate.Route == ForwardRoute.Standard)
                 {
                     if (instanced || chartSkybox || disabled.Count != 0 || Items(material, "stringTagMap").Count != 0)
                     {

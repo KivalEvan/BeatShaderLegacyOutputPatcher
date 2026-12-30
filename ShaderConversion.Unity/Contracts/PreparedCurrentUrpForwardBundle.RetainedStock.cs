@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using ShaderConversion.Core;
 using ShaderConversion.Experimental.BundleIdentity;
 
 namespace ShaderConversion.Unity
@@ -82,7 +83,8 @@ namespace ShaderConversion.Unity
         }
 
         private PreparedCurrentUrpForwardBundle WithRetainedStockCameraProjections(IEnumerable<ShaderConversionReport> reports,
-            CancellationToken cancellationToken, bool publishPerReport, bool independentOnly = false)
+            CancellationToken cancellationToken, bool publishPerReport, bool independentOnly = false,
+            BundleConverter.StandaloneScene scene = null, bool sceneOnly = false)
         {
             if (reports == null) throw new ArgumentNullException(nameof(reports));
             cancellationToken.ThrowIfCancellationRequested();
@@ -90,7 +92,7 @@ namespace ShaderConversion.Unity
             if (requested.Any(report => report == null || !OriginalConversion.Shaders.Any(original => ReferenceEquals(original, report)))
                 || requested.Distinct().Count() != requested.Length)
                 throw new ArgumentException("Supply unique exact report instances from the complete original conversion.", nameof(reports));
-            if (!independentOnly && !NamedCaptureMaterials.Any(owner => requested.Contains(owner.Report)
+            if (!independentOnly && !(scene?.Count > 0) && !NamedCaptureMaterials.Any(owner => requested.Contains(owner.Report)
                     && owner.Shader.SceneColorSource == PreviewSceneColorSource.UrpOpaqueTexture)
                 && !Materials.Any(owner => requested.Contains(owner.Report) && owner.Artifact.UsesUnshadowedCurrentInputs)
                 && !RetainedCameraMaterials.Any(owner => requested.Contains(owner.Report))
@@ -144,9 +146,32 @@ namespace ShaderConversion.Unity
                             currentArtifact.MonoPathId, currentArtifact.MonoSha256, currentArtifact.Head.Proof.PassIndex);
                         continue;
                     }
+                    PreparedRetainedStockCameraShader artifact = null;
+                    PreparationArchive projected = null;
                     var capture = NamedCaptureMaterials.FirstOrDefault(owner => ReferenceEquals(owner.Report, report))?.Shader;
                     if (independentOnly && capture != null) continue;
-                    if (capture != null)
+                    BundleConverter.ScenePass draw = null;
+                    if (scene != null && !OptionalAudioTextureProperties.ContainsKey(report) &&
+                        (capture == null || !capture.PreservesTargetBloomAlpha && capture.CurrentProbeClosure == null &&
+                            capture.StaticReflectionSource == null))
+                        scene.TryGetValue(report, out draw);
+                    // Keep ordinary stock roles when they already have an owner.
+                    // A proved capture can read URP directly without a second copy.
+                    if (draw != null && (sceneOnly || draw.SourcePass != 0))
+                    {
+                        try
+                        {
+                            artifact = PreparedRetainedStockCameraShader.CreateScene(current, report, draw,
+                                Source.NativeMaterialOwners(report), out projected, workspace);
+                        }
+                        catch (NotSupportedException)
+                        {
+                            workspace.Clear();
+                            draw = null;
+                            ConversionMeasurements.Add("preparation.scene.non-native");
+                        }
+                    }
+                    if (artifact == null && capture != null)
                     {
                         successes.Add(report, PreparedRetainedStockCameraShader.FromPreparedCapture(capture));
                         AddRetainedStockInputResolutions(inputResults, successes[report]);
@@ -155,7 +180,7 @@ namespace ShaderConversion.Unity
                     var retained = RetainedCameraMaterials.FirstOrDefault(owner => ReferenceEquals(owner.Report, report))?.Artifact;
                     NativeAuthoredSoleCameraArtifact native = null;
                     StructuralMaterialCameraArtifact light = null;
-                    if (retained == null)
+                    if (artifact == null && retained == null)
                     {
                         foreach (var owner in NativeAuthoredCameraMaterials)
                         {
@@ -172,19 +197,31 @@ namespace ShaderConversion.Unity
                     cancellationToken.ThrowIfCancellationRequested();
                     OptionalAudioTextureProperties.TryGetValue(report, out var audio);
                     Source.NativeUrpCameraProofs.TryGetValue(report, out var nativeProof);
-                    var artifact = PreparedRetainedStockCameraShader.Create(current, report, retained, native, out var projected, workspace,
-                        mainLight: light, optionalAudio: audio, nativeProof: nativeProof,
-                        allowPointLights: InputPolicy.UseVisiblePointLights,
-                        nativeHdrSource: Source.Graph == null && PreparedRetainedStockCameraShader.HasNativeHdrInputs(report)
-                            ? archive : null);
+                    if (artifact == null)
+                    {
+                        try
+                        {
+                            artifact = PreparedRetainedStockCameraShader.Create(current, report, retained, native, out projected, workspace,
+                                mainLight: light, optionalAudio: audio, nativeProof: nativeProof,
+                                allowPointLights: InputPolicy.UseVisiblePointLights,
+                                nativeHdrSource: Source.Graph == null && PreparedRetainedStockCameraShader.HasNativeHdrInputs(report)
+                                    ? archive : null);
+                        }
+                        catch (NotSupportedException) when (draw != null && retained == null && native == null && light == null)
+                        {
+                            workspace.Clear();
+                            artifact = PreparedRetainedStockCameraShader.CreateScene(current, report, draw,
+                                Source.NativeMaterialOwners(report), out projected, workspace);
+                        }
+                    }
                     if (independentOnly && !(artifact.Role == RetainedStockCameraShaderRole.ServiceFreeCompanion && artifact.ServiceFreeRole != null)
                         && !(artifact.Role == RetainedStockCameraShaderRole.OrdinaryCamera && (ordinaryCameraShaders.ContainsKey(report) || artifact.NativeHdrTexture != null)))
                         throw new NotSupportedException("The selected shader requires a separate runtime owner.");
                     var additions = new List<ConvertedObjectAddressIdentity>();
                     Add(report.ShaderPathId, ConvertedAddressObjectClass.Shader);
                     Add(artifact.PrivateShaderPathId, ConvertedAddressObjectClass.Shader);
-                    if (artifact.DepthInput != null)
-                        foreach (long id in artifact.DepthInput.MaterialPathIds) Add(id, ConvertedAddressObjectClass.Material);
+                    if (artifact.AddressedMaterialIds != null)
+                        foreach (long id in artifact.AddressedMaterialIds) Add(id, ConvertedAddressObjectClass.Material);
                     if (Source.Graph == null && artifact.Role == RetainedStockCameraShaderRole.OrdinaryCamera)
                         foreach (var owner in Source.NativeMaterialOwners(report))
                         {
@@ -242,7 +279,8 @@ namespace ShaderConversion.Unity
                 {
                     // Replay from this unchanged owner to retain report-specific catalog failures
                     // and successful siblings when the single publication cannot be verified.
-                    return WithRetainedStockCameraProjections(requested, cancellationToken, publishPerReport: true, independentOnly: independentOnly);
+                    return WithRetainedStockCameraProjections(requested, cancellationToken, publishPerReport: true,
+                        independentOnly: independentOnly, scene: scene, sceneOnly: sceneOnly);
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();

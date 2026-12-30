@@ -76,7 +76,8 @@ namespace ShaderConversion.Unity
         /// <summary>Exact original Material owners with a separately proved retained camera-only role.</summary>
         public IReadOnlyList<PreparedRetainedCameraMaterial> RetainedCameraMaterials { get; }
         /// <summary>Whether an independent prepared role has exact additional native object owners.</summary>
-        public bool HasPreparedMaterials => Materials.Count != 0 || RetainedCameraMaterials.Count != 0 || NativeAuthoredCameraMaterials.Count != 0 || NamedCaptureMaterials.Count != 0 || OrdinaryCameraShaders.Count != 0;
+        public bool HasPreparedMaterials => Materials.Count != 0 || RetainedCameraMaterials.Count != 0 || NativeAuthoredCameraMaterials.Count != 0
+            || NamedCaptureMaterials.Count != 0 || OrdinaryCameraShaders.Count != 0 || RetainedStockCameraShaders.Count != 0;
         internal IReadOnlyList<PreparedNamedCaptureMaterial> NamedCaptureMaterials { get; }
         /// <summary>Exact original owners with a complete separately qualified native-authored single camera role.</summary>
         public IReadOnlyList<PreparedNativeAuthoredCameraMaterial> NativeAuthoredCameraMaterials { get; }

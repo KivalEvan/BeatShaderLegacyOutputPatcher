@@ -58,9 +58,14 @@ namespace ShaderConversion.Unity
         }
 
         private void AddRetainedStockInputResolutions(List<PreparedInputResolution> results, PreparedRetainedStockCameraShader shader)
-            => AddInputResolutions(results, shader.Report, PreparedInputRole.RetainedStockCamera,
-                shader.CaptureRole == null ? PreparedInputAdaptation.None : CaptureInputAdaptations(shader.CaptureRole),
-                shader.PrivateShaderPathId, shader.PrivateShaderSha256, shader.CaptureRole?.Capture.SourceOrdinaryPass);
+        {
+            var adaptations = shader.CaptureRole == null ? PreparedInputAdaptation.None : CaptureInputAdaptations(shader.CaptureRole);
+            if (shader.RequiresOpaqueSceneColor) adaptations |= PreparedInputAdaptation.UrpOpaqueSceneColor;
+            if (shader.RequiresCameraDepth) adaptations |= PreparedInputAdaptation.UrpCameraDepth;
+            AddInputResolutions(results, shader.Report, PreparedInputRole.RetainedStockCamera, adaptations,
+                shader.PrivateShaderPathId, shader.PrivateShaderSha256,
+                shader.NativeScene ? shader.SceneSourcePass : shader.CaptureRole?.Capture.SourceOrdinaryPass);
+        }
 
         private void AddInputResolutions(List<PreparedInputResolution> results, ShaderConversionReport report, PreparedInputRole role,
             PreparedInputAdaptation adaptations = PreparedInputAdaptation.None, long? privateShader = null,

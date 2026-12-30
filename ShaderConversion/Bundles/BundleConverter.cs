@@ -113,13 +113,14 @@ namespace ShaderConversion
         }
 
         internal static BundleConversionResult ConvertForPreparation(byte[] input, BundleConversionOptions options,
-            CancellationToken token, Action<AssetBundleFile> acceptExpanded, bool recoverUnsupportedShaders = false)
+            CancellationToken token, Action<AssetBundleFile> acceptExpanded, bool recoverUnsupportedShaders = false,
+            StandaloneScene scene = null)
         {
             token.ThrowIfCancellationRequested();
             var snapshot = SnapshotInput(input, options, out var limits);
             if (snapshot.Length > limits.MaximumInputBytes) return Oversized(snapshot);
             return ConvertSnapshot(snapshot, limits, token, allowShaderFreeBundle: true, acceptExpanded: acceptExpanded,
-                recoverUnsupportedShaders: recoverUnsupportedShaders);
+                recoverUnsupportedShaders: recoverUnsupportedShaders, scene: scene);
         }
 
         // Same snapshot/rules/preservation path, with additional write caps for the offline pair's temporary producer.
@@ -170,7 +171,7 @@ namespace ShaderConversion
             Action<AssetBundleFile> acceptExpanded = null, bool directLoadOnly = false,
             Func<ShaderConversionReport, string> rejectShader = null, bool recoverUnsupportedShaders = false,
             Action<AssetsManager, AssetsFileInstance, string, BundleFileInstance, string> inspectRejectedMember = null,
-            BundleUpdateOptions update = null)
+            BundleUpdateOptions update = null, StandaloneScene scene = null)
         {
             using var measurement = ConversionMeasurements.BeginSpan("conversion.standalone");
             int renamed = 0;
@@ -191,6 +192,9 @@ namespace ShaderConversion
                 sourceReader = SelectCanonicalReader(bundle, input, options, token);
                 var animatorProofBuilder = convertShaders ? new AnimatorTransformProofBuilder(sourceHash) : null;
                 var original = directLoadOnly ? null : Capture(manager, bundle, token, animatorProofBuilder);
+                if (scene != null && (!options.PreferNativeUrp || options.AddUrpTags ||
+                    original.FindIndex(m => m.Objects != null) != original.FindLastIndex(m => m.Objects != null)))
+                    scene = null;
                 var animatorTransformProof = directLoadOnly ? null : animatorProofBuilder?.Build();
                 var recoverySources = recoverUnsupportedShaders
                     ? new List<(int Member, long Shader, AssetsFileReader Reader, AssetTypeTemplateField Template)>()
@@ -223,6 +227,8 @@ namespace ShaderConversion
                     var directReplacements = directLoadOnly ? new Dictionary<long, byte[]>() : null;
                     rewrites.Add(currentFile, fileRewrites);
                     var shaderInfos = shaders.ToDictionary(info => info.PathId);
+                    var sceneSources = scene != null && !original[index].Endianness
+                        ? new Dictionary<long, AssetTypeValueField>(shaders.Count) : null;
                     var classIds = assets.file.AssetInfos.ToDictionary(info => info.PathId, info => info.GetTypeId(assets.file));
                     bool deferProgramTable = acceptExpanded != null && Environment.ProcessorCount > 1 && shaders.Count > 1;
                     var pending = deferProgramTable
@@ -250,6 +256,7 @@ namespace ShaderConversion
                             // Record only the exact readable source and template. The ordinary
                             // rewrite owns a clone and can discard the original field tree.
                             recoverySources?.Add((memberIndex, pathId, assets.file.Reader, originalTree.TemplateField));
+                            sceneSources?.Add(pathId, originalTree);
                             return originalTree;
                         }, token, (pathId, candidate) => OriginalAuthoredSubshaderSelectionRule.Patch(candidate,
                             assets.file.Metadata.UnityVersion, options.AddUrpTags, assets.file.Header.Endianness,
@@ -315,6 +322,8 @@ namespace ShaderConversion
                             catch (Exception) { }
                         }
                     }
+                    if (sceneSources != null && sceneSources.Count == shaders.Count)
+                        PrepareStandaloneScene(manager, assets, original[index], sceneSources, fileRewrites, scene, token);
                     if (directLoadOnly) directMembers.Add((index, assets, directReplacements));
                     else PublishMember(index, assets);
 

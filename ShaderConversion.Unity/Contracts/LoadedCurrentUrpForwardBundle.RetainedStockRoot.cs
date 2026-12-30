@@ -159,6 +159,8 @@ namespace ShaderConversion.Unity
                             throw new NotSupportedException("A discarded-pass reflection companion requires its exact static mesh publication.");
                         if (uses[material].Shader?.PreparedShader.NativeHdrTexture != null)
                             throw new NotSupportedException("Native HDR requires its original static mesh.");
+                        if (uses[material].Shader?.PreparedShader.NativeScene == true)
+                            throw new NotSupportedException("A scene projection requires a static mesh slot.");
                         if (uses[material].Shader?.PreparedShader.RequiresTriangleMesh == true)
                             throw new NotSupportedException("A skinned renderer needs a separate geometry deformation proof.");
                         if (uses[material].Shader?.PreparedShader.StaticMonoTrailRole != null)
@@ -189,6 +191,8 @@ namespace ShaderConversion.Unity
                 {
                     if (mixed?.Contains(originals[slot]) == true) continue;
                     var use = uses[originals[slot]];
+                    if (use.Shader?.PreparedShader.NativeScene == true && (meshProducer != null || renderer.HasPropertyBlock()))
+                        throw new NotSupportedException("Scene projection cannot replace generated geometry or renderer property overrides.");
                     if (use.Shader?.PreparedShader.TextureOnlyReflection != null
                         && (meshProducer != null || originals[slot].renderQueue > UnityEngine.Rendering.RenderQueueRange.opaque.upperBound
                             || originals[slot].enableInstancing))
@@ -236,7 +240,8 @@ namespace ShaderConversion.Unity
                 foreach (var material in additionalMaterials)
                 {
                     SelectMaterial(material);
-                    if (material && (uses[material].CaptureOwner != null || uses[material].Shader?.PreparedShader.RequiresTriangleMesh == true)
+                    if (material && (uses[material].CaptureOwner != null || uses[material].Shader?.PreparedShader.RequiresTriangleMesh == true
+                        || uses[material].Shader?.PreparedShader.NativeScene == true)
                         && !scope.Renderers.Any(renderer => renderer.sharedMaterials.Contains(material)))
                         throw new NotSupportedException("A prepared stock capture or geometry descriptor needs its complete selected static array; non-renderer delivery remains held.");
                 }
@@ -244,7 +249,7 @@ namespace ShaderConversion.Unity
             bool dormantOnlyGroup = rendererGroup != null && uses.Count == 0 && scope.Renderers.Length != 0
                 && scope.Renderers.All(dormant.Contains);
             if (!dormantOnlyGroup && !retained && !uses.Values.Any(use => use.Current != null || use.Shader.PreparedShader.Role == RetainedStockCameraShaderRole.OrdinaryCamera
-                || use.Shader.PreparedShader.Role == RetainedStockCameraShaderRole.NativeAuthoredSoleCamera
+                || use.Shader.PreparedShader.NativeScene || use.Shader.PreparedShader.Role == RetainedStockCameraShaderRole.NativeAuthoredSoleCamera
                 || use.Shader.PreparedShader.Role == RetainedStockCameraShaderRole.StaticMonoParticleTrail || use.CaptureOwner != null
                 || use.Shader.PreparedShader.IsNativeCameraCompanion
                 || rendererGroup != null && use.Shader.PreparedShader.Role == RetainedStockCameraShaderRole.ServiceFreeCompanion))
@@ -322,31 +327,38 @@ namespace ShaderConversion.Unity
                     if (native.NativeAuthoredCamera == null)
                         throw new NotSupportedException("A native sole-camera stock slot lost its sealed native Material/input profile.");
                 }
-                var depth = shader.PreparedShader.DepthInput;
-                RetainedStockDepthMaterialAssociation depthAssociation = null;
+                var materialIds = shader.PreparedShader.AddressedMaterialIds;
+                RetainedStockMaterialAssociation stockAssociation = null;
                 if (shader.PreparedShader.StaticMonoTrailRole != null
                     && !nativeAuthoredOwners.ContainsKey(source)
                     && !nativeAuthoredCopies.TryGetValue(source, out nativeAssociation))
                     throw new NotSupportedException("The static-MONO mesh trail needs its exact addressed Material or a creation-boundary caller-copy receipt.");
-                if (depth != null)
+                if (materialIds != null)
                 {
                     var addressed = source;
-                    if (nativeAuthoredCopies.TryGetValue(source, out var depthCopy))
+                    if (nativeAuthoredCopies.TryGetValue(source, out var authoredCopy))
                     {
-                        depthCopy.Validate();
-                        if (!ReferenceEquals(depthCopy.Owner.Prepared.Report, depth.Report))
-                            throw new NotSupportedException("The depth Material copy belongs to another exact source report.");
-                        nativeAssociation = depthCopy; addressed = depthCopy.Owner.Source;
+                        authoredCopy.Validate();
+                        if (!ReferenceEquals(authoredCopy.Owner.Prepared.Report, shader.Report))
+                            throw new NotSupportedException("The stock Material copy belongs to another exact source report.");
+                        nativeAssociation = authoredCopy; addressed = authoredCopy.Owner.Source;
                     }
-                    else if (retainedStockDepthCopies.TryGetValue(source, out var callerDepthCopy))
+                    else if (shader.PreparedShader.NativeScene && namedCaptureCopies.TryGetValue(source, out var sceneCopy))
                     {
-                        callerDepthCopy.Validate();
-                        if (!ReferenceEquals(callerDepthCopy.Owner, shader))
-                            throw new NotSupportedException("The depth Material copy belongs to another exact prepared depth family.");
-                        depthAssociation = callerDepthCopy; addressed = callerDepthCopy.Original;
+                        sceneCopy.Validate();
+                        if (!ReferenceEquals(sceneCopy.Owner.Prepared.Report, shader.Report))
+                            throw new NotSupportedException("The capture copy belongs to another scene source.");
+                        captureAssociation = sceneCopy; addressed = sceneCopy.Owner.Source;
                     }
-                    if (!depth.MaterialPathIds.Any(id => Get(ShaderMemberId(shader.Report), id) == addressed))
-                        throw new NotSupportedException("Retained stock depth needs its exact addressed Material or existing creation-boundary copy association.");
+                    else if (retainedStockCopies.TryGetValue(source, out var stockCopy))
+                    {
+                        stockCopy.Validate();
+                        if (!ReferenceEquals(stockCopy.Owner, shader))
+                            throw new NotSupportedException("The stock Material copy belongs to another exact prepared stock family.");
+                        stockAssociation = stockCopy; addressed = stockCopy.Original;
+                    }
+                    if (!materialIds.Any(id => Get(ShaderMemberId(shader.Report), id) == addressed))
+                        throw new NotSupportedException("Retained stock needs its exact addressed Material or existing creation-boundary copy association.");
                 }
                 var audioCopy = shader.PreparedShader.OptionalAudio == null ? null
                     : ResolveOptionalOrdinaryAudioCopy(shader.PreparedShader.OptionalAudio, source);
@@ -366,7 +378,8 @@ namespace ShaderConversion.Unity
                         throw new NotSupportedException("Native HDR lost the authored texture type.");
                 }
                 uses.Add(source, new RetainedStockMaterialUse(source, shader, camera, native, nativeAssociation,
-                    captureOwner, captureSelection, depthAssociation, audioCopy, hdr));
+                    captureOwner, captureSelection, stockAssociation, audioCopy, hdr,
+                    shader.PreparedShader.NativeScene ? captureAssociation : null));
             }
         }
     }
@@ -471,7 +484,8 @@ namespace ShaderConversion.Unity
                 ?? Array.Empty<ShaderRuntimeRequirement>()).Distinct().ToArray();
             Scope = scope; Materials = materials; MeshProducer = meshProducer; NativeInputs = nativeInputs; DormantStaticDescendants = dormantStaticDescendants;
             SourceBundle = sourceBundle; RendererGroup = rendererGroup; Mixed = mixed;
-            RequiresSharedViewInputs = materials.Values.Any(use => use.Current != null || use.CaptureOwner != null);
+            RequiresSharedViewInputs = materials.Values.Any(use => use.Current != null || use.CaptureOwner != null
+                || use.Shader.PreparedShader.RequiresOpaqueSceneColor);
             ParticleTrails = particleTrails ?? Array.Empty<PreparedParticleTrailPlan>();
             Skinned = skinned ?? Array.Empty<RetainedStockSkinnedPlan>();
             var particleRenderers = new HashSet<Renderer>(ParticleTrails.Select(plan => (Renderer)plan.Renderer));
@@ -489,7 +503,8 @@ namespace ShaderConversion.Unity
         internal readonly RetainedCameraMaterialUse Retained;
         internal readonly PreviewMonoShaderContract NativeContract;
         internal readonly NativeAuthoredCameraMaterialAssociation NativeAssociation;
-        internal readonly RetainedStockDepthMaterialAssociation DepthAssociation;
+        internal readonly RetainedStockMaterialAssociation StockAssociation;
+        internal readonly NamedCaptureMaterialColorAssociation SceneCopy;
         internal readonly OrdinaryOptionalAudioMaterialCopy AudioCopy;
         internal readonly LoadedNamedCaptureMaterial CaptureOwner;
         internal readonly PreviewMaterialPassSet CaptureSelection;
@@ -498,8 +513,12 @@ namespace ShaderConversion.Unity
         private readonly bool[] nativeKeywordStates;
         private readonly UnityEngine.Rendering.ShaderPropertyType? colorType;
         private readonly bool colorInputAbsent;
+        internal bool UsesOpaqueCapture => Shader?.PreparedShader.RequiresOpaqueSceneColor == true
+            || CaptureOwner?.Prepared.Shader.SceneColorSource == PreviewSceneColorSource.UrpOpaqueTexture;
         internal bool RequiresCameraDepth => Current == null && Shader.PreparedShader.RequiresCameraDepth;
-        internal readonly int DepthQueue;
+        internal bool RequiresCameraImage => Current == null && (Shader.PreparedShader.RequiresCameraDepth
+            || Shader.PreparedShader.RequiresOpaqueSceneColor);
+        internal readonly int CameraImageQueue;
         internal RetainedStockMaterialUse(RetainedCurrentMaterialUse current)
         {
             Current = current; Source = current.Source;
@@ -510,13 +529,14 @@ namespace ShaderConversion.Unity
         internal RetainedStockMaterialUse(Material source, LoadedRetainedStockCameraShader shader, RetainedCameraMaterialUse retained,
             PreviewMonoShaderContract nativeContract = null, NativeAuthoredCameraMaterialAssociation nativeAssociation = null,
             LoadedNamedCaptureMaterial captureOwner = null, PreviewMaterialPassSet captureSelection = null,
-            RetainedStockDepthMaterialAssociation depthAssociation = null, OrdinaryOptionalAudioMaterialCopy audioCopy = null, Texture nativeHdr = null)
+            RetainedStockMaterialAssociation stockAssociation = null, OrdinaryOptionalAudioMaterialCopy audioCopy = null, Texture nativeHdr = null,
+            NamedCaptureMaterialColorAssociation sceneCopy = null)
         {
             this.nativeHdr = nativeHdr;
             Source = source; Shader = shader; Retained = retained; NativeContract = nativeContract; NativeAssociation = nativeAssociation;
-            DepthAssociation = depthAssociation; AudioCopy = audioCopy;
+            StockAssociation = stockAssociation; AudioCopy = audioCopy; SceneCopy = sceneCopy;
             CaptureOwner = captureOwner; CaptureSelection = captureSelection;
-            if (RequiresCameraDepth) DepthQueue = source.renderQueue;
+            if (RequiresCameraImage) CameraImageQueue = source.renderQueue;
             var colors = Enumerable.Range(0, shader.OriginalShader.GetPropertyCount())
                 .Where(index => shader.OriginalShader.GetPropertyNameId(index) == ColorPropertyId).ToArray();
             colorType = colors.Length == 1 ? shader.OriginalShader.GetPropertyType(colors[0]) : (UnityEngine.Rendering.ShaderPropertyType?)null;
@@ -540,9 +560,9 @@ namespace ShaderConversion.Unity
         internal void ValidateLiveNativeSelection()
         {
             if (Current != null) { Current.ValidateLiveSelection(); return; }
-            DepthAssociation?.ValidateLive();
-            if (RequiresCameraDepth && (!Source || Source.renderQueue != DepthQueue))
-                throw new NotSupportedException("The depth Material changed its admitted transparent queue; retire and register again.");
+            StockAssociation?.ValidateLive();
+            if (RequiresCameraImage && (!Source || Source.renderQueue != CameraImageQueue))
+                throw new NotSupportedException("The camera image Material changed its admitted transparent queue; retire and register again.");
             if (NativeContract == null && CaptureOwner == null) return;
             CaptureOrdinaryDispatch?.ValidateSource();
             if (!Source || Source.shader != Shader.OriginalShader || Source.enableInstancing && CaptureOrdinaryDispatch == null)
@@ -589,7 +609,7 @@ namespace ShaderConversion.Unity
             }
             CaptureOrdinaryDispatch?.ValidateSource();
             if (!Source || Source.shader != Shader.OriginalShader || Source.enableInstancing && CaptureOrdinaryDispatch == null
-                    && !Shader.PreparedShader.RequiresStaticCopy
+                    && (Shader.PreparedShader.NativeScene || !Shader.PreparedShader.RequiresStaticCopy)
                 || Source.IsKeywordEnabled("INSTANCING_ON") || Source.IsKeywordEnabled("PROCEDURAL_INSTANCING_ON")
                 || Source.IsKeywordEnabled("DOTS_INSTANCING_ON")
                 || Source.IsKeywordEnabled("UNITY_SINGLE_PASS_STEREO") || Source.IsKeywordEnabled("STEREO_MULTIVIEW_ON")
@@ -597,12 +617,16 @@ namespace ShaderConversion.Unity
                 || Source.renderQueue < UnityEngine.Rendering.RenderQueueRange.opaque.lowerBound
                 || Source.renderQueue > UnityEngine.Rendering.RenderQueueRange.transparent.upperBound)
                 throw new NotSupportedException("Retained stock requires the exact non-object-instanced source Material in a stock color queue without forced object or original stereo selectors.");
-            if (RequiresCameraDepth)
+            if (RequiresCameraImage)
             {
-                if (Source.renderQueue <= UnityEngine.Rendering.RenderQueueRange.opaque.upperBound || Source.renderQueue != DepthQueue)
-                    throw new NotSupportedException("Retained stock camera depth requires its admitted transparent queue and pre-transparent URP image; opaque depth sampling remains held.");
+                if (Source.renderQueue <= UnityEngine.Rendering.RenderQueueRange.opaque.upperBound || Source.renderQueue != CameraImageQueue)
+                    throw new NotSupportedException("A retained camera image requires its admitted transparent queue after opaque rendering.");
+            }
+            if (Shader.PreparedShader.AddressedMaterialIds != null)
+            {
                 NativeAssociation?.Validate();
-                DepthAssociation?.Validate();
+                StockAssociation?.Validate();
+                SceneCopy?.Validate();
             }
             if (Shader.PreparedShader.NativeHdrTexture is { } input && (!nativeHdr || Source.GetTexture(input.Name) != nativeHdr))
                 throw new NotSupportedException("Native HDR texture identity changed. Register the original material again.");

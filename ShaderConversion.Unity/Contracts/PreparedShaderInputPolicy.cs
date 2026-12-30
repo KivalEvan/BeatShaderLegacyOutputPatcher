@@ -196,7 +196,7 @@ namespace ShaderConversion.Unity
         CurrentUrpForward = 1,
         /// <summary>URP opaque image replaces original capture timing.</summary>
         UrpOpaqueSceneColor = 2,
-        /// <summary>The separately proved current-URP native line-depth role.</summary>
+        /// <summary>A qualified draw requires the current camera's sampled URP depth texture.</summary>
         UrpCameraDepth = 4,
         /// <summary>Separately certified current-scene SH inputs for a capture role.</summary>
         CurrentProbeLighting = 8,

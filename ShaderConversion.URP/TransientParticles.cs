@@ -1,5 +1,4 @@
 using System;
-using System.Reflection;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -15,21 +14,8 @@ internal sealed partial class LegacySceneColor
     private readonly int _particleLayers;
     private static readonly ShaderTagId ParticlePass = new(StereoBlitResult.AfterTransparentColorLightMode);
 
-    // URP's graph stores the handle associated with SetGlobalTextureAfterPass.
-    // Resolve this optional versioned accessor once. A process-wide shader lookup
-    // at record time can still refer to a different camera or the previous frame.
-    private static readonly Func<RenderGraph, int, TextureHandle>? PublishedTexture = ResolveLookup();
-    internal static bool SupportsPublishedColor => PublishedTexture != null;
+    internal static bool SupportsPublishedColor => PublishedGraphTexture.Supported;
     private readonly Func<int?>? _publishedColor;
-
-    private static Func<RenderGraph, int, TextureHandle>? ResolveLookup()
-    {
-        var method = typeof(RenderGraph).GetMethod("GetGlobal", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-            null, new[] { typeof(int) }, null);
-        return method == null ? null :
-            Delegate.CreateDelegate(typeof(Func<RenderGraph, int, TextureHandle>), method, false)
-                as Func<RenderGraph, int, TextureHandle>;
-    }
 
     private sealed class ParticleDraw
     {
@@ -52,9 +38,9 @@ internal sealed partial class LegacySceneColor
         var depth = resources.activeDepthTexture;
         var descriptor = camera.cameraTargetDescriptor;
         var handle = default(TextureHandle);
-        if (!resources.isActiveTargetBackBuffer && PublishedTexture != null && _publishedColor?.Invoke() is int property)
+        if (!resources.isActiveTargetBackBuffer && SupportsPublishedColor && _publishedColor?.Invoke() is int property)
         {
-            var candidate = PublishedTexture(graph, property);
+            var candidate = PublishedGraphTexture.Read(graph, property);
             if (candidate.IsValid() && !candidate.Equals(color))
             {
                 var size = graph.GetRenderTargetInfo(candidate);

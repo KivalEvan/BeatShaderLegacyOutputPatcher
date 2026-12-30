@@ -57,7 +57,8 @@ namespace ShaderConversion.Unity
             CameraPassOmissions = new ReadOnlyDictionary<PreparedCompatibilityCohort, IReadOnlyList<CameraAuxiliaryPassOmission>>(
                 candidates.Where(candidate => candidate.Hold == null && candidate.OmittedPasses.Count != 0)
                     .ToDictionary(candidate => candidate.Cohort, candidate => candidate.OmittedPasses));
-            DegradedCameraCohorts = Array.AsReadOnly(candidates.Where(candidate => candidate.Hold == null && candidate.OmittedPasses.Count != 0)
+            DegradedCameraCohorts = Array.AsReadOnly(candidates.Where(candidate => candidate.Hold == null
+                    && (candidate.OmittedPasses.Count != 0 || candidate.UsesOpaqueCapture))
                 .Select(candidate => candidate.Cohort).ToArray()); }
         /// <summary>Zero-based group identifier within its source recipe.</summary>
         public int Id { get; }
@@ -69,7 +70,7 @@ namespace ShaderConversion.Unity
         public string SourceMaterialHold { get; }
         /// <summary>Explicit forward-only omissions; original auxiliary roles and requirements remain unfulfilled.</summary>
         public IReadOnlyDictionary<PreparedCompatibilityCohort, IReadOnlyList<CameraAuxiliaryPassOmission>> CameraPassOmissions { get; }
-        /// <summary>Cohorts with a qualified camera candidate whose execution omits an authored auxiliary pass.</summary>
+        /// <summary>Cohorts that omit an authored auxiliary pass or substitute the opaque camera image for an authored capture.</summary>
         public IReadOnlyList<PreparedCompatibilityCohort> DegradedCameraCohorts { get; }
         /// <summary>Produced typed input choices, not a claim that a default/inactive resource is currently selected.</summary>
         public IReadOnlyList<PreparedCompatibilityStrategy> AvailableInputStrategies { get; internal set; }
@@ -85,13 +86,15 @@ namespace ShaderConversion.Unity
             internal readonly Material[] MappedOriginals;
             internal readonly IReadOnlyList<CameraAuxiliaryPassOmission> OmittedPasses;
             internal readonly bool ExclusiveTrailCompanion;
+            internal readonly bool UsesOpaqueCapture;
             internal Candidate(PreparedCompatibilityCohort cohort, PreparedCompatibilityStrategy strategy, string hold = null,
                 IReadOnlyList<PreparedCompatibilityStrategy> inputs = null, Material[] mappedOriginals = null,
-                IReadOnlyList<CameraAuxiliaryPassOmission> omittedPasses = null, bool exclusiveTrailCompanion = false)
+                IReadOnlyList<CameraAuxiliaryPassOmission> omittedPasses = null, bool exclusiveTrailCompanion = false,
+                bool usesOpaqueCapture = false)
             { Cohort = cohort; Strategy = strategy; Hold = hold; Inputs = inputs ?? Array.Empty<PreparedCompatibilityStrategy>();
                 OmittedPasses = omittedPasses ?? Array.Empty<CameraAuxiliaryPassOmission>();
                 MappedOriginals = mappedOriginals == null ? Array.Empty<Material>() : (Material[])mappedOriginals.Clone();
-                ExclusiveTrailCompanion = exclusiveTrailCompanion; }
+                ExclusiveTrailCompanion = exclusiveTrailCompanion; UsesOpaqueCapture = usesOpaqueCapture; }
         }
     }
 
@@ -212,7 +215,8 @@ namespace ShaderConversion.Unity
                                 PreparedInactiveDescendantPolicy.RequireAllRenderers, selection, dormantTransformPolicy);
                         }
                         candidates.Add(new PreparedCompatibilityGroup.Candidate(cohort, prepared.Strategy, inputs: prepared.Inputs,
-                            omittedPasses: prepared.OmittedPasses, exclusiveTrailCompanion: prepared.Retained?.IsExclusiveTrailCompanion == true));
+                            omittedPasses: prepared.OmittedPasses, exclusiveTrailCompanion: prepared.Retained?.IsExclusiveTrailCompanion == true,
+                            usesOpaqueCapture: prepared.UsesOpaqueCapture));
                     }
                     catch (NotSupportedException failure)
                     {
@@ -220,7 +224,7 @@ namespace ShaderConversion.Unity
                         if (fallback != null && cohort == PreparedCompatibilityCohort.RetainedStockCameraSet)
                         {
                             var materials = indices.SelectMany(index => originals[index].sharedMaterials).Distinct().ToArray();
-                            var mapped = materials.Where(material => !bundle.CanPrepareDescriptor(material, resources, cohort, out _)).ToArray();
+                            var mapped = materials.Where(material => !bundle.CanPrepareStockSlot(material)).ToArray();
                             if (mapped.Length != 0 && mapped.Length < materials.Length)
                             {
                                 try
@@ -228,7 +232,8 @@ namespace ShaderConversion.Unity
                                     var mixed = PrepareCandidate(bundle, planningCache, resources, selection, cohort, inactive,
                                         mappedMaterials: mapped, fallback: fallback, dormantTransformPolicy: dormantTransformPolicy);
                                     candidates.Add(new PreparedCompatibilityGroup.Candidate(cohort, PreparedCompatibilityStrategy.MappedUrp,
-                                        inputs: mixed.Inputs, mappedOriginals: mapped, omittedPasses: mixed.OmittedPasses));
+                                        inputs: mixed.Inputs, mappedOriginals: mapped, omittedPasses: mixed.OmittedPasses,
+                                        usesOpaqueCapture: mixed.UsesOpaqueCapture));
                                     continue;
                                 }
                                 catch (NotSupportedException mixedFailure) { reason += " Mixed slots: " + mixedFailure.Message; }
@@ -478,7 +483,7 @@ namespace ShaderConversion.Unity
                     : retained.Materials.Values.Any(use => use.Current != null
                     || use.Shader.PreparedShader.StereoSelection?.StaticDraw != null
                     || use.Shader.PreparedShader.CameraBufferPlans.Any(p => p.SourceBufferName == "UnityLighting")
-                    || use.CaptureOwner?.Prepared.Shader.SceneColorSource == PreviewSceneColorSource.UrpOpaqueTexture)
+                    || use.Shader.PreparedShader.NativeScene || use.UsesOpaqueCapture)
                         ? PreparedCompatibilityStrategy.UrpEquivalent : PreparedCompatibilityStrategy.Direct);
             }
             var plan = cohort == PreparedCompatibilityCohort.OrdinaryCameraSet
@@ -683,6 +688,7 @@ namespace ShaderConversion.Unity
     {
         internal readonly PreparedForwardRootPlan Forward;
         internal readonly RetainedStockRootPlan Retained;
+        internal readonly bool UsesOpaqueCapture;
         internal bool SuppressionOnly => Retained != null ? Retained.SuppressionOnly
             : Forward.Scope.IsRendererGroup && Forward.DormantStaticDescendants.Count != 0
                 && Forward.DormantStaticDescendants.Count == Forward.Scope.Renderers.Length;
@@ -691,6 +697,8 @@ namespace ShaderConversion.Unity
         internal readonly IReadOnlyList<CameraAuxiliaryPassOmission> OmittedPasses;
         internal PreparedCompatibilityCandidate(PreparedForwardRootPlan forward, PreparedCompatibilityStrategy strategy)
         { Forward = forward; var contracts = forward.CurrentMaterials.Values.SelectMany(value => value.Contracts).ToArray();
+            UsesOpaqueCapture = contracts.Any(contract =>
+                contract.PreparedNamedCaptureMaterial?.Prepared.Shader.SceneColorSource == PreviewSceneColorSource.UrpOpaqueTexture);
             OmittedPasses = forward.OrdinaryCameraPassOmissions.Count == 0 ? Omissions(contracts) : forward.OrdinaryCameraPassOmissions;
             bool optionalDegradation = SuppressionOnly || forward.UsesOptionalOrdinaryAudio || forward.PreparedMonoViewHold != null || OmittedPasses.Count != 0
                 || SuppressesForceOffShadowOutput(contracts);
@@ -701,6 +709,7 @@ namespace ShaderConversion.Unity
         internal PreparedCompatibilityCandidate(RetainedStockRootPlan retained, PreparedCompatibilityStrategy strategy)
         { Retained = retained; var contracts = retained.Materials.Values.SelectMany(use =>
             use.CaptureSelection?.Contracts ?? (use.NativeContract == null ? Array.Empty<PreviewMonoShaderContract>() : new[] { use.NativeContract })).ToArray();
+            UsesOpaqueCapture = retained.Materials.Values.Any(use => use.UsesOpaqueCapture);
             OmittedPasses = Omissions(contracts);
             Strategy = (OmittedPasses.Count != 0 && strategy < PreparedCompatibilityStrategy.SafeOptionalDisable
                 || SuppressesForceOffShadowOutput(contracts) && strategy < PreparedCompatibilityStrategy.SafeOptionalDisable)
@@ -731,6 +740,13 @@ namespace ShaderConversion.Unity
     public sealed partial class LoadedCurrentUrpForwardBundle
     {
         private readonly Dictionary<GameObject, PreparedRootCompatibilityPlan> rootCompatibilityRecipes = new Dictionary<GameObject, PreparedRootCompatibilityPlan>();
+        // A mixed renderer may keep a scene pass in its original slot. A trail
+        // descriptor cannot borrow that static mesh's geometry or scene inputs.
+        internal bool CanPrepareStockSlot(Material material)
+            => material && material.shader && !IsHeldSourceMaterial(material)
+                && ShaderReports.TryGetValue(material.shader, out var source)
+                && Prepared.RetainedStockCameraShaders.ContainsKey(source);
+
         /// <summary>Checks prepared descriptor input evidence only; actual producer geometry and views remain unfulfilled.</summary>
         public bool CanPrepareDescriptor(Material material, INativeShaderResources resources, out string reason)
         {
@@ -740,7 +756,7 @@ namespace ShaderConversion.Unity
             { reason = "A descriptor lacks its exact original Shader report."; return false; }
             if (SupportContract.ValidateReports(new[] { report }, out reason, resources)) return true;
             if (materialOwners.ContainsKey(material) || retainedOwners.ContainsKey(material) || nativeAuthoredOwners.ContainsKey(material)
-                || namedCaptureOwners.ContainsKey(material) || Prepared.RetainedStockCameraShaders.ContainsKey(report))
+                || namedCaptureOwners.ContainsKey(material) || Prepared.RetainedStockCameraShaders.TryGetValue(report, out var projection) && !projection.NativeScene)
             { reason = null; return true; }
             return false;
         }
@@ -757,7 +773,7 @@ namespace ShaderConversion.Unity
             if (cohort == PreparedCompatibilityCohort.ExclusiveCamera) return true;
             if (cohort == PreparedCompatibilityCohort.RetainedStockCameraSet)
             {
-                if (Prepared.RetainedStockCameraShaders.ContainsKey(report)) return true;
+                if (Prepared.RetainedStockCameraShaders.TryGetValue(report, out var projection) && !projection.NativeScene) return true;
                 reason = "The descriptor has no prepared retained-stock role for the selected cohort."; return false;
             }
             if (cohort == PreparedCompatibilityCohort.PreparedCameraSet)

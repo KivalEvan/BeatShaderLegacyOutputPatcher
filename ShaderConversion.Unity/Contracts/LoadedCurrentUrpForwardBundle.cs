@@ -323,7 +323,7 @@ namespace ShaderConversion.Unity
                     && ShaderReports.TryGetValue(originalSource.shader, out var report)
                     && Prepared.RetainedCameraMaterials.Any(owner => ReferenceEquals(owner.Report, report)))
                     throw new ArgumentException("A retained-camera copy must name its exact original loaded source, not another clone.");
-                return RetainParticleTrailMaterialCopy(originalSource, ownedCopy) ?? RetainRetainedStockDepthMaterialCopy(originalSource, ownedCopy);
+                return RetainParticleTrailMaterialCopy(originalSource, ownedCopy) ?? RetainStockMaterialCopy(originalSource, ownedCopy);
             }
             return AssociateRetainedCameraMaterialCopy(originalSource, ownedCopy);
         }
@@ -347,7 +347,7 @@ namespace ShaderConversion.Unity
         private bool ContainsPreparedMaterial(Material material) => materialOwners.ContainsKey(material) || currentCopies.ContainsKey(material) || retainedOwners.ContainsKey(material)
             || retainedCopies.ContainsKey(material) || nativeAuthoredOwners.ContainsKey(material) || nativeAuthoredCopies.ContainsKey(material)
             || namedCaptureOwners.ContainsKey(material) || namedCaptureCopies.ContainsKey(material)
-            || retainedStockDepthCopies.ContainsKey(material)
+            || retainedStockCopies.ContainsKey(material)
             || particleTrailMaterials.ContainsKey(material) || particleTrailCopies.ContainsKey(material) || ordinaryAudioCopies.ContainsKey(material);
 
         private void CheckOwnerThread()

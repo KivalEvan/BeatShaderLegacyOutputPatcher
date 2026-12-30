@@ -58,6 +58,23 @@ For isolated recovery use `PrepareStandaloneAssetWithLocalShaderRecovery` **inst
 
 For explicitly supplied dependencies, use the [graph and lease APIs](../ShaderConversion.Unity/README.md#experimental-original-content-load-only-ownership). A graph can include a shared archive. Bind it with `LoadedCurrentUrpForwardBundle.BindGraph` and retain the exact lease.
 
+## Static mesh scene inputs
+
+Pass the original bytes once to either standalone entry point above. With the `UrpCompatible` preset and the default options (`PreferNativeUrp` on, `AddUrpTags` off), the call includes [shared scene analysis](../ShaderConversion/Bundles/BundleConverter.StandaloneScene.cs). The existing retained-stock camera set can submit the draw. A prefab mod needs no additional renderer feature or second conversion.
+
+This route requires a single little-endian serialized file in the bundle. The converter checks the material owners, mesh inputs, pass order and linked mono and stereo programs. A non-instanced static mesh can qualify with one unlit `ForwardBase` draw, optionally preceded by a `GrabPass`. The private `NativeScene` pass preserves material properties and the render queue. The public shader keeps its pass indices. Generated trails, particles and skinned meshes still need their own checks.
+
+When `Forward` is present, look for `RetainedStockCameraShaderRole.NativeScene` in `Forward.RetainedStockCameraShaders.Values`. This describes an available pass. Check `Forward.InputResolutions` for its inputs, then inspect the [bound group's decision](#plan-the-prefab-and-bind-each-clone) to see which pass the runtime selected.
+
+| Prepared input | Behavior on the selected camera |
+| --- | --- |
+| `UrpOpaqueSceneColor` | The private pass reads URP's resolved opaque image. This is a **degraded** timing approximation. Earlier transparent objects may be missing from refraction. The host checks the graph's published texture, target and eye layout before submission. |
+| `UrpCameraDepth` | A verified transparent reader uses the existing sampled camera depth. Objects absent from that texture stay absent. |
+
+Only active, enabled readers request these images. `SceneColorBinding` identifies the original texture alias. If `ApproximatesPerObjectCapture` is true, record the timing difference even if both eyes render. A conflicting texture owner, an unproved selector or live shadow demand can still hold a draw.
+
+The `Strict` policy, direct byte conversion and explicitly supplied dependency graphs keep their existing preparation routes. A consumer that schedules fullscreen effects or an ordered capture should use the [stereo scene plan](../ShaderConversion.URP/README.md).
+
 ## Bind the bytes Unity actually loaded
 
 A private projection is an additional Shader or Material prepared for a particular role. It lets the adapter use that role while retaining the original for other draws. The hash of the native load image can therefore differ from the hash of the portable conversion.

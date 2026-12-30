@@ -14,7 +14,9 @@ BSLOP can run in a tool or inside a mod while a level loads. It inspects the ori
 
 BSLOP adapts the bundle to the current game. If a new game version changes how its own objects render, leave that behavior intact. Record the difference separately when [comparing versions](verification/release-cases.md).
 
-**Vivify** uses the [chart-aware loader](Integrations/Vivify/README.md#which-bundle-loads) for Windows 2021 bundles. It verifies the original checksum, prepares the selected chart in memory and leaves the map files untouched. The renderer requests scene inputs from [ShaderConversion.URP](ShaderConversion.URP/README.md). Saber, note, wall and environment mods can use the same library without a chart. Mods that need prefab binding and registration services can use the [Unity adapter and Beat Shader Runtime](docs/RENDERING.md).
+**Prefab mods** can [prepare a saber, note, wall or environment](docs/RENDERING.md#prepare-before-loading) from the original bundle in one call. The Unity adapter shares the scene planner's checks for [static mesh passes](docs/RENDERING.md#static-mesh-scene-inputs). Beat Shader Runtime can supply camera inputs to eligible draws without a chart.
+
+**Vivify** uses the [chart-aware loader](Integrations/Vivify/README.md#which-bundle-loads) for Windows 2021 bundles. It verifies the original checksum, prepares the selected chart in memory and leaves the map files untouched. Vivify and other mods that own a renderer feature can request scene inputs from [ShaderConversion.URP](ShaderConversion.URP/README.md).
 
 **0.1.0 · experimental** · Runtime target **Beat Saber 1.47.0** (build 38915), Unity 6000.3.19f1, URP 17.3 with Render Graph, Windows Direct3D 11. Shader coverage depends on the compiled programs, serialized layout and available inputs.
 
@@ -59,7 +61,8 @@ flowchart TD
     Shared --> Views["Check each target view"]
     Tool --> Report["Bytes and diagnostics"]
     Direct -->|Service-free| Load["Mod loads the archive"]
-    Prepared -->|Prepared| Load
+    Prepared -->|Load and bind| Host["Unity adapter and runtime host"]
+    Host --> Views
     Load --> Views
 ```
 

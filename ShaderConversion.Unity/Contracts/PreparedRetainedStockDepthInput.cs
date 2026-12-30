@@ -15,7 +15,7 @@ namespace ShaderConversion.Unity
         internal readonly ShaderConversionReport Report;
         internal readonly IReadOnlyList<long> MaterialPathIds;
         internal readonly RetainedStockStereoSelection StereoSelection;
-        private PreparedRetainedStockDepthInput(ShaderConversionReport report, long[] materials, RetainedStockStereoSelection stereoSelection)
+        internal PreparedRetainedStockDepthInput(ShaderConversionReport report, long[] materials, RetainedStockStereoSelection stereoSelection)
         { Report = report; MaterialPathIds = Array.AsReadOnly(materials); StereoSelection = stereoSelection; }
 
         internal static PreparedRetainedStockDepthInput Read(PreparationArchive archive, AssetTypeValueField tree,

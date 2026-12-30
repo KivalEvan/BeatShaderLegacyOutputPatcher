@@ -18,6 +18,7 @@ namespace ShaderConversion.Unity
         bool HasOpaque { get; }
         bool HasTransparent { get; }
         bool RequiresDepth { get; }
+        bool RequiresOpaqueSceneColor { get; }
         bool RequiresOpaqueTextureOnlyReflection { get; }
         bool RequiresStereoSelection(bool transparent);
         int OwnedGameLayers(bool transparent);
@@ -54,7 +55,7 @@ namespace ShaderConversion.Unity
         private readonly Stack<Phase> reusablePhases = new Stack<Phase>();
         private const int MaxReusablePhases = 8;
         private readonly Func<int, bool> hasPendingGpuWork;
-        private bool retiring, released, queueReady;
+        private bool retiring, released, queueReady, opaqueSceneColorRequested, depthRequested;
         private int lastReferencedFrame = -1, combinedSubmissions, ordinaryFallbacks, issuedRetirementFences, passedRetirementFences;
         internal const string SupplementalOrderingReason = "Owned color outside the stock game-layer domain is submitted separately after in-domain color; cross-domain sorting is approximate.";
         private int supplementalSubmissions, lastOpaqueSupplementalGameLayers, lastTransparentSupplementalGameLayers;
@@ -107,7 +108,9 @@ namespace ShaderConversion.Unity
             // validation of all occurrences also rejects same-name layout conflicts.
             plans = bindings.PrepareRetained(exactPlans.Distinct().ToArray(), owner.CurrentSlots);
             buffers = bindings.SnapshotBuffers().Concat(owner.CaptureBuffers).Concat(owner.CurrentSlots.SelectMany(slot => slot.Buffers)).Distinct().ToArray();
-            transparentInput.ConfigureInputs(owner.Captures.Length != 0, owner.RequiresDepth);
+            depthRequested = owner.RequiresDepth;
+            transparentInput.ConfigureInputs(owner.Captures.Length != 0, depthRequested);
+            opaqueSceneColorRequested = false;
             bool requiresCaptureTag = owner.Captures.Length != 0;
             var baseline = getStockBaseline?.Invoke();
             if (tags == null || captureTagReserved != requiresCaptureTag || !ReferenceEquals(tags.StockBaseline, baseline))
@@ -174,6 +177,15 @@ namespace ShaderConversion.Unity
                         throw new NotSupportedException("An earlier retained stock phase has no executed native retirement fence; its resources remain held.");
                 if (!ReferenceEquals(actual, renderer) || !owner.IsInCameraScope)
                     throw new NotSupportedException("Retained stock has no current pre-cull camera/renderer scope.");
+                bool requiresOpaqueSceneColor = owner.RequiresOpaqueSceneColor;
+                if (requiresOpaqueSceneColor && (SupplementOnly || !owner.HasTransparent))
+                    throw new NotSupportedException("Retained stock opaque color requires the complete transparent stock owner.");
+                if (opaqueSceneColorRequested != requiresOpaqueSceneColor || depthRequested != owner.RequiresDepth)
+                {
+                    opaqueSceneColorRequested = requiresOpaqueSceneColor;
+                    depthRequested = owner.RequiresDepth;
+                    transparentInput.ConfigureInputs(requiresOpaqueSceneColor || owner.Captures.Length != 0, depthRequested);
+                }
                 if (owner.HasOpaque) { actual.EnqueuePass(opaqueInput); actual.EnqueuePass(opaqueSubmission); }
                 if (owner.HasTransparent) { actual.EnqueuePass(transparentInput); actual.EnqueuePass(transparentSubmission); }
                 queueReady = true;
@@ -319,7 +331,8 @@ namespace ShaderConversion.Unity
             internal UniversalLightData Lights;
             internal UniversalShadowData Shadows;
             internal bool Transparent;
-            internal TextureHandle Color, Depth;
+            internal TextureHandle Color, Depth, SampledOpaqueColor;
+            internal UrpSceneColorFrame SceneColor;
             internal BufferHandle[] Buffers = Array.Empty<BufferHandle>();
             // A pooled phase can alternate between opaque and transparent submissions.
             // Only the transparent one may expose its capture storage to the graph.
@@ -335,7 +348,8 @@ namespace ShaderConversion.Unity
                 Lights = null;
                 Shadows = null;
                 if (Transparent) foreach (var image in CaptureStorage) image.Clear();
-                Color = Depth = default;
+                Color = Depth = SampledOpaqueColor = default;
+                SceneColor = null;
                 SampledDepth = default;
                 Open = Held = InputsReady = SubmissionReached = FenceIssued = FenceFault = false;
                 Fence = default;
@@ -383,6 +397,8 @@ namespace ShaderConversion.Unity
                     if (feature.owner.IsHeld) return;
                     var shadows = frameData.Get<UniversalShadowData>();
                     feature.owner.RecordCurrentInputs(camera, lights, shadows, transparent);
+                    var sceneColor = transparent && feature.opaqueSceneColorRequested ? frameData.GetOrCreate<UrpSceneColorFrame>() : null;
+                    var sampledOpaqueColor = sceneColor?.ReadForRetainedStock(graph, camera, resources) ?? default;
                     var phase = feature.reusablePhases.Count == 0 ? new Phase() : feature.reusablePhases.Pop();
                     if (transparent)
                         phase.CaptureStorage = feature.captureResources.Prepare(graph, frameData, camera,
@@ -403,6 +419,8 @@ namespace ShaderConversion.Unity
                     phase.Transparent = transparent;
                     phase.Color = resources.activeColorTexture;
                     phase.Depth = resources.activeDepthTexture;
+                    phase.SceneColor = sceneColor;
+                    phase.SampledOpaqueColor = sampledOpaqueColor;
                     phase.SampledDepth = sampledDepth;
                     // Private tags are used only while constructing our combined
                     // query. The original native list never sees a helper tag.
@@ -492,6 +510,7 @@ namespace ShaderConversion.Unity
                     if (phase.SampledDepth.IsValid) phase.SampledDepth.ValidateResources(resources);
                     else if (!phase.Color.Equals(resources.activeColorTexture) || !phase.Depth.Equals(resources.activeDepthTexture))
                         throw new NotSupportedException("A target change interposed across the retained stock interval.");
+                    phase.SceneColor?.ValidatePublication(graph, resources);
                 }
                 catch (Exception failure) { phase.Held = true; feature.Hold(failure); }
                 var partition = feature.Partition(transparent);
@@ -519,6 +538,8 @@ namespace ShaderConversion.Unity
                     builder.SetRenderAttachmentDepth(resources.activeDepthTexture, AccessFlags.ReadWrite);
                     foreach (var buffer in phase.Buffers) builder.UseBuffer(buffer, AccessFlags.Read);
                     foreach (var image in phase.Capture) builder.UseTexture(image.Texture, AccessFlags.Read);
+                    // URP publishes the native binding. Keep its exact image live for this draw.
+                    if (eligible && phase.SceneColor != null) builder.UseTexture(phase.SampledOpaqueColor, AccessFlags.Read);
                     if (phase.SampledDepth.IsValid) builder.UseTexture(phase.SampledDepth.Texture, AccessFlags.Read);
                     if (!feature.SupplementOnly)
                     {
@@ -542,13 +563,22 @@ namespace ShaderConversion.Unity
                                 d.Feature.owner.ValidateFrame(d.Phase.Camera, d.Phase.Lights, inputsOnly: false, transparent: d.Transparent);
                                 foreach (var image in d.Phase.Capture) image.Validate();
                                 includeOwned &= !d.Feature.owner.IsHeld;
-                                if (includeOwned) d.Feature.owner.ValidateCurrentRaster(d.Phase.Camera,
-                                    SystemInfo.graphicsUVStartsAtTop && context.GetTextureUVOrigin(in d.Phase.Color) == TextureUVOrigin.BottomLeft, d.Transparent);
-                                if (includeOwned && d.Phase.SampledDepth.IsValid)
+                                if (includeOwned)
                                 {
-                                    d.Phase.SampledDepth.ValidateExecution(d.Phase.Camera, d.Phase.Generation,
-                                        context.GetTextureUVOrigin(in d.Phase.SampledDepth.Texture), context.GetTextureUVOrigin(in d.Phase.Color));
-                                    d.Feature.lastSampledDepthTextureId = d.Phase.SampledDepth.Bind(context.cmd, d.Phase.Camera, d.Phase.Generation);
+                                    var colorOrigin = context.GetTextureUVOrigin(in d.Phase.Color);
+                                    d.Feature.owner.ValidateCurrentRaster(d.Phase.Camera,
+                                        SystemInfo.graphicsUVStartsAtTop && colorOrigin == TextureUVOrigin.BottomLeft, d.Transparent);
+                                    if (d.Phase.SceneColor != null)
+                                    {
+                                        d.Phase.SceneColor.Validate(d.Phase.Camera);
+                                        d.Phase.SceneColor.ValidateOrientation(context.GetTextureUVOrigin(in d.Phase.SampledOpaqueColor), colorOrigin);
+                                    }
+                                    if (d.Phase.SampledDepth.IsValid)
+                                    {
+                                        d.Phase.SampledDepth.ValidateExecution(d.Phase.Camera, d.Phase.Generation,
+                                            context.GetTextureUVOrigin(in d.Phase.SampledDepth.Texture), colorOrigin);
+                                        d.Feature.lastSampledDepthTextureId = d.Phase.SampledDepth.Bind(context.cmd, d.Phase.Camera, d.Phase.Generation);
+                                    }
                                 }
                             }
                             catch (Exception failure) { includeOwned = false; d.Phase.Held = true; d.Feature.Hold(failure); }

@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.ExceptionServices;
 using AssetsTools.NET;
 using ShaderConversion.Core;
 using static ShaderConversion.Unity.PreviewMonoShaderContract;
@@ -82,7 +81,8 @@ namespace ShaderConversion.Unity
         internal sealed class Variant
         {
             internal AssetTypeValueField Record, Common;
-            internal object Program, Parameters, OriginalProgram;
+            internal UnityProgram Program, OriginalProgram;
+            internal Unity2021Parameters Parameters;
             internal Variant OriginalVariant;
             internal string[] Keywords;
             internal int Bucket, ProgramIndex, ParameterIndex;
@@ -262,24 +262,25 @@ namespace ShaderConversion.Unity
                 || requirement.OriginalSpiSource?.OriginalBufferViewReads.Count > 0
                 || requirement.OriginalSpiSource?.PairedMonoBufferViews.Count > 0),
                 "Original constant-buffer views require exact native identity, origin, extent, bits and lifetime; the diagnostic reader has no provider.");
-            var inspection = Invoke("Unity2021ShaderSchema", "Inspect", tree, false);
-            var programs = (IDictionary)Member(inspection, "Programs");
-            var parameters = (IDictionary)Member(inspection, "Parameters");
+            var inspection = ReadPinnedMetadata(tree, static shader => Unity2021ShaderSchema.Inspect(shader, validatePartial: false));
+            var programs = inspection.Programs;
             Require(programs.Count == report.OutputProgramCount, "2021 report/program count mismatch.");
-            var keywordNames = (string[])Member(inspection, "KeywordNames");
-            var keywordFlags = (byte[])Member(inspection, "KeywordFlags");
+            var keywordNames = inspection.KeywordNames;
+            var keywordFlags = inspection.KeywordFlags;
             int marker = System.Array.IndexOf(keywordNames, SupportContract.Keyword);
             int stereo = System.Array.IndexOf(keywordNames, "STEREO_INSTANCING_ON");
             Require(marker >= 0 && keywordFlags[marker] == 1 && stereo >= 0 && keywordFlags[stereo] == 0,
                 "2021 converted selectors must retain the local compatibility marker and global SPI keyword.");
-            var variants = Sequence(Member(inspection, "Variants")).Select(v => new Variant
+            var variants = inspection.Variants.Select(v =>
             {
-                Record = (AssetTypeValueField)Member(v, "Record"), Common = (AssetTypeValueField)Member(v, "CommonParameters"),
-                Program = programs[(int)Member(v, "ProgramIndex")], Parameters = parameters[(int)Member(v, "ParameterIndex")],
-                Bucket = (int)Member(v, "Bucket"), ProgramIndex = (int)Member(v, "ProgramIndex"),
-                ParameterIndex = (int)Member(v, "ParameterIndex"), StageName = (string)Member(v, "StageName")
+                var program = programs[v.ProgramIndex];
+                return new Variant
+                {
+                    Record = v.Record, Common = v.CommonParameters,
+                    Program = program, Parameters = inspection.Parameters[v.ParameterIndex], Keywords = program.Keywords,
+                    Bucket = v.Bucket, ProgramIndex = v.ProgramIndex, ParameterIndex = v.ParameterIndex, StageName = v.StageName
+                };
             }).ToArray();
-            foreach (var variant in variants) variant.Keywords = (string[])Member(variant.Program, "Keywords");
             Require(!report.RuntimeRequirements.Any(requirement => requirement.Unity2021PipelineSource != null),
                 "Original player pipelines require exact native stage, topology, draw and source-input delivery; offline proof supplies no runtime permission");
             Require(!report.RuntimeRequirements.Any(requirement => requirement.Unity2021MonoSource != null),
@@ -292,7 +293,7 @@ namespace ShaderConversion.Unity
             if (originalView)
             {
                 Require(originalSources.Length == variants.Count(Added), "Original 2021 descriptor/selector count mismatch.");
-                AuthenticateOriginalOccurrences(tree, variants, originalRequirements, marker, ((IList)Member(inspection, "Entries")).Count);
+                AuthenticateOriginalOccurrences(tree, variants, originalRequirements, marker, inspection.Entries.Count);
                 foreach (var variant in variants.Where(Added))
                 {
                     var source = variant.OriginalVariant;
@@ -768,11 +769,14 @@ namespace ShaderConversion.Unity
                 .Single(p => ReferenceEquals(Get(Get(p, source.StageName), "m_CommonParameters"), source.Common));
             var names = Items(pass, "m_NameIndices").ToDictionary(p => (long)Number(p, "second"), p => Get(p, "first").AsString);
             int stage = source.StageName == "progVertex" ? 1 : 0;
-            var monoLayout = Invoke("Unity2021OriginalSourceLayout", "ReadWithSource", mono.Parameters, mono.Common, names, stage, false,
-                (byte[])Member(mono.Program, "Dxbc"));
-            var stereoLayout = Invoke("Unity2021OriginalSourceLayout", "ReadWithSource", source.Parameters, source.Common, names, stage, true,
-                (byte[])Member(source.Program, "Dxbc"));
-            var actual = (Original2021StaticFirstEyePlan)Invoke("Unity2021StaticFirstEyeProfile", "Read", monoLayout, stereoLayout);
+            var actual = ReadPinnedMetadata((mono, source, names, stage), static input =>
+            {
+                var monoLayout = Unity2021OriginalSourceLayout.ReadWithSource(input.mono.Parameters, input.mono.Common,
+                    input.names, input.stage, false, input.mono.Program.Dxbc);
+                var stereoLayout = Unity2021OriginalSourceLayout.ReadWithSource(input.source.Parameters, input.source.Common,
+                    input.names, input.stage, true, input.source.Program.Dxbc);
+                return Unity2021StaticFirstEyeProfile.Read(monoLayout, stereoLayout);
+            });
             bool Same(Original2021StagePlan a, Original2021StagePlan b) => a.Stage == b.Stage && a.Stereo == b.Stereo
                 && a.BaseBuffer == b.BaseBuffer && a.StructuredBufferRegister == b.StructuredBufferRegister
                 && a.StructuredBufferByteStride == b.StructuredBufferByteStride && a.StereoBuffer == b.StereoBuffer
@@ -879,13 +883,18 @@ namespace ShaderConversion.Unity
                 "Original constant-buffer view identity, origin, extent, bits and lifetime have no diagnostic provider.");
             // The pinned source reader keeps common and variant descriptors separate and validates every
             // declared word. This diagnostic view does not encode a replacement parameter payload.
-            var layout = variant.Keywords.Contains("PROCEDURAL_INSTANCING_ON")
-                ? Invoke("Unity2021OriginalSourceLayout", "ReadProcedural", variant.Parameters, variant.Common, names,
-                    variant.OriginalSource.Plan.Stage, variant.OriginalSource.Plan.Stereo, (byte[])Member(variant.OriginalProgram, "Dxbc"))
-                : Invoke("Unity2021OriginalSourceLayout", "ReadWithSource", variant.Parameters, variant.Common, names,
-                    variant.OriginalSource.Plan.Stage, variant.OriginalSource.Plan.Stereo, (byte[])Member(variant.OriginalProgram, "Dxbc"));
-            var sourceBuffers = (IReadOnlyList<Original2021SourceBuffer>)Member(layout, "Buffers");
-            var sourceTextures = (IReadOnlyList<OriginalSpsSourceTexture>)Member(layout, "Textures");
+            var layout = ReadPinnedMetadata((variant, names), static input =>
+            {
+                var program = input.variant;
+                var plan = program.OriginalSource.Plan;
+                return program.Keywords.Contains("PROCEDURAL_INSTANCING_ON")
+                    ? Unity2021OriginalSourceLayout.ReadProcedural(program.Parameters, program.Common, input.names,
+                        plan.Stage, plan.Stereo, program.OriginalProgram.Dxbc)
+                    : Unity2021OriginalSourceLayout.ReadWithSource(program.Parameters, program.Common, input.names,
+                        plan.Stage, plan.Stereo, program.OriginalProgram.Dxbc);
+            });
+            var sourceBuffers = layout.Buffers;
+            var sourceTextures = layout.Textures;
             Require(sourceBuffers.Count == variant.OriginalSource.Buffers.Count
                 && sourceBuffers.Zip(variant.OriginalSource.Buffers, SameSourceBuffer).All(same => same)
                 && sourceTextures.Count == variant.OriginalSource.Textures.Count
@@ -957,16 +966,17 @@ namespace ShaderConversion.Unity
                 layoutCommon = variant.Common.Clone();
                 Get(Items(layoutCommon, "m_ConstantBuffers").Single(b => Name(b, names) == "UnityPerCamera"), "m_Size").AsInt = 128;
             }
-            var layout = Invoke("Unity2021ConstantBufferLayout", "Read", variant.Parameters, layoutCommon, names);
-            foreach (var group in Sequence(Member(layout, "Buffers")))
+            var layout = ReadPinnedMetadata((variant.Parameters, layoutCommon, names), static input =>
+                Unity2021ConstantBufferLayout.Read(input.Parameters, input.layoutCommon, input.names));
+            foreach (var group in layout.Buffers)
             {
-                string name = (string)Member(group, "Name"); int size = (int)Member(group, "Size");
+                string name = group.Name; int size = group.Size;
                 Require(size > 0 && size <= 65536 && size % 16 == 0, "Invalid native preview buffer size: " + name);
-                var fields = Sequence(Member(group, "Parameters")).Select(p =>
+                var fields = group.Parameters.Select(p =>
                 {
-                    int type = (int)Member(p, "Type"), rows = (int)Member(p, "Matrix") == 1 ? (int)Member(p, "Rows") : 0;
-                    int components = (int)Member(p, "Columns"), count = Math.Max(1, (int)Member(p, "ArraySize")), offset = (int)Member(p, "Offset");
-                    string fieldName = (string)Member(p, "Name");
+                    int type = p.Type, rows = p.Matrix == 1 ? p.Rows : 0;
+                    int components = p.Columns, count = Math.Max(1, p.ArraySize), offset = p.Offset;
+                    string fieldName = p.Name;
                     Require(type == 0 && components >= 1 && components <= 4 && (rows == 0 || rows == 4) && count <= 4096
                         && offset >= 0 && offset % 4 == 0 && (long)offset + count * (rows == 4 ? 64 : count > 1 ? 16 : 4 * components) <= size,
                         "Unsupported numeric type, dimensions or bounds in native preview field " + fieldName);
@@ -976,21 +986,19 @@ namespace ShaderConversion.Unity
             }
         }
 
-        private static object Invoke(string typeName, string method, params object[] arguments)
+        private static TResult ReadPinnedMetadata<TInput, TResult>(TInput input, Func<TInput, TResult> read)
         {
-            var type = typeof(BundleConverter).Assembly.GetType("ShaderConversion." + typeName, true);
-            var member = type.GetMethod(method, Members);
-            if (member == null) throw new InvalidDataException("Pinned 2021 metadata parser lacks " + typeName + "." + method + ".");
-            try { return member.Invoke(null, arguments); }
-            catch (TargetInvocationException error)
+            try { return read(input); }
+            catch (UnsupportedShaderException error)
             {
-                if (error.InnerException.GetType().FullName == "ShaderConversion.UnsupportedShaderException")
-                    throw new NotSupportedException("Pinned 2021 metadata layout is unsupported: " + error.InnerException.Message, error.InnerException);
-                if (error.InnerException.GetType().FullName == "ShaderConversion.ShaderValidationException")
-                    throw new InvalidDataException(error.InnerException.Message, error.InnerException);
-                ExceptionDispatchInfo.Capture(error.InnerException).Throw(); throw;
+                throw new NotSupportedException("Pinned 2021 metadata layout is unsupported: " + error.Message, error);
+            }
+            catch (ShaderValidationException error)
+            {
+                throw new InvalidDataException(error.Message, error);
             }
         }
+
         private static object Member(object value, string name) => value.GetType().GetField(name, Members)?.GetValue(value)
             ?? value.GetType().GetProperty(name, Members)?.GetValue(value) ?? throw new InvalidDataException("Pinned 2021 metadata parser lacks " + name + ".");
         private static IEnumerable<object> Sequence(object value) => ((IEnumerable)value).Cast<object>();

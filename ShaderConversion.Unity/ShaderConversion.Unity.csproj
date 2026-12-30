@@ -38,6 +38,7 @@
   </ItemGroup>
   <!-- Preserve partial-type field initialization order across source-folder moves. -->
   <ItemGroup>
+    <Compile Include="../ShaderConversion.URP/PublishedGraphTexture.cs" Link="Rendering/PublishedGraphTexture.cs" />
     <Compile Remove="Inputs/Preview2021VertexCamera.cs" />
     <Compile Remove="Inputs/PreviewCurrentBloomFog.cs" />
     <Compile Remove="Contracts/PreviewCurrentUrpForwardFamily.cs" />

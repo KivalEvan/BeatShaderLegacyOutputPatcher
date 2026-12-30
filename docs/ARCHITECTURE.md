@@ -41,6 +41,8 @@ The arrows show calls and ownership. The consuming mod owns its scene objects. T
 
 ## Shared scene inputs
 
+The [standalone loader](RENDERING.md#static-mesh-scene-inputs) and the [stereo scene planner](../ShaderConversion/Bundles/BundleConverter.StereoBlit.cs) share the analysis of original passes, draw owners and camera inputs. A saber, wall or other prefab can use this analysis without a chart. The loader keeps the original shader available and gives the shared runtime a private pass for each eligible draw. A chart host supplies its actual pass indices and owns effect ordering.
+
 Every mod that owns a renderer feature can use the same [URP library](../ShaderConversion.URP/README.md). It consumes a stereo plan and supplies the inputs those programs read. The library has no dependency on a chart format or game plugin. The caller selects its cameras, owns its objects and schedules any fullscreen effects.
 
 For example, a custom wall and a saber can request the same opaque image. Each keeps a separate handle. The camera supplies the image once, and the last reader closes the binding. Removing one asset leaves the other active. A stock object missing from the camera's depth stays absent.

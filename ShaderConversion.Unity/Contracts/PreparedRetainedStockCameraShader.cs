@@ -23,7 +23,9 @@ namespace ShaderConversion.Unity
         /// <summary>Enabled native particle trail using a verified static MONO source.</summary>
         StaticMonoParticleTrail,
         /// <summary>Native particle body using the prepared current-camera MONO role.</summary>
-        CurrentMonoParticleBody
+        CurrentMonoParticleBody,
+        /// <summary>One static scene draw with verified native MONO and SPI programs.</summary>
+        NativeScene
     }
 
     /// <summary>Authenticated private color pass for a retained camera's complete Material array.</summary>
@@ -58,6 +60,15 @@ namespace ShaderConversion.Unity
         internal PreparedNamedCaptureShader CaptureRole { get; }
         internal bool HasNoColorInput { get; }
         internal PreparedRetainedStockDepthInput DepthInput { get; }
+        internal IReadOnlyList<long> AddressedMaterialIds { get; private set; }
+        internal int SceneSourcePass { get; private set; }
+        internal bool NativeScene => Role == RetainedStockCameraShaderRole.NativeScene;
+        /// <summary>Original texture alias read from URP's pre-transparent scene image, or null.</summary>
+        public string SceneColorBinding { get; private set; }
+        /// <summary>Whether the private draw needs the current camera's resolved opaque image.</summary>
+        public bool RequiresOpaqueSceneColor => SceneColorBinding != null;
+        /// <summary>True when the opaque image approximates an authored per-object snapshot.</summary>
+        public bool ApproximatesPerObjectCapture { get; private set; }
         /// <summary>Whether this projection consumes a camera-depth resource.</summary>
         public bool RequiresCameraDepth => DepthInput != null;
         /// <summary>Signed PathID of the private Shader in the source member.</summary>
@@ -143,6 +154,7 @@ namespace ShaderConversion.Unity
             if (retained != null || nativeRole?.AuthoredPrimary != null || staticMonoTrail != null || structuralPrimary != null)
                 retainedCameraSelectors = new HashSet<string>(cameraSelectorKeywords, StringComparer.Ordinal);
             HasNoColorInput = hasNoColorInput; DepthInput = depthInput; StereoSelection = stereoSelection;
+            AddressedMaterialIds = depthInput?.MaterialPathIds;
             CameraGlobalWriteNames = Array.AsReadOnly(plans.Select(plan => plan.BindingName)
                 .Concat(depthInput == null ? Array.Empty<string>() : new[] { PreparedRetainedStockDepthInput.TextureName })
                 .Distinct(StringComparer.Ordinal).ToArray());
@@ -151,7 +163,102 @@ namespace ShaderConversion.Unity
             if (depthInput != null && !ReferenceEquals(depthInput.StereoSelection, stereoSelection))
                 throw new NotSupportedException("Retained stock depth lost its owning executable-selection receipt.");
             RequiresCompatibilityKeyword = nativeRole != null || staticMonoTrail != null
-                || report.RuntimeRequirements.Any(requirement => requirement.Kind == "MaterialKeyword");
+                || !NativeScene && report.RuntimeRequirements.Any(requirement => requirement.Kind == "MaterialKeyword");
+        }
+
+        // Conversion has already selected each MONO/SPI pair against the original
+        // programs. Bind that result to this exact report and its material owners.
+        // The ordinary converted shader remains the public object in the bundle.
+        internal static PreparedRetainedStockCameraShader CreateScene(PreparationArchive archive,
+            ShaderConversionReport report, BundleConverter.ScenePass scene, IReadOnlyList<PreparedMaterialSourceOwner> owners,
+            out PreparationArchive output, OriginalPrivateShaderProjection.ArchiveWorkspace workspace)
+        {
+            static bool OverridesImage(PreparedMaterialSourceOwner owner, string texture)
+                => owner.HasSavedProperty(texture) || owner.HasSavedProperty(texture + "_TexelSize");
+
+            Require(owners.Count > 0, "The scene draw has no local material owner.");
+            var ids = new long[owners.Count];
+            for (int i = 0; i < owners.Count; i++)
+            {
+                var owner = owners[i];
+                Require(ReferenceEquals(owner.Report, report) && owner.Material.MemberName == report.SerializedFile
+                    && owner.Shader.PathId == report.ShaderPathId
+                    && (scene.Color == null || !OverridesImage(owner, BundleConverter.ScenePass.OpaqueTexture)
+                        && !OverridesImage(owner, scene.Color))
+                    && (!scene.Depth || !OverridesImage(owner, PreparedRetainedStockDepthInput.TextureName)),
+                    "A scene material has another owner or overrides a camera image.");
+                ids[i] = owner.Material.PathId;
+            }
+            Array.Sort(ids);
+            var primary = report.RuntimeRequirements.SingleOrDefault(r => r.AuthoredSubshaderSelection != null)?.AuthoredSubshaderSelection;
+            string mode = null, tagName = null;
+            string[] hashes = null, sourceSelectors = null;
+            bool hasNoColorInput = false;
+            var projection = OriginalPrivateShaderProjection.Create(archive, report, (source, version, bigEndian) =>
+            {
+                var original = Get(source, "m_ParsedForm");
+                var sourceSubs = Items(original, "m_SubShaders");
+                Require(!bigEndian && sourceSubs.Count == 1, "Scene source has another shader layout.");
+                var passes = Items(sourceSubs[0], "m_Passes");
+                Require(passes.Count == scene.SourcePass + 1 && (scene.SourcePass == 0 || Number(passes[0], "m_Type") == 2),
+                    "Scene source has an unproved pass.");
+                PrivateColorPass.ReadMode(Items(Get(Get(passes[scene.SourcePass], "m_State"), "m_Tags"), "tags"),
+                    out tagName, out mode, "Ambiguous scene source mode.", "Unexpected scene source mode.");
+                var basis = scene.Shader;
+                var form = Get(basis, "m_ParsedForm");
+                var subs = Items(form, "m_SubShaders");
+                Require(subs.Count == 1 && Items(subs[0], "m_Passes").Count == 1 &&
+                    Get(original, "m_PropInfo").WriteToByteArray(false).SequenceEqual(Get(form, "m_PropInfo").WriteToByteArray(false)),
+                    "The scene projection changed material properties or pass scope.");
+                Require(ShaderSerializationSchema.TryRead(basis, out var schema), "Unsupported scene shader schema.");
+                var draw = Items(subs[0], "m_Passes")[0];
+                // Packed parameter names can live outside the pass name table.
+                hasNoColorInput = !schema.IsPlayer && !Items(Get(form, "m_PropInfo"), "m_Props").Any(p => Get(p, "m_Name").AsString == "_Color")
+                    && !Items(draw, "m_NameIndices").Any(pair => Get(pair, "first").AsString == "_Color")
+                    && !ContainsColorState(Get(draw, "m_State"));
+                var result = basis.Clone();
+                var privateForm = Get(result, "m_ParsedForm");
+                var sub = Items(privateForm, "m_SubShaders")[0];
+                var tags = Items(Get(Get(Items(sub, "m_Passes")[0], "m_State"), "m_Tags"), "tags");
+                int index = PrivateColorPass.ReadMode(tags, out _, out string projected,
+                    "Ambiguous scene pass mode.", "Unsupported scene draw.");
+                Require(index >= 0 && projected == "SRPDefaultUnlit", "The native scene draw lost its unlit role.");
+                Get(tags[index], "first").AsString = "LightMode";
+                Get(tags[index], "second").AsString = ColorPassTag;
+                var payload = basis.WriteToByteArray(false);
+                string name = "Hidden/ShaderConversion/RetainedStockCamera/" + Hash(payload);
+                Get(result, "m_Name").AsString = Get(privateForm, "m_Name").AsString = name;
+                Require(PrivateColorPass.MatchesColorSource(basis, result, payload, false),
+                    "Private tagging changed scene program data.");
+                if (primary != null)
+                {
+                    // Unity includes the dormant fallback's selectors in the
+                    // source keyword space. Only the signed primary owns this draw.
+                    sourceSelectors = schema.IsPlayer ? Items(original, "m_KeywordNames").Select(name => name.AsString).ToArray()
+                        : ReadCompleteCameraSelectorKeywords(passes[scene.SourcePass]);
+                    Require(primary.AuthoredSubshaderCount == 1 && primary.AuthoredPasses.Count == passes.Count &&
+                        primary.DependencyRootCount == Items(result, "m_Dependencies").Count &&
+                        primary.FallbackName == Get(privateForm, "m_FallbackName").AsString &&
+                        Items(Get(sourceSubs[0], "m_Tags"), "tags").Any(t => Get(t, "first").AsString == primary.TagName &&
+                            Get(t, "second").AsString == primary.TagValue), "The private scene draw lost its authenticated primary.");
+                    PrivateColorPass.AppendTag(Get(Get(sub, "m_Tags"), "tags"), primary.TagName, primary.TagValue, "Scene");
+                    Get(privateForm, "m_FallbackName").AsString = "";
+                    ShaderFields.ReplaceArray(ShaderFields.Array(Get(result, "m_Dependencies")), new List<AssetTypeValueField>());
+                }
+                var programs = schema.IsPlayer ? PlayerParticleTrailStockProof.Programs(result)
+                    : ShaderMetadataAccess.ReadLayout(result, schema.EntrySize, version, true, false).TargetPrograms.ToArray();
+                hashes = programs.Select(Hash).ToArray();
+                return result;
+            }, workspace);
+            output = projection.Archive;
+            var depth = scene.Depth ? new PreparedRetainedStockDepthInput(report, ids, null) : null;
+            return new PreparedRetainedStockCameraShader(projection, report, RetainedStockCameraShaderRole.NativeScene,
+                null, null, mode, tagName, Array.Empty<RuntimeBufferPlan>(), hashes, Array.Empty<string>(), sourceSelectors, null,
+                null, hasNoColorInput, depth, null, null, null, primary, null, null)
+            {
+                SceneSourcePass = scene.SourcePass, SceneColorBinding = scene.Color,
+                ApproximatesPerObjectCapture = scene.PerObject, AddressedMaterialIds = depth?.MaterialPathIds ?? Array.AsReadOnly(ids)
+            };
         }
 
         // Stock keeps the mono programs too. Only use the SPI role's direction

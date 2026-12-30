@@ -616,7 +616,8 @@ namespace ShaderConversion.Unity
             private readonly List<RetainedCameraMaterialAssociation> associations = new List<RetainedCameraMaterialAssociation>();
             private readonly List<CurrentUrpForwardMaterialAssociation> currentAssociations = new List<CurrentUrpForwardMaterialAssociation>();
             private readonly List<NativeAuthoredCameraMaterialAssociation> nativeAssociations = new List<NativeAuthoredCameraMaterialAssociation>();
-            private readonly List<RetainedStockDepthMaterialAssociation> depthAssociations = new List<RetainedStockDepthMaterialAssociation>();
+            private readonly List<RetainedStockMaterialAssociation> stockAssociations = new List<RetainedStockMaterialAssociation>();
+            private List<NamedCaptureMaterialColorAssociation> sceneCopies;
             private readonly List<Renderer> currentRenderers = new List<Renderer>();
             private readonly List<IDisposable> mappedUses = new List<IDisposable>();
             private readonly Dictionary<Camera, int> scheduledCameras = new Dictionary<Camera, int>();
@@ -759,14 +760,19 @@ namespace ShaderConversion.Unity
                 Set.source.ClaimRetainedStockSources(Plan.Scope.Renderers); claimed = true;
                 if (Plan.DormantStaticDescendants.Count != 0)
                     Plan.DormantStaticDescendants.Apply(authoredForceOff, Set.RenderingLayerBit);
-                foreach (var association in Plan.Materials.Values.Select(use => use.Retained?.Association).Where(value => value != null).Distinct())
-                { association.Retain(); associations.Add(association); }
-                foreach (var association in Plan.Materials.Values.Select(use => use.NativeAssociation).Where(value => value != null).Distinct())
-                { association.Retain(); nativeAssociations.Add(association); }
-                foreach (var association in Plan.Materials.Values.Select(use => use.DepthAssociation).Where(value => value != null).Distinct())
-                { association.Retain(); depthAssociations.Add(association); }
-                foreach (var association in Plan.Materials.Values.Select(use => use.Current?.Association).Where(value => value != null).Distinct())
-                { association.Retain(); currentAssociations.Add(association); }
+                // Plan.Materials has one entry per actual source or owned copy.
+                foreach (var use in Plan.Materials.Values)
+                {
+                    if (use.Retained?.Association is { } retained) { retained.Retain(); associations.Add(retained); }
+                    if (use.NativeAssociation is { } native) { native.Retain(); nativeAssociations.Add(native); }
+                    if (use.StockAssociation is { } stock) { stock.Retain(); stockAssociations.Add(stock); }
+                    if (use.Current?.Association is { } current) { current.Retain(); currentAssociations.Add(current); }
+                    if (use.SceneCopy is { } copy)
+                    {
+                        sceneCopies ??= new List<NamedCaptureMaterialColorAssociation>();
+                        copy.Retain(); sceneCopies.Add(copy);
+                    }
+                }
                 foreach (var particle in Plan.ParticleTrails)
                 {
                     var authored = authoredForceOff != null && authoredForceOff.TryGetValue(particle.Renderer, out var forceOff)
@@ -928,7 +934,8 @@ namespace ShaderConversion.Unity
                 while (associations.Count != 0) { associations[0].Release(null, null, null); associations.RemoveAt(0); }
                 while (currentAssociations.Count != 0) { currentAssociations[0].Release(); currentAssociations.RemoveAt(0); }
                 while (nativeAssociations.Count != 0) { nativeAssociations[0].Release(); nativeAssociations.RemoveAt(0); }
-                while (depthAssociations.Count != 0) { depthAssociations[0].Release(); depthAssociations.RemoveAt(0); }
+                while (stockAssociations.Count != 0) { stockAssociations[0].Release(); stockAssociations.RemoveAt(0); }
+                while (sceneCopies?.Count > 0) { sceneCopies[0].Release(); sceneCopies.RemoveAt(0); }
                 foreach (var use in mappedUses) use.Dispose(); mappedUses.Clear();
                 MeshLease?.Dispose();
                 disposed = true; Set.registrations.Remove(this);

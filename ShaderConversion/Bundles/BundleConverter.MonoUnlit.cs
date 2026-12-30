@@ -56,7 +56,7 @@ namespace ShaderConversion
             }
 
             internal bool NeedsMonoUnlitOwner(long id) => candidates.TryGetValue(id, out var candidate) &&
-                (candidate.PackedCapture || candidate.Route is ForwardRoute.MonoUnlit or ForwardRoute.PackedMonoUnlit);
+                (candidate.PackedMaterialsWithoutMesh != null || candidate.Route is ForwardRoute.MonoUnlit or ForwardRoute.PackedMonoUnlit);
 
             internal void RecordMonoUnlitOwner(long id, long materialId, AssetClassID type, AssetTypeValueField renderer, string field)
             {

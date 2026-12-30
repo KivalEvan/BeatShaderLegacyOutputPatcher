@@ -41,13 +41,16 @@ namespace ShaderConversion.Unity
             options = BundleConverter.SnapshotOptions(options);
             if (recoverUnsupportedShaders) options.AllowPartialConversion = false;
             options.PreferOriginalPlayerCamera = policy.MonoCameraPolicy == PreparedMonoCameraPolicy.DirectStatic;
+            var scene = options.PreferNativeUrp && policy.AllowUnlitColorProjection &&
+                policy.SceneColorSource == PreviewSceneColorSource.UrpOpaqueTexture
+                    ? new BundleConverter.StandaloneScene() : null;
             BundleUpdateResult packedUpdate = null;
             PreparationArchive convertedArchive = null;
             BundleConversionResult conversion = null;
             try
             {
                 conversion = BundleConverter.ConvertForPreparation(bundle, options, cancellationToken,
-                    output => convertedArchive = PreparationArchive.CaptureConverted(output, cancellationToken), recoverUnsupportedShaders);
+                    output => convertedArchive = PreparationArchive.CaptureConverted(output, cancellationToken), recoverUnsupportedShaders, scene);
                 if (conversion.IsPartial)
                 {
                     // The converter already published and checked this packed predecessor. Do not convert again.
@@ -73,7 +76,7 @@ namespace ShaderConversion.Unity
                         using (ConversionMeasurements.BeginSpan("preparation.shader-catalog"))
                             archive = archive.AddShaderCatalog(conversion, options.MaximumDecompressedBundleBytes, cancellationToken, out catalog);
                         forward = PrepareStages(catalog, particles, policy, stockPack, premultipliedPack, true,
-                            out materialFallback, cancellationToken, archive);
+                            out materialFallback, cancellationToken, archive, scene);
                         native = forward.CopyNativeBytes();
                     }
                     else
@@ -115,9 +118,15 @@ namespace ShaderConversion.Unity
                 ConversionMeasurements.Add("preparation.unpacked.conversion-fallbacks");
             }
 
-            return PreparePacked(packedUpdate ?? (recoverUnsupportedShaders
-                ? Describe(BundleConverter.ConvertForPreparation(bundle, options, cancellationToken, null, true), bundle.Length > options.MaximumInputBytes)
-                : BundleUpdater.Update(bundle, new BundleUpdateOptions { ShaderOptions = options }, cancellationToken)));
+            if (packedUpdate == null)
+            {
+                // A real retry creates new report identities. No previous private
+                // shader or owner proof can be carried into that conversion.
+                scene?.Clear();
+                packedUpdate = Describe(BundleConverter.ConvertForPreparation(bundle, options, cancellationToken,
+                    null, recoverUnsupportedShaders, scene), bundle.Length > options.MaximumInputBytes);
+            }
+            return PreparePacked(packedUpdate);
 
             (BundleUpdateResult Update, ConvertedShaderAddressCatalog Catalog, PreparedCurrentUrpForwardBundle Forward,
                 PreparedUrpMaterialFallbackBundle Fallback, PreparedParticleShapeTextureInputs ParticleTextures)
@@ -141,7 +150,7 @@ namespace ShaderConversion.Unity
                             options.MaximumDecompressedBundleBytes, cancellationToken)
                         : ConvertedShaderAddressCatalog.Create(conversion, options.MaximumDecompressedBundleBytes, cancellationToken);
                 var forward = PrepareStandaloneCompatibility(catalog, particles, policy, stockPack, premultipliedPack,
-                    out var materialFallback, cancellationToken);
+                    out var materialFallback, cancellationToken, scene);
                 return (Describe(catalog.Conversion, false), catalog, forward, materialFallback, particles);
             }
         }
@@ -166,25 +175,33 @@ namespace ShaderConversion.Unity
         public static PreparedCurrentUrpForwardBundle PrepareStandaloneCompatibility(ConvertedShaderAddressCatalog catalog,
             PreparedParticleShapeTextureInputs particleTextures, PreparedShaderInputPolicy policy, byte[] stockPack,
             byte[] premultipliedPack, out PreparedUrpMaterialFallbackBundle fallback, CancellationToken cancellationToken = default)
+            => PrepareStandaloneCompatibility(catalog, particleTextures, policy, stockPack, premultipliedPack,
+                out fallback, cancellationToken, null);
+
+        private static PreparedCurrentUrpForwardBundle PrepareStandaloneCompatibility(ConvertedShaderAddressCatalog catalog,
+            PreparedParticleShapeTextureInputs particleTextures, PreparedShaderInputPolicy policy, byte[] stockPack,
+            byte[] premultipliedPack, out PreparedUrpMaterialFallbackBundle fallback, CancellationToken cancellationToken,
+            BundleConverter.StandaloneScene scene)
         {
             if (catalog == null) throw new ArgumentNullException(nameof(catalog));
             if (particleTextures == null) throw new ArgumentNullException(nameof(particleTextures));
             if (policy == null) throw new ArgumentNullException(nameof(policy));
             try
             {
-                return PrepareStages(catalog, particleTextures, policy, stockPack, premultipliedPack, true, out fallback, cancellationToken);
+                return PrepareStages(catalog, particleTextures, policy, stockPack, premultipliedPack, true, out fallback, cancellationToken, scene: scene);
             }
             catch (Exception error) when (NeedsPackedPreparation(error))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 ConversionMeasurements.Add("preparation.unpacked.fallbacks");
-                return PrepareStages(catalog, particleTextures, policy, stockPack, premultipliedPack, false, out fallback, cancellationToken);
+                return PrepareStages(catalog, particleTextures, policy, stockPack, premultipliedPack, false, out fallback, cancellationToken, scene: scene);
             }
         }
 
         private static PreparedCurrentUrpForwardBundle PrepareStages(ConvertedShaderAddressCatalog catalog,
             PreparedParticleShapeTextureInputs particleTextures, PreparedShaderInputPolicy policy, byte[] stockPack, byte[] premultipliedPack,
-            bool unpack, out PreparedUrpMaterialFallbackBundle materialFallback, CancellationToken cancellationToken, PreparationArchive converted = null)
+            bool unpack, out PreparedUrpMaterialFallbackBundle materialFallback, CancellationToken cancellationToken,
+            PreparationArchive converted = null, BundleConverter.StandaloneScene scene = null)
         {
             PreparedCurrentUrpForwardBundle result;
             using (ConversionMeasurements.BeginSpan("preparation.forward-bundle"))
@@ -198,13 +215,15 @@ namespace ShaderConversion.Unity
                 result = result.WithOrdinaryCameraProjections(catalog.Conversion.Shaders, cancellationToken);
             using (ConversionMeasurements.BeginSpan("preparation.particle-projections"))
                 result = result.WithParticleTrailCameraSources(cancellationToken);
-            if (result.RetainedCameraMaterials.Count != 0 || result.HasNativeAuthoredSoleCameraSources
+            bool hasStockScope = result.RetainedCameraMaterials.Count != 0 || result.HasNativeAuthoredSoleCameraSources
                 || result.HasPreparedNamedCaptureStockSources || result.HasRetainedStockStereoSelectionSources
                 || result.RetainedStockCameraShaders.Count != 0 || result.HasRetainableCurrentMaterial()
-                || result.NeedsShellCompanion(catalog.Conversion.Shaders))
+                || result.NeedsShellCompanion(catalog.Conversion.Shaders);
+            if (hasStockScope || scene?.Count > 0)
             {
                 using (ConversionMeasurements.BeginSpan("preparation.retained-stock-projections"))
-                    result = result.WithRetainedStockCameraProjections(catalog.Conversion.Shaders, cancellationToken);
+                    result = result.WithRetainedStockCameraProjections(catalog.Conversion.Shaders, cancellationToken,
+                        publishPerReport: false, scene: scene, sceneOnly: !hasStockScope);
             }
             result = result.WithParticleShapeTextureInputs(particleTextures, cancellationToken);
             if (policy.StockParticleColorProjections)

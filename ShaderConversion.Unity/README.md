@@ -342,6 +342,9 @@ On a worker, run `PreparedCurrentUrpForwardBundle.PrepareStandaloneAsset` with t
 Supply `null` for the optional pack arguments when unavailable.
 `Strict` requires the declared inputs.
 `UrpCompatible` allows the documented equivalents, defaults and omissions.
+With the default `PreferNativeUrp` option, both standalone entry points can prepare a [private static mesh pass](../docs/RENDERING.md#static-mesh-scene-inputs) from the original scene programs.
+Look for `RetainedStockCameraShaderRole.NativeScene` and check `InputResolutions` for opaque color and sampled depth requirements.
+Keep the original material on the prefab and let the retained-stock camera set own the private pass.
 On a host that reserves target alpha for bloom, call `UrpCompatible.WithBloomInCameraTargetAlpha()`.
 That method requires the URP opaque-texture scene-color policy.
 Treat `Update.HasOutput == false` as a failed preparation and surface `Update.Diagnostics`.

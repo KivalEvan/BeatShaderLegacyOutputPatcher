@@ -236,22 +236,31 @@ namespace ShaderConversion.Unity
             }
             Require(shader.FindSubshaderTagValue(0, authoredTag).name == authored.TagValue,
                 "The native Shader lost its source-bound authored-primary tag.");
-            ValidateFallbacks(shader, authoredTag, lightModeTag, requireColorOnly: true);
+            ValidateFallbacks(shader, authoredTag, lightModeTag, FallbackScope.ColorOnly);
             Require(probe.GetTag(authored.TagName, false, "") == authored.TagValue
                 && material.GetTag(authored.TagName, false, "") == authored.TagValue,
                 "The independent native probe and actual submission Material do not both select the exact authored primary.");
         }
 
-        internal static void ValidateFallbacks(Shader shader, ShaderTagId authoredTag, ShaderTagId lightModeTag, bool requireColorOnly)
+        internal enum FallbackScope { PrimaryTagOnly, ColorOnly, RetainedForward }
+
+        internal static void ValidateFallbacks(Shader shader, ShaderTagId authoredTag, ShaderTagId lightModeTag, FallbackScope scope)
         {
             for (int subshader = 1; subshader < shader.subshaderCount; subshader++)
             {
                 Require(string.IsNullOrEmpty(shader.FindSubshaderTagValue(subshader, authoredTag).name),
                     "An appended fallback SubShader carries the private authored-primary key.");
-                if (!requireColorOnly) continue;
+                if (scope == FallbackScope.PrimaryTagOnly) continue;
                 for (int pass = 0; pass < shader.GetPassCountInSubshader(subshader); pass++)
-                    Require(IsDormantColorMode(shader.FindPassTagValue(subshader, pass, lightModeTag).name),
+                {
+                    string mode = shader.FindPassTagValue(subshader, pass, lightModeTag).name;
+                    // Only the retained owner checks both primary selections, submits
+                    // the private forward draw and guards live shadow demand before
+                    // culling. A dormant caster is not a shadow-absence certificate.
+                    if (scope == FallbackScope.RetainedForward && (Same(mode, "Deferred") || Same(mode, "ShadowCaster"))) continue;
+                    Require(IsDormantColorMode(mode),
                         "A native fallback exposes a non-color or unknown inherited pass; its dependencies remain unresolved.");
+                }
             }
         }
 

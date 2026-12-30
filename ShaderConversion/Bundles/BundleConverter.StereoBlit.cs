@@ -197,13 +197,9 @@ namespace ShaderConversion
                 var assets = ReadAssetsFile(manager, bundle, index);
                 var file = assets.file;
                 bool cameraAvailable = (availableInputs & StereoRenderingInputs.FullscreenCamera) != 0;
-                bool lit = (availableInputs & StereoRenderingInputs.DirectionalLighting) != 0;
                 bool unlit = (programRepairs & StereoProgramRepairs.UnlitForwardBase) != 0;
-                var directional = lit || unlit ? new DirectionalLightingPlan(lit, unlit, sharedViewport, repairStaticEyes, programRepairs,
-                    (availableInputs & StereoRenderingInputs.NativeBloomFog) != 0,
-                    (availableInputs & StereoRenderingInputs.NativeTransparentDepth) != 0,
-                    (availableInputs & StereoRenderingInputs.OpaqueDepthPrepass) != 0) : null;
-                directional?.ReadLightKinds(manager, assets, token, availableInputs);
+                var directional = PrepareForwardPlan(manager, assets, availableInputs, programRepairs,
+                    sharedViewport, repairStaticEyes, token);
                 // Reuse only program-intrinsic intervals across shader owners. A
                 // new request cannot inherit another bundle's declarations or masks.
                 using var addressFacts = directional?.NativeVariants == true ? Core.DxbcAddressRequestScope.Begin() : null;
@@ -235,7 +231,7 @@ namespace ShaderConversion
                         result.InputBlocker = "Source already owns a requested private binding. Prepare from original bytes.";
                         return result;
                     }
-                    groups = BlitOwners(manager, assets, member, draws, result.Status, captures, records,
+                    groups = ReadSceneOwners(manager, assets, member, draws, result.Status, captures, records,
                         sceneCompatibility, availableInputs, normalsOverrides, token, out blendOwners);
                     captures?.Apply(manager, assets, member, result, deferOpaqueReaders, token);
                 }
@@ -497,7 +493,7 @@ namespace ShaderConversion
         }
 
         // Group repeated event requests by the serialized owner, never by shader display name.
-        private static SortedDictionary<long, SortedDictionary<int, List<int>>> BlitOwners(AssetsManager manager,
+        private static SortedDictionary<long, SortedDictionary<int, List<int>>> ReadSceneOwners(AssetsManager manager,
             AssetsFileInstance assets, MemberSnapshot member, IReadOnlyList<StereoBlit> draws,
             StereoBlitStatus[] status, SceneColorPlan captures, OrderedLightRecords records,
             StereoSceneCompatibility scene, StereoRenderingInputs inputs, HashSet<long> normalsOverrides, CancellationToken token,

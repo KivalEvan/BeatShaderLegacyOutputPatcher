@@ -80,10 +80,10 @@ namespace ShaderConversion.Unity
                 "Vertex camera inputs require complete original non-object-instanced SPI player cohorts.");
             foreach (var variant in vertices.Concat(pixels))
             {
-                var parsed = Invoke("Unity2021OriginalSourceLayout", "Read", variant.Parameters, variant.Common, names,
-                    variant.OriginalSource.Plan.Stage, variant.OriginalSource.Plan.Stereo);
-                var expected = (Original2021StagePlan)Member(parsed, "Plan");
                 var actual = variant.OriginalSource.Plan;
+                var expected = ReadPinnedMetadata((variant, names, actual), static input =>
+                    Unity2021OriginalSourceLayout.Read(input.variant.Parameters, input.variant.Common, input.names,
+                        input.actual.Stage, input.actual.Stereo)).Plan;
                 Require(actual.Stage == expected.Stage && actual.Stereo == expected.Stereo && actual.StereoBuffer == expected.StereoBuffer
                     && actual.BaseBuffer == expected.BaseBuffer && actual.StructuredBufferRegister == expected.StructuredBufferRegister
                     && actual.StructuredBufferByteStride == expected.StructuredBufferByteStride

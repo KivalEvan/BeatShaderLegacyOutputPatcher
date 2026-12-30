@@ -588,7 +588,6 @@ namespace ShaderConversion.Unity
                         continue;
                     }
                     var use = uses[slot] = plan.Materials[original];
-                    RequiresCameraDepth |= use.RequiresCameraDepth;
                     if (textureOnlyReflection == null && use.Shader?.PreparedShader.TextureOnlyReflection is ShaderRuntimeRequirement reflection)
                         textureOnlyReflection = LegacyNativePerDrawServices.PrepareTextureOnlyReflection(MeshCopy, view.Camera, reflection);
                     int alias = plan.Mixed == null ? -1 : Array.IndexOf(source.Materials, original, 0, slot);
@@ -628,7 +627,12 @@ namespace ShaderConversion.Unity
                     copies[slot].renderQueue = original.renderQueue;
                     copies[slot].SetShaderPassEnabled(PreparedRetainedStockCameraShader.ColorPassTag,
                         original.GetShaderPassEnabled(use.Shader.PreparedShader.SourceLightMode));
-                    copies[slot].SetShaderPassEnabled(copies[slot].GetPassName(0), original.GetShaderPassEnabled(original.GetPassName(0)));
+                    copies[slot].SetShaderPassEnabled(copies[slot].GetPassName(0), original.GetShaderPassEnabled(original.GetPassName(use.Shader.SourceColorPass)));
+                    if (use.RequiresCameraImage && copies[slot].GetShaderPassEnabled(PreparedRetainedStockCameraShader.ColorPassTag))
+                    {
+                        RequiresCameraDepth |= use.RequiresCameraDepth;
+                        RequiresOpaqueSceneColor |= use.Shader.PreparedShader.RequiresOpaqueSceneColor;
+                    }
                     if (use.Shader.PreparedShader.RequiresCompatibilityKeyword) copies[slot].EnableKeyword(SupportContract.Keyword);
                     if (use.Shader.PreparedShader.RequiresStereoSelector) copies[slot].EnableKeyword(NativeAuthoredSoleCameraProof.StereoKeyword);
                     if (use.Shader.PreparedShader.StereoSelection != null)
@@ -657,7 +661,7 @@ namespace ShaderConversion.Unity
                         foreach (var keyword in use.Shader.PrivateShader.keywordSpace.keywords)
                             if (copies[slot].IsKeywordEnabled(keyword.name)) privateProbe.EnableKeyword(keyword.name);
                             else privateProbe.DisableKeyword(keyword.name);
-                        if (originalProbe.passCount != (structuralPrimary == null ? 2 : 1) || privateProbe.passCount != 1
+                        if (originalProbe.passCount != use.Shader.SourceColorPassScopeCount || privateProbe.passCount != 1
                             || originalProbe.GetTag(authored.TagName, false, "") != authored.TagValue
                             || privateProbe.GetTag(authored.TagName, false, "") != authored.TagValue)
                             throw new NotSupportedException("The independent source/private native probes do not select the authenticated retained primary.");
@@ -688,7 +692,7 @@ namespace ShaderConversion.Unity
                 ValidateOpaqueInputs = validationPolicy == PreparedShaderValidationPolicy.ContinuousDiagnostics
                     || currentSlots.Count != 0
                     || source.MeshProducer != null || plan.Mixed != null || plan.Animation != null;
-                ValidateTransparentInputs = ValidateOpaqueInputs || captureBindings.Count != 0 || RequiresCameraDepth;
+                ValidateTransparentInputs = ValidateOpaqueInputs || captureBindings.Count != 0 || RequiresCameraDepth || RequiresOpaqueSceneColor;
                 if (ValidateTransparentInputs) transformLease.RequireDuringInputs();
                 Validate();
                 foreach (var selection in stereoSelections) selection?.ApproveRetainedStockStereo(validationPolicy);
@@ -720,7 +724,10 @@ namespace ShaderConversion.Unity
         internal IReadOnlyList<RetainedStockCurrentSlot> CurrentSlots => currentSlots;
         internal IEnumerable<RuntimeBufferPlan> Plans => uses.Where(use => use != null && use.Current == null).SelectMany(use => use.Shader.PreparedShader.CameraBufferPlans);
         internal IReadOnlyList<PreviewMonoBindings> CaptureBindings => captureBindings;
-        internal readonly bool RequiresCameraDepth, ValidateOpaqueInputs, ValidateTransparentInputs;
+        private readonly bool RequiresOpaqueSceneColor, RequiresCameraDepth;
+        internal readonly bool ValidateOpaqueInputs, ValidateTransparentInputs;
+        internal bool SamplesOpaqueSceneColor => RequiresOpaqueSceneColor && frameEnabled && frameActive && !Source.AuthoredForceOff;
+        internal bool SamplesCameraDepth => RequiresCameraDepth && frameEnabled && frameActive && !Source.AuthoredForceOff;
         internal bool HasOpaque => copies.Any(copy => copy && copy.renderQueue <= RenderQueueRange.opaque.upperBound);
         internal bool HasTransparent => copies.Any(copy => copy && copy.renderQueue > RenderQueueRange.opaque.upperBound);
         internal int MaterialCount => copies.Count(copy => copy);
@@ -858,7 +865,7 @@ namespace ShaderConversion.Unity
                 {
                     currentPublications[slot].RequireLive(); continue;
                 }
-                if (use.RequiresCameraDepth && (!copies[slot] || copies[slot].renderQueue != use.DepthQueue))
+                if (use.RequiresCameraImage && (!copies[slot] || copies[slot].renderQueue != use.CameraImageQueue))
                     throw new NotSupportedException("The depth submission copy changed its admitted transparent queue.");
                 if (use.CaptureOwner != null)
                     captureSlots[slot].ValidateRetainedCaptureLive();
@@ -896,7 +903,7 @@ namespace ShaderConversion.Unity
         internal bool HasStereoSelection(bool transparent)
         {
             for (int slot = 0; slot < stereoSelections.Length; slot++)
-                if (stereoSelections[slot] != null
+                if ((stereoSelections[slot] != null || uses[slot]?.Shader?.PreparedShader.NativeScene == true)
                     && (copies[slot].renderQueue > RenderQueueRange.opaque.upperBound) == transparent) return true;
             return false;
         }

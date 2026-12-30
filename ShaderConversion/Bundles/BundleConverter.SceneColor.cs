@@ -113,8 +113,14 @@ namespace ShaderConversion
                 if (records.TryGetValue(id, out var c)) c.Referenced = true;
             }
 
-            internal void Read(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member, CancellationToken token)
+            internal void Read(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member, CancellationToken token,
+                IReadOnlyDictionary<long, AssetTypeValueField> originals = null)
             {
+                // Standalone conversion can already have staged replacements. Always
+                // qualify aliases and UsePass siblings against the same source trees.
+                AssetTypeValueField Source(long id) => originals != null ? originals[id]
+                    : manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+
                 if (AdditionalForeground != null && (assets.file.GetAssetsOfType(AssetClassID.Camera).Count != 0 ||
                     assets.file.GetAssetsOfType(AssetClassID.ReflectionProbe).Count != 0 ||
                     assets.file.GetAssetsOfType(AssetClassID.SortingGroup).Count != 0))
@@ -127,7 +133,7 @@ namespace ShaderConversion
                 foreach (var info in assets.file.GetAssetsOfType(AssetClassID.Shader))
                 {
                     token.ThrowIfCancellationRequested();
-                    var shader = manager.GetBaseField(assets, info);
+                    var shader = originals != null ? originals[info.PathId] : manager.GetBaseField(assets, info);
                     Require(ShaderSerializationSchema.TryRead(shader, out var schema), "Unrecognized serialized shader");
                     if (schema.IsPlayer) packedShaders.Add(info.PathId);
                     var form = Field(shader, "m_ParsedForm");
@@ -197,7 +203,7 @@ namespace ShaderConversion
                                 if (passes[i] == pass || Number(passes[i], "m_Type") == 0) continue;
                                 Require(schema.IsPlayer && Number(passes[i], "m_Type") == 1,
                                     "Capture includes an unsupported pass dependency");
-                                RequireLocalPass(passes[i], info.PathId, shader, manager, assets, member);
+                                RequireLocalPass(passes[i], info.PathId, shader, member, Source);
                             }
                             string binding = Text(pass, "m_TextureName");
                             records.Add(info.PathId, new Capture
@@ -227,7 +233,7 @@ namespace ShaderConversion
                     if (eligible || originalMono || requested != StereoProgramRepairs.None || forwardPair)
                         eyeCandidates.Add(info.PathId, (shader, originalMono, requested, forwardPair));
                     // A trailing reference is disjoint from capture owners and ordinary eye repairs.
-                    // BlitOwners will exclude any shader whose pass numbers are used explicitly.
+                    // ReadSceneOwners will exclude any shader whose pass numbers are used explicitly.
                     if (externals != null && !eligible && !originalMono && !records.ContainsKey(info.PathId) &&
                         TryOmitMissingAuxiliaryShadow(shader, ShadowProfile, externals))
                         shadowCandidates.Add(info.PathId, shader);
@@ -240,7 +246,7 @@ namespace ShaderConversion
                     foreach (long id in packedShaders)
                     {
                         token.ThrowIfCancellationRequested();
-                        var tree = records.TryGetValue(id, out var capture) ? capture.Shader : manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+                        var tree = records.TryGetValue(id, out var capture) ? capture.Shader : Source(id);
                         var packed = PackedSceneColorProof.Inspect(tree, aliases, capture?.Binding, token);
                         if (capture != null && !packed.Reads.Any(r => r.Binding == capture.Binding && r.Spi && r.Verified))
                             Directional?.Exclude(id);
@@ -270,7 +276,7 @@ namespace ShaderConversion
                         if (!records.TryGetValue(other, out var reader))
                         {
                             token.ThrowIfCancellationRequested();
-                            var shader = manager.GetBaseField(assets, assets.file.GetAssetInfo(other));
+                            var shader = Source(other);
                             var schema = ShaderSerializationSchema.Read(shader);
                             var subs = Items(Field(shader, "m_ParsedForm"), "m_SubShaders");
                             Require(!c.Unnamed && schema.HasLocalKeywordArrays && !schema.IsPlayer && subs.Count == 1 &&
@@ -330,7 +336,7 @@ namespace ShaderConversion
                         token.ThrowIfCancellationRequested();
                         try
                         {
-                            var shader = manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+                            var shader = Source(id);
                             var names = PackedSceneColorProof.Inspect(shader, aliases, null, token);
                             if (names.Reads.Count != 0 || names.OtherNames.Count != 0) return true;
                         }
@@ -355,7 +361,7 @@ namespace ShaderConversion
             }
 
             private static void RequireLocalPass(AssetTypeValueField pass, long ownerId, AssetTypeValueField owner,
-                AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member)
+                MemberSnapshot member, Func<long, AssetTypeValueField> source)
             {
                 Unity2021OriginalSourceRule.RequireUsePass(pass);
                 string target = Text(pass, "m_UseName");
@@ -367,7 +373,7 @@ namespace ShaderConversion
                     long id = Number(dep, "m_PathID");
                     if (Number(dep, "m_FileID") != 0 || id == 0 || id == ownerId ||
                         !member.Objects.TryGetValue(id, out var obj) || obj.Type != (int)AssetClassID.Shader) continue;
-                    var shader = manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+                    var shader = source(id);
                     var form = Field(shader, "m_ParsedForm");
                     if (Text(form, "m_Name") != shaderName) continue;
                     var subs = Items(form, "m_SubShaders");
@@ -543,6 +549,40 @@ namespace ShaderConversion
                 }
             }
 
+            private void PrepareCaptureReader(Capture c, string version)
+            {
+                // An omitted unread capture exposes an ordinary repair candidate on the
+                // next load. Apply the same opted-in repair while the capture is still indexed.
+                List<byte[]> pending = null;
+                if (c.ProjectedPrograms == null && repairStaticEyes && !c.Schema.IsPlayer && (!c.Reader
+                    || c.Passes.Children.Any(pass => SceneColorTextureArray.HasLegacySelector(pass, c.Binding)))
+                    && MarkerlessStaticSpiRepair.TryPrepare(c.Shader, version, sharedViewport, c.Reader,
+                        out var repaired, out pending, out _))
+                {
+                    c.Shader = repaired;
+                    c.Passes = ShaderFields.Array(Field(Items(Field(repaired, "m_ParsedForm"), "m_SubShaders").Single(), "m_Passes"));
+                    c.RepairedEyes = true;
+                }
+                // The caller guarantees a closed set of consumers. Unread names may be dropped
+                // only when no other local shader samples a capture from this producer.
+                if (!c.Reader)
+                {
+                    foreach (var other in records.Values)
+                        Require(!c.Enabled || other.Binding != c.Binding || !other.Reader || other.Unnamed,
+                            "An independent producer owns the first capture");
+                    return;
+                }
+                Require(c.Enabled, "Capture needs a different producer");
+                // The host publishes and retires this name. It must never replace
+                // an existing camera input, even when that input's reader is off.
+                if (ReservedCaptureBinding(c.Binding))
+                    throw new UnsupportedShaderException($"Scene color cannot publish reserved binding [{c.Binding}]");
+                if (c.Index == -1)
+                    Require(records.Values.Any(owner => owner.Index >= 0 && !owner.Unnamed &&
+                        owner.Enabled && owner.Reader && owner.Binding == c.Binding), "Missing independent capture producer");
+                if (!c.Schema.IsPlayer && c.ProjectedPrograms == null) VerifyReads(c, version, pending);
+            }
+
             internal void Apply(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member, StereoBlitResult result,
                 bool deferOpaqueReaders, CancellationToken token)
             {
@@ -561,36 +601,8 @@ namespace ShaderConversion
                             c.Passes.Children.Take(c.Index).All(p => Number(p, "m_Type") == 1), "Active interleaved capture");
                         interleaved = true;
                     }
-                    // An omitted unread capture exposes an ordinary repair candidate on the
-                    // next load. Apply the same opted-in repair while the capture is still indexed.
-                    List<byte[]> pending = null;
-                    if (c.ProjectedPrograms == null && repairStaticEyes && !c.Schema.IsPlayer && (!c.Reader
-                        || c.Passes.Children.Any(pass => SceneColorTextureArray.HasLegacySelector(pass, c.Binding)))
-                        && MarkerlessStaticSpiRepair.TryPrepare(c.Shader, member.UnityVersion, sharedViewport, c.Reader,
-                            out var repaired, out pending, out _))
-                    {
-                        c.Shader = repaired;
-                        c.Passes = ShaderFields.Array(Field(Items(Field(repaired, "m_ParsedForm"), "m_SubShaders").Single(), "m_Passes"));
-                        c.RepairedEyes = true;
-                    }
-                    // The caller guarantees a closed set of consumers. Unread names may be dropped
-                    // only when no other local shader samples a capture from this producer.
-                    if (!c.Reader)
-                    {
-                        foreach (var other in records.Values)
-                            Require(!c.Enabled || other.Binding != c.Binding || !other.Reader || other.Unnamed,
-                                "An independent producer owns the first capture");
-                        continue;
-                    }
-                    Require(c.Enabled, "Capture needs a different producer");
-                    // The host publishes and retires this name. It must never replace
-                    // an existing camera input, even when that input's reader is off.
-                    if (ReservedCaptureBinding(c.Binding))
-                        throw new UnsupportedShaderException($"Scene color cannot publish reserved binding [{c.Binding}]");
-                    if (c.Index == -1)
-                        Require(records.Values.Any(owner => owner.Index >= 0 && !owner.Unnamed &&
-                            owner.Enabled && owner.Reader && owner.Binding == c.Binding), "Missing independent capture producer");
-                    if (!c.Schema.IsPlayer && c.ProjectedPrograms == null) VerifyReads(c, member.UnityVersion, pending);
+                    PrepareCaptureReader(c, member.UnityVersion);
+                    if (!c.Reader) continue;
                     names.Add(c.Binding);
                     if (c.TexelSize) sizes.Add(c.Binding + "_TexelSize");
                 }
@@ -632,9 +644,7 @@ namespace ShaderConversion
                                 // PackedSceneColorProof already verified the source SPI reads.
                                 // This composition changes only the draw's LightMode.
                                 if (!c.Reader || c.Schema.IsPlayer) return;
-                                VerifyReads(new Capture { Shader = shader, Passes = PassArray(shader), Schema = c.Schema,
-                                    Binding = c.Binding, Index = c.Index, Instanced = c.Instanced, TexelSize = c.TexelSize },
-                                    member.UnityVersion, null, blend);
+                                VerifyComposedReader(c, shader, member.UnityVersion, blend);
                                 if (blend != null)
                                 {
                                     result.SpriteBlendControls = blend.Controls(manager, assets, token);
@@ -642,8 +652,6 @@ namespace ShaderConversion
                                 }
                             }
 
-                            AssetTypeValueField PassArray(AssetTypeValueField tree)
-                                => ShaderFields.Array(Field(Items(Field(tree, "m_ParsedForm"), "m_SubShaders").Single(), "m_Passes"));
                         }
                         var remaining = new List<AssetTypeValueField>(c.Passes.Children);
                         remaining.RemoveAt(c.Index);
@@ -717,6 +725,14 @@ namespace ShaderConversion
                 result.OpaqueTexelSizeBindings = sizes.ToArray();
                 result.ApproximatedInterleavedCapture = interleaved;
             }
+
+            private static AssetTypeValueField PassArray(AssetTypeValueField tree)
+                => ShaderFields.Array(Field(Items(Field(tree, "m_ParsedForm"), "m_SubShaders").Single(), "m_Passes"));
+
+            private void VerifyComposedReader(Capture c, AssetTypeValueField shader, string version, SpriteBlendPlan blend)
+                => VerifyReads(new Capture { Shader = shader, Passes = PassArray(shader), Schema = c.Schema,
+                    Binding = c.Binding, Index = c.Index, Instanced = c.Instanced, TexelSize = c.TexelSize },
+                    version, null, blend);
 
             private static bool ReservedCaptureBinding(string name)
             {

@@ -56,6 +56,8 @@ namespace ShaderConversion.Unity
         public bool HasOpaque { get; private set; }
         public bool HasTransparent { get; private set; }
         public bool RequiresDepth { get; private set; }
+        private bool particleDepth;
+        public bool RequiresOpaqueSceneColor { get; private set; }
         public bool RequiresOpaqueTextureOnlyReflection { get; private set; }
         private PinnedStockCaptureReflectionProducer.Observation opaqueReflection;
         private bool opaqueStereoSelection, transparentStereoSelection, opaqueStructuralPrimary;
@@ -103,7 +105,7 @@ namespace ShaderConversion.Unity
 
         internal void Refresh(long generation, bool revalidateMixedRoots = true)
         {
-            Generation = generation; HasOpaque = false; HasTransparent = false; RequiresDepth = false;
+            Generation = generation; HasOpaque = false; HasTransparent = false; particleDepth = false;
             RequiresOpaqueTextureOnlyReflection = false;
             RequiresSceneLightSnapshot = false;
             opaqueStereoSelection = transparentStereoSelection = opaqueStructuralPrimary = false;
@@ -122,7 +124,7 @@ namespace ShaderConversion.Unity
                 foreach (var particle in pair.Key.ParticleTrails)
                 {
                     HasOpaque |= particle.HasOpaque; HasTransparent |= particle.HasTransparent; plans.AddRange(particle.Plans);
-                    RequiresDepth |= particle.RequiresDepth;
+                    particleDepth |= particle.RequiresDepth;
                     transparentStereoSelection |= particle.RequiresAuthoredTrailSpi;
                     int layer = 1 << particle.Renderer.gameObject.layer;
                     if (particle.HasOpaque) rootOpaqueLayers |= layer;
@@ -146,7 +148,6 @@ namespace ShaderConversion.Unity
                     opaqueInputs |= helper.ValidateOpaqueInputs;
                     transparentInputs |= helper.ValidateTransparentInputs;
                     HasOpaque |= helper.HasOpaque; HasTransparent |= helper.HasTransparent;
-                    RequiresDepth |= helper.RequiresCameraDepth;
                     RequiresOpaqueTextureOnlyReflection |= helper.RequiresTextureOnlyReflection;
                     opaqueStereoSelection |= helper.HasStereoSelection(false);
                     opaqueStructuralPrimary |= helper.HasOpaqueStructuralPrimary;
@@ -191,6 +192,7 @@ namespace ShaderConversion.Unity
                     }
             }
             ValidateDepthPriming();
+            RequiresDepth = particleDepth;
             Feature.RefreshPlans(plans);
         }
 
@@ -215,6 +217,8 @@ namespace ShaderConversion.Unity
         {
             if (IsHeld) return;
             IsInCameraScope = true; opaqueSubmitted = transparentSubmitted = false;
+            RequiresOpaqueSceneColor = false;
+            RequiresDepth = particleDepth;
             try
             {
                 RequireCamera();
@@ -269,6 +273,8 @@ namespace ShaderConversion.Unity
                     foreach (var helper in pair.Value)
                     {
                         helper.ValidateBeforeCull(); helper.ValidateStereoSelections(Camera); helper.SetVisible(true);
+                        if (!RequiresOpaqueSceneColor) RequiresOpaqueSceneColor = helper.SamplesOpaqueSceneColor;
+                        if (!RequiresDepth) RequiresDepth = helper.SamplesCameraDepth;
                         var slots = helper.CurrentSlots;
                         for (int index = 0; index < slots.Count; index++)
                             slots[index].BeforeCull(Camera, activeLights);

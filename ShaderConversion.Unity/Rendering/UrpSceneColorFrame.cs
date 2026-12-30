@@ -11,6 +11,8 @@ namespace ShaderConversion.Unity
     // material mutation or stock-pass partition is needed to borrow opaque color.
     internal sealed class UrpSceneColorFrame : ContextItem
     {
+        private static readonly int OpaqueTextureId = Shader.PropertyToID(BundleConverter.ScenePass.OpaqueTexture);
+
         private TextureHandle source, packed;
         private int frame = -1, cameraId, width, height, cameraWidth, cameraHeight;
         private bool stereo;
@@ -48,6 +50,27 @@ namespace ShaderConversion.Unity
             source = current; frame = Time.frameCount; cameraId = camera.camera.GetInstanceID();
             width = info.width; height = info.height; cameraWidth = color.width; cameraHeight = color.height; stereo = xr;
             return source;
+        }
+
+        internal TextureHandle ReadForRetainedStock(RenderGraph graph, UniversalCameraData camera, UniversalResourceData resources)
+        {
+            var texture = Read(graph, camera, resources);
+            var target = graph.GetTextureDesc(resources.activeColorTexture);
+            var info = graph.GetRenderTargetInfo(resources.activeColorTexture);
+            if (target.dimension != (stereo ? TextureDimension.Tex2DArray : TextureDimension.Tex2D)
+                || info.volumeDepth != (stereo ? 2 : 1) || info.width != cameraWidth || info.height != cameraHeight
+                || cameraWidth != camera.cameraTargetDescriptor.width || cameraHeight != camera.cameraTargetDescriptor.height)
+                throw new NotSupportedException("Retained stock opaque color requires the actual camera's full native color target and eye layout.");
+            if (stereo) UrpProjectedCameraDepth.ValidateEyeViewports(camera, cameraWidth, cameraHeight);
+            return texture;
+        }
+
+        internal void ValidatePublication(RenderGraph graph, UniversalResourceData resources)
+        {
+            // A feature can publish another texture without changing the camera
+            // resource. This draw samples URP's binding and must never replace it.
+            if (!source.Equals(resources.cameraOpaqueTexture) || !source.Equals(PublishedGraphTexture.Read(graph, OpaqueTextureId)))
+                throw new NotSupportedException("The camera's opaque texture does not own the published scene-color binding.");
         }
 
         internal void Validate(UniversalCameraData camera)

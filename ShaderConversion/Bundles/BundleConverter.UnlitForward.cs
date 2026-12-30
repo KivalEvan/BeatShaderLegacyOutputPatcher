@@ -130,8 +130,8 @@ namespace ShaderConversion
                 bool probes = false, instances = candidate.Instanced;
                 bool? directional = null;
                 var warmupKeys = candidate.PlayerWarmups == null ? null : new HashSet<string>(StringComparer.Ordinal);
-                var vertices = Stage("progVertex");
-                var pixels = Stage("progFragment");
+                var vertices = Stage("progVertex", out var monoVertices);
+                var pixels = Stage("progFragment", out var monoPixels);
                 Require(vertices.Count == pixels.Count && authored.Contains("") &&
                     vertices.Count == authored.Count * (probes ? 2 : 1) * (instances ? 2 : 1) &&
                     (candidate.PlayerKeywords == null || candidate.PlayerKeywords.IsSubsetOf(authored)),
@@ -143,16 +143,29 @@ namespace ShaderConversion
                 {
                     Require(pixels.TryGetValue(pair.Key, out var fragment), "Missing player unlit fragment");
                     var vertex = pair.Value;
+                    var textures = Prove(vertex, fragment, true);
+                    if (!StandaloneMeshes || source.Programs[vertex.ProgramIndex].Keywords.Contains("INSTANCING_ON")) continue;
+                    string key = string.Join(" ", source.Programs[vertex.ProgramIndex].Keywords.Where(k => k != StereoOnly[0])
+                        .OrderBy(k => k, StringComparer.Ordinal));
+                    Require(monoVertices.TryGetValue(key, out var monoVertex), "Missing static player MONO vertex");
+                    Require(monoPixels.TryGetValue(key, out var monoPixel), "Missing static player MONO fragment");
+                    Prove(monoVertex, monoPixel, false, textures);
+                }
+
+                IReadOnlyList<OriginalSpsSourceTexture> Prove(Unity2021PlayerVariant vertex, Unity2021PlayerVariant fragment,
+                    bool stereo, IReadOnlyList<OriginalSpsSourceTexture> paired = null)
+                {
                     var vs = source.Programs[vertex.ProgramIndex];
                     var ps = source.Programs[fragment.ProgramIndex];
                     Require((vs.ProgramType == 15 || vs.ProgramType == 16) && ps.ProgramType == vs.ProgramType + 2 &&
                         Number(vertex.Record, "m_ShaderRequirements") == Number(fragment.Record, "m_ShaderRequirements"),
                         "Player unlit models or requirements differ");
                     bool instanced = vs.Keywords.Contains("INSTANCING_ON");
-                    var v = Layout(vertex, 1, instanced);
-                    var p = Layout(fragment, 0, instanced);
-                    CheckLink(vs, v.Plan, ps, p.Plan);
-                    if (candidate.PackedCapture)
+                    var v = Layout(vertex, 1, instanced, stereo);
+                    var p = Layout(fragment, 0, instanced, stereo);
+                    if (stereo) CheckLink(vs, v.Plan, ps, p.Plan);
+                    else RequireStandaloneMonoLink(candidate, vs, v.Plan, ps, p.Plan, p.Textures, paired);
+                    if (stereo && candidate.PackedCapture)
                     {
                         bool color = false;
                         foreach (var texture in p.Textures)
@@ -173,12 +186,14 @@ namespace ShaderConversion
                             RequireProgram(proof.RejectionKind, "Player vertex lighting dependency: " + string.Join("; ", proof.Diagnostics));
                         Require(read, "Player unlit lighting bank has no confirmed read");
                     }
+                    return p.Textures;
                 }
 
-                Dictionary<string, Unity2021PlayerVariant> Stage(string stage)
+                Dictionary<string, Unity2021PlayerVariant> Stage(string stage, out Dictionary<string, Unity2021PlayerVariant> mono)
                 {
                     var common = Field(Field(pass, stage), "m_CommonParameters");
                     var result = new Dictionary<string, Unity2021PlayerVariant>(StringComparer.Ordinal);
+                    mono = StandaloneMeshes ? new Dictionary<string, Unity2021PlayerVariant>(StringComparer.Ordinal) : null;
                     List<Unity2021PlayerVariant> lightingVariants = null;
                     foreach (var variant in source.Variants)
                     {
@@ -196,18 +211,19 @@ namespace ShaderConversion
                         authored.Add(string.Join(" ", keys.Where(k => !IsSupportedEngineColorSelector(k)).OrderBy(k => k, StringComparer.Ordinal)));
                         probes |= keys.Contains("LIGHTPROBE_SH");
                         instances |= keys.Contains("INSTANCING_ON");
-                        if (!keys.Contains(StereoOnly[0])) continue;
+                        var rows = keys.Contains(StereoOnly[0]) ? result : mono;
+                        if (rows == null || rows == mono && keys.Contains("INSTANCING_ON")) continue;
                         if (keys.Contains("VERTEXLIGHT_ON") || keys.Contains("SHADOWS_SCREEN"))
                         {
-                            if (candidate.PackedCapture) (lightingVariants ??= new List<Unity2021PlayerVariant>()).Add(variant);
+                            if (candidate.PackedCapture || StandaloneMeshes) (lightingVariants ??= new List<Unity2021PlayerVariant>()).Add(variant);
                             continue;
                         }
                         if (warmupKeys != null && stage == "progVertex" &&
                             !keys.Contains("INSTANCING_ON") && !keys.Contains("LIGHTPROBE_SH"))
                             warmupKeys.Add(string.Join(" ", keys.Where(k => k != StereoOnly[0]).OrderBy(k => k, StringComparer.Ordinal)));
                         string keyName = string.Join(" ", keys.OrderBy(k => k, StringComparer.Ordinal));
-                        Require(!result.ContainsKey(keyName), "Duplicate player unlit selector");
-                        result.Add(keyName, variant);
+                        Require(!rows.ContainsKey(keyName), "Duplicate player unlit selector");
+                        rows.Add(keyName, variant);
                     }
                     // URP need not select the old lighting permutations. Prove that erasing
                     // only these two keywords preserves every affected authored selector.
@@ -217,7 +233,8 @@ namespace ShaderConversion
                             var stored = source.Programs[variant.ProgramIndex];
                             string key = string.Join(" ", stored.Keywords.Where(k => k != "VERTEXLIGHT_ON" && k != "SHADOWS_SCREEN")
                                 .OrderBy(k => k, StringComparer.Ordinal));
-                            Require(result.TryGetValue(key, out var plain) &&
+                            var rows = stored.Keywords.Contains(StereoOnly[0]) ? result : mono;
+                            Require(rows.TryGetValue(key, out var plain) &&
                                 stored.ProgramType == source.Programs[plain.ProgramIndex].ProgramType &&
                                 Number(variant.Record, "m_ShaderRequirements") == Number(plain.Record, "m_ShaderRequirements") &&
                                 stored.Dxbc.AsSpan().SequenceEqual(source.Programs[plain.ProgramIndex].Dxbc) &&
@@ -227,13 +244,13 @@ namespace ShaderConversion
                     return result;
                 }
 
-                Unity2021OriginalPipelineSourceLayout Layout(Unity2021PlayerVariant variant, int stage, bool instanced)
+                Unity2021OriginalPipelineSourceLayout Layout(Unity2021PlayerVariant variant, int stage, bool instanced, bool stereo)
                 {
                     var program = source.Programs[variant.ProgramIndex];
                     program.RequireMetadataModel();
                     // Use the strict declared-field masks, without a preserved raw buffer view.
                     var layout = Unity2021OriginalPipelineSourceLayout.Read(source.Parameters[variant.ParameterIndex],
-                        variant.CommonParameters, names, stage, true, null, allowMaterialArrays: instanced);
+                        variant.CommonParameters, names, stage, stereo, null, allowMaterialArrays: instanced);
                     Require((stage == 1 ? layout.Plan.BaseBuffer.HasValue == instanced : !layout.Plan.BaseBuffer.HasValue || instanced) &&
                         (!instanced || Field(pass, "m_HasInstancingVariant").AsBool), "Player instance ownership differs");
                     foreach (var bank in layout.Buffers)
@@ -261,6 +278,8 @@ namespace ShaderConversion
                         switch (bank.BindingName)
                         {
                             case "UnityStereoGlobals": case "UnityPerCamera": case "UnityPerDraw": break;
+                            case "UnityPerFrame" when !stereo && bank.Fields.All(f => f.BindingName != "unity_StereoEyeIndex"):
+                                break; // The player layout already qualified the original MONO matrices.
                             case Reflection when candidate.PackedCapture:
                                 Require(allowLighting && stage == 0 && bank.Fields.Count == 1 &&
                                     bank.Fields[0].StructureName == null && bank.Fields[0].BindingName == "unity_SpecCube0_HDR" &&
@@ -304,7 +323,7 @@ namespace ShaderConversion
                     {
                         if (candidate.PackedCapture && stage == 0 && !fields.ContainsKey(texture.BindingName))
                         {
-                            if (texture.UnityDimension == 5 && (texture.BindingName == candidate.CaptureBinding ||
+                            if (texture.UnityDimension == (stereo ? 5 : 2) && (texture.BindingName == candidate.CaptureBinding ||
                                 candidate.DepthCandidate && texture.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture)) continue;
                             if (texture.BindingName == "unity_SpecCube0" && layout.Buffers.Any(b => b.BindingName == Reflection))
                             {
@@ -341,6 +360,8 @@ namespace ShaderConversion
                         "Ambiguous fog-only global ownership");
                 int nativeEye = candidate.NativeBloom ? PrepareBloomName(candidate, indices, fields) : -1;
                 var names = Items(pass, "m_NameIndices");
+                var monoVertices = StandaloneMeshes ? IndexStandaloneStages(candidate, layout, name, "progVertex") : null;
+                var monoPixels = StandaloneMeshes ? IndexStandaloneStages(candidate, layout, name, "progFragment") : null;
                 if (HasName(names, "DIRECTIONAL"))
                 {
                     Pair(WithoutProbes);
@@ -382,6 +403,16 @@ namespace ShaderConversion
                     bool instanced = selector == Instanced || selector == InstancedProbes || selector == InstancedStereo;
                     var vs = Stage(vertex.Record, vertex.Program, 1, instanced);
                     var ps = Stage(pixel.Record, pixel.Program, 0, instanced);
+                    if (StandaloneMeshes && !instanced)
+                    {
+                        var monoVertex = MonoStage(monoVertices, vertex.Program, 1, 0);
+                        var monoPixel = MonoStage(monoPixels, pixel.Program, 0, (int)monoVertex.Program.ProgramType + 2);
+                        Require(Number(monoVertex.Record, "m_ShaderRequirements") == Number(monoPixel.Record, "m_ShaderRequirements"),
+                            "Unlit MONO pair requires different shader capabilities");
+                        RequireStandaloneMonoLink(candidate, monoVertex.Program, monoVertex.Layout.Plan, monoPixel.Program,
+                            monoPixel.Layout.Plan, monoPixel.Layout.Textures, ps.Textures, monoPixel.Layout.Samplers);
+                        RequireUnobservedLighting(monoVertex.Program, monoVertex.Layout, monoPixel.Program, selector);
+                    }
                     if (instanced && !candidate.PackedStereo)
                     {
                         RequireVertexInstances(vs, nativeVariants && selector == InstancedProbes);
@@ -408,18 +439,7 @@ namespace ShaderConversion
                     }
                     else corrected = CheckForwardLink(candidate, layout, name, vertex.Program, vs,
                         pixel.Record, pixel.Program, ps);
-                    if (vs.Buffers.Any(b => b.Layout.SourceBufferName == Lighting))
-                    {
-                        Require(selector == Selector, "Unlit vertex SH requires a probe variant");
-                        var bank = Buffer(vs, Lighting);
-                        QualifyLightingBank(bank, vertex.Program, vs, false, false, false, stage: 1);
-                        // Keep the original SH arithmetic only if this complete pair ignores its result.
-                        var proof = D3D11ProgramRetargeter.ValidateUnobservableVertexField(vertex.Program.Dxbc,
-                            new[] { pixel.Program.Dxbc }, bank.Register, FirstShRow * RowBytes, ShFields.Length * RowBytes, out bool read);
-                        if (proof.RejectionKind == ProgramRejectionKind.ResourceLimit)
-                            RequireProgram(proof.RejectionKind, string.Join("; ", proof.Diagnostics));
-                        Require(proof.Success && read, "Unlit vertex SH is not proven unobservable");
-                    }
+                    RequireUnobservedLighting(vertex.Program, vs, pixel.Program, selector);
                     bool lighting = PrepareAmbientFragment(pixel.Program, ps, ambient, selector == InstancedProbes, out bool hasVolume);
                     if (lighting)
                     {
@@ -459,6 +479,32 @@ namespace ShaderConversion
                     else if (candidate.NativeBloom)
                         Require(!vs.Buffers.Any(b => b.Layout.Members.Any(m => CurrentUrpForwardAdapterProof.IsBloomFogField(m.Parameter.Semantic))),
                             "Bloom coordinates without a matching source");
+                }
+
+                void RequireUnobservedLighting(UnityProgram vertex, OriginalSpiPipelineSourceLayout vs, UnityProgram pixel, string[] selector)
+                {
+                    if (!vs.Buffers.Any(b => b.Layout.SourceBufferName == Lighting)) return;
+                    Require(selector == Selector, "Unlit vertex SH requires a probe variant");
+                    var bank = Buffer(vs, Lighting);
+                    QualifyLightingBank(bank, vertex, vs, false, false, false, stage: 1);
+                    // Keep the original SH arithmetic only if this complete pair ignores its result.
+                    var proof = D3D11ProgramRetargeter.ValidateUnobservableVertexField(vertex.Dxbc,
+                        new[] { pixel.Dxbc }, bank.Register, FirstShRow * RowBytes, ShFields.Length * RowBytes, out bool read);
+                    if (proof.RejectionKind == ProgramRejectionKind.ResourceLimit)
+                        RequireProgram(proof.RejectionKind, string.Join("; ", proof.Diagnostics));
+                    Require(proof.Success && read, "Unlit vertex SH is not proven unobservable");
+                }
+
+                (AssetTypeValueField Record, UnityProgram Program, OriginalSpiPipelineSourceLayout Layout) MonoStage(
+                    Dictionary<string, AssetTypeValueField> rows, UnityProgram stereo, int stage, int model)
+                {
+                    string key = AuthoredKey(stereo.Keywords.Where(k => k != StereoOnly[0]).OrderBy(k => k, StringComparer.Ordinal),
+                        stereo.LocalKeywords.OrderBy(k => k, StringComparer.Ordinal));
+                    Require(rows.TryGetValue(key, out var record) && record != null, "Missing or ambiguous static MONO selector");
+                    var program = ReadProgram(candidate, layout, name, record, model);
+                    var source = OriginalSpiPipelineSourceLayout.Read(record, name, stage, false, false, false, program.Dxbc);
+                    ValidateUnlitStage(candidate, record, program, source, stage, false, name, fields, false, standaloneMono: true);
+                    return (record, program, source);
                 }
 
                 OriginalSpiPipelineSourceLayout Stage(AssetTypeValueField record, UnityProgram program, int stage, bool instanced)
@@ -529,8 +575,10 @@ namespace ShaderConversion
 
             private void ValidateUnlitStage(Candidate candidate, AssetTypeValueField record, UnityProgram program,
                 OriginalSpiPipelineSourceLayout source, int stage, bool instanced, Func<long, string> name,
-                Dictionary<string, AssetTypeValueField> fields, bool ambient, bool orderedMesh = false, bool stereoVertexLighting = false)
+                Dictionary<string, AssetTypeValueField> fields, bool ambient, bool orderedMesh = false, bool stereoVertexLighting = false,
+                bool standaloneMono = false)
             {
+                int sceneDimension = standaloneMono ? 2 : 5;
                 foreach (var group in Items(record, "m_ConstantBuffers"))
                 {
                     string bank = name(Number(group, "m_NameIndex"));
@@ -584,7 +632,7 @@ namespace ShaderConversion
                             break;
                         case "UnityPerCamera":
                         case "UnityPerFrame":
-                            if (bank == "UnityPerFrame" && allowEnvironment && !candidate.Schema.IsPlayer &&
+                            if (!standaloneMono && bank == "UnityPerFrame" && allowEnvironment && !candidate.Schema.IsPlayer &&
                                 candidate.Unlit && stage == 0 && program.Keywords.Contains("_GLOSSYREFLECTIONS_OFF") &&
                                 Items(group, "m_VectorParams").Any(m => name(Number(m, "m_NameIndex")) == IndirectColor))
                             {
@@ -601,7 +649,7 @@ namespace ShaderConversion
                                 DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(program.Dxbc, stage, color.Register,
                                     new[] { 0, 0, 0, 0, 7, 0 }, source.Plan.Textures);
                             }
-                            else NativeCameraGlobals.Readable(group, name, true, fields);
+                            else NativeCameraGlobals.Readable(group, name, !standaloneMono, fields);
                             break;
                         case "$Globals":
                             foreach (var field in Buffer(source, bank).Layout.Members)
@@ -609,7 +657,11 @@ namespace ShaderConversion
                                 if (stereoVertexLighting && stage == 1 && field.Parameter.Semantic == LightColor) continue;
                                 if (source.Structured != null && NativeParticleField(field.Parameter, fields)) continue;
                                 if (candidate.DepthCandidate && stage == 0 && field.Parameter.Semantic == OriginalSpiCaptureCameraAliasProof.DepthTexelSize &&
-                                    source.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == 5)) continue;
+                                    source.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == sceneDimension))
+                                {
+                                    if (standaloneMono) Vector(Buffer(source, bank), field.Parameter.Semantic);
+                                    continue;
+                                }
                                 if ((candidate.NativeBloom || candidate.NativeFog) && IsNativeBloomScalar(field.Parameter, stage))
                                     candidate.FogField = true;
                                 else RequireUnlitField(candidate, field.Parameter, fields, source.Textures);
@@ -629,8 +681,8 @@ namespace ShaderConversion
                 }
                 foreach (var t in source.Textures)
                 {
-                    if (candidate.DepthCandidate && stage == 0 && t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == 5) continue;
-                    if (stage == 0 && (candidate.CaptureBinding != null && t.UnityDimension == 5 && t.BindingName == candidate.CaptureBinding ||
+                    if (candidate.DepthCandidate && stage == 0 && t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == sceneDimension) continue;
+                    if (stage == 0 && (candidate.CaptureBinding != null && t.UnityDimension == sceneDimension && t.BindingName == candidate.CaptureBinding ||
                         candidate.NativeBloom && t.BindingName == CurrentUrpForwardAdapterProof.BloomTextureName)) continue;
                     if (stage == 0 && nativeVariants && allowLighting && !fields.ContainsKey(t.BindingName) &&
                         (t.BindingName == ProbeTexture && t.UnityDimension == 3 ||

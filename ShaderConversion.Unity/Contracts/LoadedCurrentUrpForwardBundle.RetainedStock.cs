@@ -70,8 +70,10 @@ namespace ShaderConversion.Unity
         private OriginalAuthoredSubshaderSelectionData AuthoredPrimary
             => PreparedShader.RetainedRole?.AuthoredSelection ?? PreparedShader.NativeRole?.AuthoredPrimary
                 ?? PreparedShader.StaticMonoTrailRole?.Proof.AuthoredSelection ?? PreparedShader.StructuralPrimary;
-        private int SourceColorPassScopeCount => PreparedShader.NativeRole?.MaterialCamera?.Proof.SourceRoleSha256.Count
+        internal int SourceColorPassScopeCount => PreparedShader.NativeScene
+            ? PreparedShader.SceneSourcePass + 1 : PreparedShader.NativeRole?.MaterialCamera?.Proof.SourceRoleSha256.Count
             ?? (PreparedShader.RetainedRole != null || PreparedShader.StaticMonoTrailRole != null || PreparedShader.TextureOnlyReflection != null ? 2 : 1);
+        internal int SourceColorPass => PreparedShader.SceneSourcePass;
 
         /// <summary>Rechecks the exact loaded owner association and native pass metadata on the owning Unity thread.</summary>
         public void Validate()
@@ -87,17 +89,19 @@ namespace ShaderConversion.Unity
                     throw new NotSupportedException("Retained stock lost its exact original and prepared named-capture Shader getters or private sole pass.");
                 return;
             }
+            if (!OriginalShader || !PrivateShader || OriginalShader == PrivateShader || OriginalShader.subshaderCount < 1)
+                throw new NotSupportedException("Retained stock lost the native source or private Shader.");
             int sourcePasses = SourceColorPassScopeCount;
-            if (!OriginalShader || !PrivateShader || OriginalShader == PrivateShader
-                || !OriginalShader.isSupported || !PrivateShader.isSupported
+            if (sourcePasses < 1 || !OriginalShader.isSupported || !PrivateShader.isSupported
                 || PrivateShader.name != PreparedShader.PrivateShaderName || PrivateShader.subshaderCount != 1
                 || PrivateShader.GetPassCountInSubshader(0) != 1 || PrivateShader.passCount != 1
-                || OriginalShader.subshaderCount < 1 || OriginalShader.GetPassCountInSubshader(0) != sourcePasses
+                || OriginalShader.GetPassCountInSubshader(0) != sourcePasses
                 || OriginalShader.passCount != sourcePasses)
                 throw new NotSupportedException("Retained stock lost its exact supported original/private native color topology.");
             var modeTag = new ShaderTagId(PreparedShader.SourceLightModeTagName);
-            string sourceMode = OriginalShader.FindPassTagValue(0, 0, modeTag).name;
+            string sourceMode = OriginalShader.FindPassTagValue(0, SourceColorPass, modeTag).name;
             if (!string.Equals(sourceMode ?? "", PreparedShader.SourceLightMode, StringComparison.OrdinalIgnoreCase)
+                || PreparedShader.NativeScene && sourcePasses == 2 && !string.IsNullOrEmpty(OriginalShader.FindPassTagValue(0, 0, modeTag).name)
                 || PrivateShader.FindPassTagValue(0, 0, new ShaderTagId("LightMode")) != new ShaderTagId(LightMode))
                 throw new NotSupportedException("Retained stock lost the original role or exact private color tag.");
             if (PreparedShader.TextureOnlyReflection != null
@@ -119,8 +123,8 @@ namespace ShaderConversion.Unity
                     || (PreparedShader.RetainedRole != null || PreparedShader.StaticMonoTrailRole != null)
                         && !string.Equals(OriginalShader.FindPassTagValue(0, 1, modeTag).name, "ShadowCaster", StringComparison.OrdinalIgnoreCase))
                     throw new NotSupportedException("Retained stock lost its authenticated original primary/caster witness.");
-                OwnedShaderSelection.ValidateFallbacks(OriginalShader, primary, modeTag,
-                    requireColorOnly: PreparedShader.StructuralPrimary != null);
+                OwnedShaderSelection.ValidateFallbacks(OriginalShader, primary, modeTag, PreparedShader.StructuralPrimary != null
+                    ? OwnedShaderSelection.FallbackScope.RetainedForward : OwnedShaderSelection.FallbackScope.PrimaryTagOnly);
             }
             else if (Report.NativeUrpCamera != null)
             {
@@ -136,7 +140,8 @@ namespace ShaderConversion.Unity
                     || keyword.isOverridable != OriginalShader.keywordSpace.FindKeyword(keyword.name).isOverridable)
                 || originalKeywords.Any(keyword => !PrivateShader.keywordSpace.FindKeyword(keyword.name).isValid
                     && !IsProjectedOutKeyword(keyword.name))
-                || OriginalShader.keywordSpace.FindKeyword(SupportContract.Keyword).isValid != PreparedShader.RequiresCompatibilityKeyword
+                || OriginalShader.keywordSpace.FindKeyword(SupportContract.Keyword).isValid !=
+                    (PreparedShader.RequiresCompatibilityKeyword || PreparedShader.NativeScene && Report.RuntimeRequirements.Any(r => r.Kind == "MaterialKeyword"))
                 || PrivateShader.keywordSpace.FindKeyword(SupportContract.Keyword).isValid != PreparedShader.RequiresCompatibilityKeyword)
                 throw new NotSupportedException("Retained stock changed the native selector/override declaration domain.");
         }
@@ -148,6 +153,7 @@ namespace ShaderConversion.Unity
 
         internal bool IsProjectedOutKeyword(string name)
             => (PreparedShader.CasterOnlyKeywords.Contains(name, StringComparer.Ordinal)
+                || PreparedShader.NativeScene && name == SupportContract.Keyword
                 || Report.NativeUrpCamera != null && name == RetainedStockStereoSelection.Sps
                 || PreparedShader.IsOutsideRetainedCameraSelectorDomain(name))
             && OriginalShader.keywordSpace.FindKeyword(name).isValid
@@ -172,9 +178,9 @@ namespace ShaderConversion.Unity
                 || source.renderQueue != copy.renderQueue
                 || (PreparedShader.RequiresStaticCopy ? copy.enableInstancing : source.enableInstancing != copy.enableInstancing)
                 || source.doubleSidedGI != copy.doubleSidedGI || source.globalIlluminationFlags != copy.globalIlluminationFlags
-                || source.GetPassName(0) != copy.GetPassName(0)
+                || source.GetPassName(SourceColorPass) != copy.GetPassName(0)
                 || copy.GetShaderPassEnabled(LightMode) != source.GetShaderPassEnabled(PreparedShader.SourceLightMode)
-                || copy.GetShaderPassEnabled(copy.GetPassName(0)) != source.GetShaderPassEnabled(source.GetPassName(0))
+                || copy.GetShaderPassEnabled(copy.GetPassName(0)) != source.GetShaderPassEnabled(source.GetPassName(SourceColorPass))
                 || PreparedShader.RequiresCompatibilityKeyword && !copy.IsKeywordEnabled(SupportContract.Keyword)
                 || PreparedShader.RequiresStereoSelector && !copy.IsKeywordEnabled(NativeAuthoredSoleCameraProof.StereoKeyword))
                 throw new NotSupportedException("Retained stock copy lost its exact native source role, queue, capability or pass-enabled state.");
