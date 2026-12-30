@@ -33,6 +33,19 @@ Compare the two reported assembly digests with the selected libraries. Using `--
 
 A useful failure report includes the converter and host versions, input digest, serialized member, object PathID, selected variant and pass, first failing stage, diagnostic code and the smallest reproducible steps. Remove local paths and private inputs before sharing. Include source assets only when redistribution is permitted.
 
+## Isolate a rendering difference
+
+Use the [standalone Unity harness](StandaloneUnity/README.md) before changing a converter rule. Keep the original bundle, converted copy and conversion receipt together. A successful capture shows what one player drew under the recorded conditions.
+
+| Observation | Next check |
+| --- | --- |
+| The original fails in the matching BiRP player | Check external references, required components, active children, camera framing and the original project settings. An isolated host may be missing a dependency. |
+| The original works there and fails in Unity 6.3 BiRP | Compare the deserialized hierarchy, object references, font material, mesh layout and engine inputs before switching pipelines. |
+| Both BiRP players agree but URP differs | Compare the original and converted bytes in the same URP rig. Inspect material slots, queue overrides, available passes and actual draw inputs. |
+| The isolated object looks right but gameplay differs | Trace activation, material replacement, camera order, event state and the source texture at the affected draw. |
+
+Change one input at a time. Verify the proposed rule on a second independently authored example and an unaffected control. Keep a missing dependency, a reported approximation and a rendering failure separate in the results.
+
 ## Check a Vivify chart
 
 1. Check the converter pair and `Vivify.dll` loaded by the game. Use the [normal loader](../Integrations/Vivify/README.md#use-the-integration) with the exact map revision, characteristic and difficulty.

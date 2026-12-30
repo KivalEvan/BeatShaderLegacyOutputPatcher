@@ -5,7 +5,7 @@ using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.Universal;
 
-namespace Vivify.PostProcessing;
+namespace ShaderConversion.URP;
 
 // Enqueue once on the live game camera, before other AfterRenderingOpaques consumers.
 // The tagged passes must be additive, depth-read-only, and exclude custom cookies and shadows.
@@ -21,19 +21,17 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
     private static readonly ShaderTagId PointTag = new(StereoDirectionalLightingRequirement.PointPass);
     private static readonly ShaderTagId SpotTag = new(StereoDirectionalLightingRequirement.SpotPass);
 
-    private readonly bool _point, _spot, _projectedSpot;
+    internal int PointOwners, SpotOwners;
+    internal bool Projected;
     private readonly Draw[] _draws;
     private readonly WeakReference<PunctualPass> _self;
     private readonly Vector4[] _rows = new Vector4[RowCount];
     private GraphicsBuffer? _bank;
 
-    internal PunctualPass(bool point, bool spot, bool projectedSpot)
+    internal PunctualPass()
     {
-        _point = point;
-        _spot = spot;
-        _projectedSpot = projectedSpot;
         _self = new WeakReference<PunctualPass>(this);
-        int capacity = point || spot ? UniversalRenderPipeline.maxVisibleAdditionalLights : 0;
+        int capacity = UniversalRenderPipeline.maxVisibleAdditionalLights;
         _draws = new Draw[capacity];
         if (capacity > 0)
             _bank = new GraphicsBuffer(GraphicsBuffer.Target.Constant, RowCount, RowBytes);
@@ -64,6 +62,9 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
         if (_bank == null)
             return;
 
+        var state = frame.GetOrCreate<StereoSceneLighting.Publication>();
+        if (!state.Published || state.Punctual) return;
+        state.Punctual = true;
         var cameraData = frame.Get<UniversalCameraData>();
         var camera = cameraData.camera;
         var xr = cameraData.xr;
@@ -92,7 +93,9 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
             planes[index] = length > 0f ? new Vector4(normal.x, normal.y, normal.z, plane.distance) / length : default;
         }
 
-        int drawCount = SelectLights(lighting, rendering.cullResults, planes, camera.cullingMask, renderShadows);
+        int mask = camera.cullingMask & state.OpaqueLayers(cameraData.renderer);
+        if (mask == 0) return;
+        int drawCount = SelectLights(lighting, rendering.cullResults, planes, mask, renderShadows, state);
         if (drawCount == 0)
             return;
 
@@ -132,7 +135,7 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
     }
 
     private int SelectLights(UniversalLightData lighting, CullingResults culling, ReadOnlySpan<Vector4> planes,
-        int cameraMask, bool renderShadows)
+        int cameraMask, bool renderShadows, StereoSceneLighting.Publication requests)
     {
         var visible = lighting.visibleLights;
         uint definedRenderingLayers = lighting.supportsLightLayers
@@ -143,7 +146,7 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
         {
             var entry = visible[index];
             bool isSpot = entry.lightType == LightType.Spot;
-            if (isSpot ? !_spot : entry.lightType != LightType.Point || !_point)
+            if (isSpot ? !requests.Spots : entry.lightType != LightType.Point || !requests.Points)
                 continue;
 
             // Use the same world-space stereo cull planes as URP. A spot's range sphere
@@ -200,7 +203,7 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
             Matrix4x4 worldToLight = Matrix4x4.Rotate(Quaternion.Inverse(light.transform.rotation));
             Vector3 translation = worldToLight.MultiplyVector(-(Vector3)position);
             worldToLight.SetColumn(3, new Vector4(translation.x, translation.y, translation.z, 1f));
-            if (isSpot && _projectedSpot)
+            if (isSpot && Projected)
             {
                 // Keep XYZ in world units for radial attenuation. The original shader
                 // projects XY / W + 0.5 onto its stock texture, with a positive Z gate.
@@ -216,7 +219,7 @@ internal sealed class PunctualPass : ScriptableRenderPass, IDisposable
                 Position = position,
                 WorldToLight = worldToLight,
                 Attenuation = new Vector4(attenuation.x, attenuation.z, attenuation.w, 0f),
-                Color = LegacySceneInputs.LegacyLightColor(light, entry.finalColor),
+                Color = StereoSceneLighting.LegacyLightColor(light, entry.finalColor),
             };
         }
 

@@ -261,14 +261,19 @@ namespace ShaderConversion
                 UnlitPasses += 2;
             }
 
-            private static bool HasFixedMeshState(AssetTypeValueField state, int cull, bool additive = false, bool alpha = false, bool readOnlyDepth = false)
+            internal static bool HasFixedMeshState(AssetTypeValueField state, int cull, bool additive = false, bool alpha = false, bool readOnlyDepth = false)
             {
-                const int LessEqual = 4, AllChannels = 15, SrcAlpha = 5, OneMinusSrcAlpha = 10;
-                int source = alpha ? SrcAlpha : 1;
-                int destination = alpha ? OneMinusSrcAlpha : additive ? 1 : 0;
+                const int SrcAlpha = 5, OneMinusSrcAlpha = 10;
+                return HasFixedBlendState(state, cull, additive || readOnlyDepth ? 0 : 1,
+                    alpha ? SrcAlpha : 1, alpha ? OneMinusSrcAlpha : additive ? 1 : 0);
+            }
+
+            internal static bool HasFixedBlendState(AssetTypeValueField state, int cull, int writeDepth, int source, int destination)
+            {
+                const int LessEqual = 4, AllChannels = 15;
                 var blend = Field(state, "rtBlend0");
                 if (!Fixed(state, "culling", cull) || Field(state, "rtSeparateBlend").AsBool ||
-                    !Fixed(state, "alphaToMask", 0) || !Fixed(state, "zTest", LessEqual) || !Fixed(state, "zWrite", additive || readOnlyDepth ? 0 : 1) ||
+                    !Fixed(state, "alphaToMask", 0) || !Fixed(state, "zTest", LessEqual) || !Fixed(state, "zWrite", writeDepth) ||
                     !Fixed(state, "offsetFactor", 0) || !Fixed(state, "offsetUnits", 0) ||
                     !Fixed(blend, "colMask", AllChannels) || !Fixed(blend, "srcBlend", source) || !Fixed(blend, "destBlend", destination) ||
                     !Fixed(blend, "srcBlendAlpha", source) || !Fixed(blend, "destBlendAlpha", destination) ||

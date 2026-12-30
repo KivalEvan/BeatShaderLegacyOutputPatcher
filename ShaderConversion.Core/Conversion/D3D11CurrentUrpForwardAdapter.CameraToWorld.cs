@@ -10,6 +10,14 @@ namespace ShaderConversion.Core
         // The linked SPI proof has already established the 4 * physical-eye index.
         // In the URP view bank InvV starts at row 24. CameraToWorld is InvV with
         // the third column negated, preserving translation and the other axes.
+        internal static uint[] CameraForwardColumn(Instruction instruction, Operand op, uint[] words)
+        {
+            Require(op.Modifier == 0 && (words[0] & 0x80000000u) == 0
+                && (instruction.Opcode == Dp3 || instruction.Opcode == Mul || instruction.Opcode == Mad || instruction.Opcode == Add),
+                "Unsupported camera forward-axis use");
+            return Neg(words);
+        }
+
         internal static byte[] RelocatePairedCameraToWorld(byte[] program, int slot)
         {
             const int original = 56, target = 24;
@@ -45,10 +53,7 @@ namespace ShaderConversion.Core
                         words[row.WordOffset - op.Start] = row.Immediate - original + target;
                         if (row.Immediate == original + 2)
                         {
-                            Require(op.Modifier == 0 && (words[0] & 0x80000000u) == 0
-                                && (instruction.Opcode == Dp3 || instruction.Opcode == Mul || instruction.Opcode == Mad || instruction.Opcode == Add),
-                                "Unsupported camera forward-axis use");
-                            words = Neg(words);
+                            words = CameraForwardColumn(instruction, op, words);
                         }
                         ++reads;
                     }

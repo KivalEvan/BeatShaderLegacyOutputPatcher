@@ -41,7 +41,19 @@ namespace ShaderConversion.Core
             ReadableWordOffsets = Array.AsReadOnly(words.Select(w => w * 4).ToArray());
         }
         /// <summary>Original genuine UInt32 scalar-x SV_InstanceID register.</summary>
-        public int InputRegister => 4;
+        public int InputRegister { get; } = 4;
+
+        // Transform-only particle draws need no packed color or animation frame.
+        // The input is derived from the original signature and checked again in the
+        // actual instructions, including the base addition and unused output.
+        internal bool TransformOnly { get; }
+        internal OriginalProceduralParticleInstancingPlan(int baseRegister, int input, bool transfer, bool paired)
+            : this(baseRegister, false, false, paired, false, transfer)
+        {
+            TransformOnly = true;
+            InputRegister = input;
+            ReadableWordOffsets = Array.AsReadOnly(Enumerable.Range(0, 12).Select(w => w * 4).ToArray());
+        }
         /// <summary>Original structured vertex SRV t0. This is not a texture or constant-buffer slot.</summary>
         public int ResourceRegister => 0;
         /// <summary>Original structured record stride in bytes.</summary>

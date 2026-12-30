@@ -139,11 +139,20 @@
  using Heck;
  using Heck.Animation;
  using Heck.Animation.Transform;
-@@ -159,7 +158,12 @@
+@@ -94,6 +93,7 @@
+ 
+             GameObject gameObject = Object.Instantiate(prefab);
+             gameObject.SetActive(false);
++            _assetBundleManager.LegacyInputs?.PrepareLayeredLighting(gameObject);
+             _loadedPrefabs.Add(data, gameObject);
+         }
+ 
+@@ -159,7 +159,13 @@
  
      private void DestroyAllPrefabs()
      {
 -        _loadedPrefabs.Values.Do(Object.Destroy);
++        _assetBundleManager.LegacyInputs?.ReleaseLayeredLighting();
 +        foreach (GameObject prefab in _loadedPrefabs.Values)
 +        {
 +            AssetBundleManager.DetachPrefabCameraTargets(prefab);
@@ -358,7 +367,7 @@
 +            if (asset is Material material)
 +            {
 +                Packed?.Configure(name, material);
-+                LegacyInputs?.RegisterDepthReader(name, material);
++                LegacyInputs?.RegisterFullscreenMaterial(name, material);
 +            }
              _assets.Add(name, asset);
          }
@@ -510,15 +519,26 @@
  
      private SiraLog _log = null!;
      private IInstantiator _instantiator = null!;
-@@ -61,59 +56,62 @@
+@@ -34,6 +29,8 @@
+ 
+     internal Dictionary<PostProcessingOrder, List<MaterialData>> Effects { get; set; } = new();
+ 
++    internal bool RequestsPackedDepthNormals { get; set; }
++
+     internal void PrewarmCameras(int count)
+     {
+         count -= _disabledCullingCameraControllers.Count + _cullingCameraControllers.Count;
+@@ -61,60 +58,68 @@
          CreateDeclaredTextures(descriptor, eye);
      }
  
 -    internal bool TryPrepareEffects(PostProcessingOrder order, out int tempCount)
-+    internal bool TryPrepareEffects(PostProcessingOrder order, out int tempCount, out bool hasPacked)
++    internal bool TryPrepareEffects(PostProcessingOrder order, LegacySceneInputs? normalsInputs,
++        out int tempCount, out bool hasPacked, out bool readsPackedDepthNormals)
      {
          tempCount = 0;
 +        hasPacked = false;
++        readsPackedDepthNormals = false;
          if (!Effects.TryGetValue(order, out List<MaterialData>? materials) || materials.Count == 0)
          {
              return false;
@@ -532,20 +552,15 @@
 +            if (material.Frame.HasValue && material.Frame != frame)
              {
                  materials.RemoveAt(i);
--            }
++                continue;
+             }
 -        }
--
+ 
 -        if (materials.Count == 0)
 -        {
 -            return false;
--        }
--
--        tempCount = materials.Count + 1;
--        return true;
-+                continue;
-+            }
-+
-+            if (material.Source == CAMERA_TARGET && material.Material != null)
++            var drawMaterial = material.Material;
++            if (material.Source == CAMERA_TARGET && drawMaterial != null)
 +            {
 +                foreach (string target in material.Targets)
 +                {
@@ -553,18 +568,24 @@
 +                    {
 +                        tempCount++;
 +                        hasPacked |= material.Packed != null;
++                        if (!readsPackedDepthNormals && normalsInputs != null)
++                            readsPackedDepthNormals = normalsInputs.ReadsPackedDepthNormals(drawMaterial, material.Pass);
 +                    }
 +                }
 +            }
-+        }
-+
+         }
+ 
+-        tempCount = materials.Count + 1;
+-        return true;
 +        return materials.Count != 0;
      }
  
      internal void ApplyGlobalTextures(CommandBuffer cmd, Camera.MonoOrStereoscopicEye eye)
      {
 -        foreach (SecondaryCameraController secondaryCameraController in _cullingCameraControllers.Values)
--        {
++        int frame = Time.frameCount;
++        foreach (SecondaryCameraController controller in _cullingCameraControllers.Values)
+         {
 -            if (secondaryCameraController.Key != null &&
 -                secondaryCameraController.RenderTextures.TryGetValue(eye, out RenderTexture? colorTexture) &&
 -                colorTexture != null)
@@ -582,19 +603,13 @@
 -                    secondaryCameraController.DepthKey.Value,
 -                    new RenderTargetIdentifier(depthTexture));
 -            }
--        }
--
--        foreach (RenderTextureHolder value in _declaredTextures.Values)
--        {
--            if (value.Textures.TryGetValue(eye, out RenderTexture? texture) && texture != null)
-+        int frame = Time.frameCount;
-+        foreach (SecondaryCameraController controller in _cullingCameraControllers.Values)
-+        {
 +            controller.ApplyCaptureGlobals(cmd, eye, frame);
-+        }
-+
+         }
+ 
+-        foreach (RenderTextureHolder value in _declaredTextures.Values)
 +        foreach (KeyValuePair<string, DeclaredTexture> pair in _declaredTextures)
-+        {
+         {
+-            if (value.Textures.TryGetValue(eye, out RenderTexture? texture) && texture != null)
 +            DeclaredTexture value = pair.Value;
 +            if (DeclaredTextureDatas.TryGetValue(pair.Key, out CreateScreenTextureData? active) &&
 +                ReferenceEquals(value.Data, active) &&
@@ -602,25 +617,28 @@
 +                data.Color.LiveTexture is { } texture)
              {
                  cmd.SetGlobalTexture(value.Data.PropertyId, new RenderTargetIdentifier(texture));
-+            }
+             }
 +            else
 +            {
 +                value.ClearGlobals();
-             }
++            }
          }
      }
-@@ -125,7 +123,9 @@
+ 
+@@ -125,7 +130,11 @@
          TextureHandle[] tempHandles,
          RenderTextureDescriptor mainDescriptor,
          bool xrArray,
 -        Camera.MonoOrStereoscopicEye eye)
 +        Camera.MonoOrStereoscopicEye eye,
 +        int tempCount,
-+        bool fullEye)
++        bool fullEye,
++        LegacySceneInputs? inputs,
++        Texture? packedDepthNormals)
      {
          if (!Effects.TryGetValue(order, out List<MaterialData>? materials) || materials.Count == 0)
          {
-@@ -136,6 +136,7 @@
+@@ -136,6 +145,7 @@
          Texture currentTexture = colorHandle;
          bool currentIsCamera = true;
          int tempIndex = 0;
@@ -628,7 +646,7 @@
  
          for (int i = materials.Count - 1; i >= 0; i--)
          {
-@@ -153,23 +154,42 @@
+@@ -153,23 +163,44 @@
                              continue;
                          }
  
@@ -641,6 +659,8 @@
  
                          RenderTargetIdentifier temp = tempHandles[tempIndex++];
 -                        Blit(currentTexture, current, temp, material, materialData.Pass);
++                        var normals = packedDepthNormals != null &&
++                            inputs?.ReadsPackedDepthNormals(material, materialData.Pass) == true ? packedDepthNormals : null;
 +                        if (materialData.Packed is { } packed && xrArray)
 +                        {
 +                            if (!fullEye || !packed.Configured || material.enableInstancing ||
@@ -659,11 +679,11 @@
 +                                    continue;
 +                                previous = ready;
 +                            }
-+                            VivifyBlit.DrawMaterial(cmd, currentTexture, temp, material, materialData.Pass, packed, previous);
++                            VivifyBlit.DrawMaterial(cmd, currentTexture, temp, material, materialData.Pass, packed, previous, normals);
 +                        }
 +                        else
 +                        {
-+                            Blit(currentTexture, current, temp, material, materialData.Pass);
++                            Blit(currentTexture, current, temp, material, materialData.Pass, normals);
 +                        }
                          current = temp;
                          currentTexture = tempHandles[tempIndex - 1];
@@ -678,7 +698,7 @@
                      {
                          Blit(
                              currentTexture,
-@@ -177,6 +197,7 @@
+@@ -177,6 +208,7 @@
                              new RenderTargetIdentifier(target),
                              material,
                              materialData.Pass);
@@ -686,7 +706,7 @@
                      }
                      else
                      {
-@@ -184,9 +205,10 @@
+@@ -184,9 +216,10 @@
                      }
                  }
              }
@@ -700,7 +720,7 @@
                  {
                      _log?.Warn($"[{gameObject.name}] Unable to find source [{materialData.Source}]");
                      continue;
-@@ -203,9 +225,7 @@
+@@ -203,9 +236,7 @@
                              material,
                              materialData.Pass);
                      }
@@ -711,7 +731,7 @@
                      {
                          if (sourceHolder == targetHolder)
                          {
-@@ -215,9 +235,15 @@
+@@ -215,9 +246,15 @@
                                  continue;
                              }
  
@@ -729,7 +749,7 @@
                              }
  
                              RenderTargetIdentifier tempId = new(temp);
-@@ -231,7 +257,8 @@
+@@ -231,7 +268,8 @@
                              continue;
                          }
  
@@ -739,7 +759,7 @@
                          {
                              Blit(
                                  source,
-@@ -251,8 +278,7 @@
+@@ -251,8 +289,7 @@
                           materialData.Source,
                           out SecondaryCameraController? secondaryCameraController))
              {
@@ -749,7 +769,7 @@
                  {
                      continue;
                  }
-@@ -268,11 +294,7 @@
+@@ -268,11 +305,7 @@
                              material,
                              materialData.Pass);
                      }
@@ -762,7 +782,20 @@
                      {
                          Blit(
                              source,
-@@ -337,111 +359,75 @@
+@@ -305,9 +338,10 @@
+             RenderTargetIdentifier blitSrc,
+             RenderTargetIdentifier blitDst,
+             Material? blitMat,
+-            int blitPass)
++            int blitPass,
++            Texture? normals = null)
+         {
+-            VivifyBlit.Blit(cmd, blitSource, blitSrc, blitDst, blitMat, blitPass, xrArray);
++            VivifyBlit.Blit(cmd, blitSource, blitSrc, blitDst, blitMat, blitPass, xrArray, normals);
+         }
+     }
+ 
+@@ -337,111 +371,75 @@
  
      private void SyncState()
      {
@@ -924,7 +957,7 @@
  
      // Cool method for copying serialized fields
      // if i was smart, i would've used this for chroma components
-@@ -463,65 +449,44 @@
+@@ -463,65 +461,44 @@
  
      private void CreateDeclaredTextures(RenderTextureDescriptor descriptor, Camera.MonoOrStereoscopicEye eye)
      {
@@ -1019,7 +1052,7 @@
              }
          }
      }
-@@ -539,30 +504,133 @@
+@@ -539,30 +516,133 @@
  
          SecondaryCameraController result =
              _instantiator.InstantiateComponent<SecondaryCameraController>(newObject, [this]);
@@ -1162,7 +1195,7 @@
  }
  
  internal readonly record struct MaterialData : IComparable<MaterialData>
-@@ -573,17 +641,25 @@
+@@ -573,18 +653,26 @@
          string? source,
          string[]? targets,
          int? pass,
@@ -1182,13 +1215,14 @@
      }
  
      internal int? Frame { get; }
-+
+ 
 +    internal float EndTime { get; }
 +
 +    internal PackedFullscreen.PackedDraw? Packed { get; }
- 
++
      internal Material? Material { get; }
  
+     internal int Pass { get; }
 --- a/Vivify/PostProcessing/SecondaryCameraController.cs
 +++ b/Vivify/PostProcessing/SecondaryCameraController.cs
 @@ -23,6 +23,7 @@
@@ -1558,7 +1592,9 @@
          if (camera.GetComponent<SecondaryCameraController>() != null)
          {
              renderer.EnqueuePass(_capturePass);
-@@ -62,13 +65,14 @@
+@@ -60,15 +63,16 @@
+         }
+ 
          CameraEffectApplier.Instance?.ApplyToCamera(camera);
 +        CameraEffectApplier.Instance?.LegacyInputs?.EnqueueBlitDepth(renderer, ref renderingData, postProcessingController);
  
@@ -1636,35 +1672,50 @@
          requiresIntermediateTexture = true;
      }
  
-@@ -162,7 +172,7 @@
+@@ -162,7 +172,15 @@
              return;
          }
  
 -        if (!controller.TryPrepareEffects(_order, out int tempCount))
-+        if (!controller.TryPrepareEffects(_order, out int tempCount, out bool hasPacked))
++        bool isXr = VivifyBlit.IsXrArray(cameraData);
++        // A graph can outlive the map that recorded it. Capture this camera's input owner.
++        var inputs = isXr ? CameraEffectApplier.Instance?.LegacyInputs : null;
++        var normalsInputs = inputs is { HasPackedDepthNormals: true } &&
++            controller.RequestsPackedDepthNormals && camera.cameraType == CameraType.Game &&
++            cameraData.renderType == CameraRenderType.Base && cameraData.resolveFinalTarget &&
++            cameraData.targetTexture == null && (camera.depthTextureMode & DepthTextureMode.DepthNormals) != 0
++            ? inputs : null;
++        if (!controller.TryPrepareEffects(_order, normalsInputs, out int tempCount, out bool hasPacked, out bool readsNormals))
          {
              return;
          }
-@@ -175,7 +185,7 @@
+@@ -174,8 +192,13 @@
+             return;
          }
  
++        bool fullEye = isXr && (hasPacked || readsNormals) && PackedFullscreen.FullEye(cameraData);
++        var normals = readsNormals && fullEye && !resources.isActiveTargetBackBuffer
++            ? normalsInputs!.RecordPackedDepthNormals(renderGraph, frameData, cameraData, resources.activeDepthTexture)
++            : default;
++        bool hasNormals = normals.IsValid();
          using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>(
 -                   $"Vivify {_order}",
 +                   _label,
                     out PassData passData))
          {
              builder.UseTexture(color, AccessFlags.ReadWrite);
-@@ -184,14 +194,26 @@
+@@ -184,14 +207,27 @@
              passData.Order = _order;
              passData.Color = color;
              passData.Descriptor = cameraData.cameraTargetDescriptor;
 -            passData.IsXr = VivifyBlit.IsXrArray;
-+            passData.IsXr = VivifyBlit.IsXrArray(cameraData);
-+            // A graph can outlive the map that recorded it. Capture the actual camera's
-+            // owner here and never fetch a different map's bank during execution.
-+            var views = passData.IsXr ? CameraEffectApplier.Instance?.LegacyInputs : null;
-+            passData.LegacyViews = views?.UsesViews == true ? views : null;
-+            views?.UseBlitDepth(builder, frameData);
++            passData.IsXr = isXr;
++            passData.LegacyInputs = inputs?.UsesViews == true || hasNormals ? inputs : null;
++            passData.Blend = _order == PostProcessingOrder.AfterMainEffect && tempCount == 1 &&
++                !resources.isActiveTargetBackBuffer && !hasNormals ? inputs?.Blend : null;
++            passData.PackedDepthNormals = normals;
++            if (hasNormals) builder.UseTexture(normals, AccessFlags.Read);
++            inputs?.UseBlitDepth(builder, frameData);
              passData.Eye = camera.stereoActiveEye;
 -            passData.CameraData = cameraData;
 -            passData.View0 = cameraData.GetViewMatrix(0);
@@ -1681,14 +1732,14 @@
 +                passData.Projection1 = cameraData.GetProjectionMatrix(1);
 +            }
 +            // Keep pooled capacity separate from the number of handles in this recording.
-+            passData.FullEye = hasPacked && passData.IsXr && PackedFullscreen.FullEye(cameraData);
++            passData.FullEye = fullEye;
 +            passData.TempCount = tempCount;
 +            if (passData.Temps.Length < tempCount)
 +                passData.Temps = new TextureHandle[tempCount];
              for (int i = 0; i < tempCount; i++)
              {
                  passData.Temps[i] = builder.CreateTransientTexture(color);
-@@ -204,30 +226,38 @@
+@@ -204,30 +240,45 @@
  
      private static void Execute(PassData data, UnsafeGraphContext context)
      {
@@ -1701,8 +1752,12 @@
 +        data.Controller = null!;
 +        var cameraData = data.CameraData;
 +        data.CameraData = null!;
-+        var inputs = data.LegacyViews;
-+        data.LegacyViews = null;
++        var inputs = data.LegacyInputs;
++        data.LegacyInputs = null;
++        var blend = data.Blend;
++        data.Blend = null;
++        var normals = data.PackedDepthNormals;
++        data.PackedDepthNormals = default;
 +        if (controller == null) return;
          CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
          if (data.IsXr)
@@ -1710,11 +1765,12 @@
              VivifyBlit.BeginFullscreenMatrices(cmd);
          }
  
-+        if (inputs?.UsesViews != true) inputs = null;
++        var views = inputs?.UsesViews == true ? inputs : null;
          try
          {
 -            data.Controller.ExecuteEffects(
-+            inputs?.BeginEffects(cmd, data.View0, data.Projection0, data.View1, data.Projection1);
++            views?.BeginEffects(cmd, data.View0, data.Projection0, data.View1, data.Projection1);
++            if (blend?.TryDraw(cmd, controller, cameraData, data.Color, data.Temps[0]) == true) return;
 +            controller.ExecuteEffects(
                  cmd,
                  data.Order,
@@ -1725,16 +1781,18 @@
 -                data.Eye);
 +                data.Eye,
 +                data.TempCount,
-+                data.FullEye);
++                data.FullEye,
++                inputs,
++                normals.IsValid() ? (Texture)normals : null);
          }
          finally
          {
 +            System.Array.Clear(data.Temps, 0, data.TempCount);
-+            inputs?.EndEffects(cmd);
++            views?.EndEffects(cmd);
              if (data.IsXr)
              {
                  VivifyBlit.RestoreMatrices(
-@@ -236,7 +266,7 @@
+@@ -236,7 +287,7 @@
                      data.Projection0,
                      data.View1,
                      data.Projection1,
@@ -1743,11 +1801,13 @@
              }
          }
      }
-@@ -245,8 +275,11 @@
+@@ -245,8 +296,13 @@
      {
          public PostProcessingController Controller = null!;
          public PostProcessingOrder Order;
-+        public LegacySceneInputs? LegacyViews;
++        public LegacySceneInputs? LegacyInputs;
++        public CameraBlend? Blend;
++        public TextureHandle PackedDepthNormals;
          public TextureHandle Color;
 -        public TextureHandle[] Temps = null!;
 +        public TextureHandle[] Temps = System.Array.Empty<TextureHandle>();
@@ -1756,7 +1816,7 @@
          public RenderTextureDescriptor Descriptor;
          public bool IsXr;
          public UniversalCameraData CameraData = null!;
-@@ -276,7 +309,7 @@
+@@ -276,7 +332,7 @@
              return;
          }
  
@@ -1765,7 +1825,7 @@
          if (!controller.PrepareCapture(cameraData.cameraTargetDescriptor, camera.stereoActiveEye, isXr))
          {
              return;
-@@ -317,24 +350,28 @@
+@@ -317,24 +373,28 @@
              passData.Color = color;
              passData.Depth = depth;
              passData.HasDepth = hasDepth;
@@ -1804,7 +1864,7 @@
          CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
          if (data.IsXr)
          {
-@@ -343,7 +380,7 @@
+@@ -343,7 +403,7 @@
  
          try
          {
@@ -1813,7 +1873,7 @@
          }
          finally
          {
-@@ -355,7 +392,7 @@
+@@ -355,7 +415,7 @@
                      data.Projection0,
                      data.View1,
                      data.Projection1,
@@ -1822,7 +1882,7 @@
              }
          }
      }
-@@ -366,6 +403,7 @@
+@@ -366,6 +426,7 @@
          public TextureHandle Color;
          public TextureHandle Depth;
          public bool HasDepth;
@@ -1838,39 +1898,41 @@
  using UnityEngine;
  using UnityEngine.Experimental.Rendering;
  using UnityEngine.Rendering;
-@@ -9,16 +9,25 @@
+@@ -9,16 +9,27 @@
  internal static class VivifyBlit
  {
      private static readonly int _mainTex = Shader.PropertyToID("_MainTex");
 +    private static readonly int _mainTexTransform = Shader.PropertyToID("_MainTex_ST");
      private static readonly int _mainTexTexelSize = Shader.PropertyToID("_MainTex_TexelSize");
++    private static readonly int _packedDepthNormals = Shader.PropertyToID(ShaderConversion.URP.StereoSceneInputs.DepthNormalsBinding);
++    private static readonly int _packedDepthNormalsTexelSize = Shader.PropertyToID(ShaderConversion.URP.StereoSceneInputs.DepthNormalsTexelSize);
      private static readonly Matrix4x4 _fullscreenProjection = Matrix4x4.Ortho(0f, 1f, 0f, 1f, -1f, 1f);
 -    private static readonly FieldInfo? _xrConstantsInitField =
 -        typeof(UniversalCameraData).GetField("m_InitBuiltinXRConstants", BindingFlags.Instance | BindingFlags.NonPublic);
 -    private static readonly FieldInfo? _cachedRenderIntoTextureField =
 -        typeof(UniversalCameraData).GetField("m_CachedRenderIntoTextureXR", BindingFlags.Instance | BindingFlags.NonPublic);
+-
 +    // Resolve the same URP fields once. FieldInfo.GetValue boxed each bool per effect pass.
 +    private static readonly AccessTools.FieldRef<UniversalCameraData, bool> _xrConstantsInit =
 +        AccessTools.FieldRefAccess<UniversalCameraData, bool>("m_InitBuiltinXRConstants");
 +    private static readonly AccessTools.FieldRef<UniversalCameraData, bool> _renderIntoTexture =
 +        AccessTools.FieldRefAccess<UniversalCameraData, bool>("m_CachedRenderIntoTextureXR");
-+    private static Mesh? _quadMesh;
+     private static Mesh? _quadMesh;
 +    private static MaterialPropertyBlock? _blitProperties;
  
--    private static Mesh? _quadMesh;
+-    internal static bool IsXrArray => TextureXR.useTexArray;
 +    // Array support alone is true on desktop D3D11. Only an actual two-view
 +    // array pass can address eye one and bind a stereo texture to this shader.
 +    internal static bool IsXrArray(UniversalCameraData data)
 +        => IsXrArray(data.xr, data.cameraTargetDescriptor);
- 
--    internal static bool IsXrArray => TextureXR.useTexArray;
++
 +    internal static bool IsXrArray(XRPass? xr, in RenderTextureDescriptor target)
-+        => xr != null && xr.enabled && xr.singlePassEnabled && xr.viewCount == 2
-+            && target.dimension == TextureDimension.Tex2DArray && target.volumeDepth == 2;
++        => ShaderConversion.URP.StereoSceneInputs.IsXrArray(
++            xr, target);
  
      internal static void EnsureXrDescriptor(ref RenderTextureDescriptor descriptor)
      {
-@@ -32,6 +41,8 @@
+@@ -32,6 +43,8 @@
          descriptor.msaaSamples = 1;
      }
  
@@ -1879,7 +1941,7 @@
      internal static void BeginFullscreenMatrices(CommandBuffer cmd)
      {
          cmd.SetViewProjectionMatrices(Matrix4x4.identity, _fullscreenProjection);
-@@ -41,15 +52,7 @@
+@@ -41,15 +54,7 @@
      }
  
      internal static bool GetCachedRenderIntoTexture(UniversalCameraData cameraData)
@@ -1896,15 +1958,26 @@
  
      internal static void RestoreMatrices(
          CommandBuffer cmd,
-@@ -100,17 +103,39 @@
+@@ -72,7 +77,8 @@
+         RenderTargetIdentifier destinationId,
+         Material? material,
+         int pass,
+-        bool xrArray)
++        bool xrArray,
++        Texture? packedDepthNormals = null)
+     {
+         if (!xrArray)
+         {
+@@ -100,17 +106,50 @@
              return;
          }
  
-+        DrawMaterial(cmd, source, destinationId, material, pass, null, null);
++        DrawMaterial(cmd, source, destinationId, material, pass, null, null, packedDepthNormals);
 +    }
 +
 +    internal static void DrawMaterial(CommandBuffer cmd, Texture source, RenderTargetIdentifier destinationId,
-+        Material material, int pass, PackedFullscreen.PackedDraw? packed, RenderTexture? history)
++        Material material, int pass, PackedFullscreen.PackedDraw? packed, RenderTexture? history,
++        Texture? packedDepthNormals = null, bool loadDestination = false)
 +    {
          // Legacy Graphics.Blit style map shaders sample _MainTex and expect the full screen quad.
          // Binding the render target with depthSlice -1 makes Unity duplicate the draw for both
@@ -1927,13 +2000,23 @@
 +                properties.SetTexture(packed.SourceAlias, source);
 +                if (history != null) properties.SetTexture(packed.HistoryAlias, history);
 +            }
++            if (packedDepthNormals != null)
++            {
++                properties.SetTexture(_packedDepthNormals, packedDepthNormals);
++                float width = packedDepthNormals.width;
++                float height = packedDepthNormals.height;
++                properties.SetVector(_packedDepthNormalsTexelSize, new Vector4(1f / width, 1f / height, width, height));
++            }
 +            properties.SetTexture(_mainTex, source);
 +            // Graphics.Blit resets the full-source transform even when a material saves tiling.
 +            properties.SetVector(_mainTexTransform, new Vector4(1f, 1f, 0f, 0f));
 +            properties.SetVector(
 +                _mainTexTexelSize,
 +                new Vector4(1f / source.width, 1f / source.height, source.width, source.height));
-+            cmd.SetRenderTarget(destinationId, 0, CubemapFace.Unknown, -1);
++            if (loadDestination)
++                cmd.SetRenderTarget(new RenderTargetIdentifier(destinationId, 0, CubemapFace.Unknown, -1),
++                    RenderBufferLoadAction.Load, RenderBufferStoreAction.Store);
++            else cmd.SetRenderTarget(destinationId, 0, CubemapFace.Unknown, -1);
 +            cmd.DrawMesh(GetQuadMesh(), Matrix4x4.identity, material, 0, pass < 0 ? 0 : pass, properties);
 +        }
 +        finally
@@ -1943,7 +2026,7 @@
      }
  
      internal static void DrawToSlice(
-@@ -121,8 +146,7 @@
+@@ -121,8 +160,7 @@
          int pass)
      {
          cmd.SetRenderTarget(destinationId, 0, CubemapFace.Unknown, slice);
@@ -1953,7 +2036,7 @@
      }
  
      private static Mesh GetQuadMesh()
-@@ -160,7 +184,7 @@
+@@ -160,7 +198,7 @@
              hideFlags = HideFlags.HideAndDontSave,
              vertices = vertices,
              uv = uvs,
@@ -2038,10 +2121,14 @@
      private CameraClearFlags _cachedClearFlags;
      private Color _cachedBackgroundColor;
  
-@@ -35,6 +38,24 @@
+@@ -35,6 +38,28 @@
      {
          set
          {
++            if (_cullingCameraController is PostProcessingController postProcessing)
++                postProcessing.RequestsPackedDepthNormals =
++                    (value.GetValueOrDefault() & UnityEngine.DepthTextureMode.DepthNormals) != 0;
++
 +            // URP ignores Camera.depthTextureMode when deciding whether to publish camera depth.
 +            if ((value.GetValueOrDefault() & UnityEngine.DepthTextureMode.Depth) != 0)
 +            {

@@ -95,7 +95,7 @@ namespace ShaderConversion
                 internal List<FeedbackReader> Feedback;
                 internal ShaderSerializationSchema Schema;
                 internal ForwardRoute Route;
-                internal bool UntaggedLighting => Route == ForwardRoute.Standard && Mode == null;
+                internal bool UntaggedLighting => Route == ForwardRoute.Standard && Mode == null && !Unlit;
                 internal bool MonoMeshOwner, MonoMeshReceivesShadows, SingleMonoBase, MonoMeshUsesProbes;
                 internal bool MonoMeshCanUseUnshadowedFallback, AuthoredUnshadowedFallback;
                 internal bool MonoParticleCompatible, MonoParticleOwner;
@@ -106,6 +106,8 @@ namespace ShaderConversion
                 internal LitParticleRole LitParticle;
                 internal bool HasMaterial, HasOpaque, UsesOpaqueQueue, Renderer, RequiresRenderer, Unlit, Instanced, DirectionOnly, NativeBloom;
                 internal bool OrderedColorMesh, MeshColorOwner;
+                internal bool StereoVertexLight;
+                internal long SoleMeshRenderer;
                 internal bool HasMeshColorDraw => OrderedColorMesh && MeshColorOwner && !Renderer;
                 internal bool OrderedMeshPair => Route is ForwardRoute.OrderedOpaque or ForwardRoute.OrderedGeometry or ForwardRoute.PackedGeometryPair;
                 internal bool OrderedPasses => OrderedMeshPair || Route is ForwardRoute.OrderedParticle or ForwardRoute.MonoTextureParticle;
@@ -115,7 +117,8 @@ namespace ShaderConversion
                 internal bool NativeSprite, EquivalentTiers, SavedEnvironment, SavedVertexColors, SoftParticlesOff;
                 internal bool MeshLightOwner, IncompatibleLightOwner, UsesFragmentLights, NativeMainShadow, UsesOffscreenLights;
                 internal bool ConflictingPerObjectInput;
-                internal uint MeshLayers;
+                internal uint MeshLayers, LayeredReceiverLayers;
+                internal bool LayeredDirectionalAbi, LayeredReceiverBlocked;
                 internal bool UnknownMeshLayer;
                 internal int PerDrawIndex = -1;
                 internal HashSet<long> UnboundShadowMaterials;
@@ -127,6 +130,8 @@ namespace ShaderConversion
                 internal HashSet<string> MeshShaderNames;
                 internal Dictionary<string, AssetTypeValueField> AuthoredVertices, AuthoredFragments;
                 internal string CaptureBinding;
+                internal bool PackedCapture => CaptureBinding != null && Schema.IsPlayer;
+                internal bool PackedStereo;
                 internal bool DepthCandidate, NativeDepth, CameraCandidate, RepairedEye;
                 internal HashSet<string> PlayerKeywords, PlayerWarmups;
                 internal bool AllowUserInputs, SavedAudio, NativeGlobals, NativeFog, ProbeLighting, OptionalVolume, FogField;
@@ -157,6 +162,7 @@ namespace ShaderConversion
             private readonly bool tessellatedUnlitFallback;
             internal bool MissingDefaultScripts { get; }
             internal bool NativeVariants => nativeVariants;
+            internal bool CanProjectUnlit => nativeVariants && allowUnlit;
             internal bool NeedsRendererOwner(long shader) => nativeVariants && candidates.ContainsKey(shader);
             internal int UnlitPasses { get; private set; }
             internal int RepairedEyeShaders { get; private set; }
@@ -288,9 +294,11 @@ namespace ShaderConversion
                 return meshes.Count != 0;
             }
 
-            internal void RecordUnbakedMeshOwner(long shader, AssetClassID type, AssetTypeValueField mesh, string slot)
+            internal void RecordUnbakedMeshOwner(long shader, AssetClassID type, AssetTypeValueField mesh, string slot, long rendererId)
             {
                 var candidate = candidates[shader];
+                if (candidate.UntaggedLighting && vertexLighting)
+                    candidate.SoleMeshRenderer = !candidate.Renderer && type == AssetClassID.MeshRenderer ? rendererId : 0;
                 if (candidate.Route == ForwardRoute.LitSurface || type == AssetClassID.ParticleSystemRenderer)
                 {
                     if (nativeParticlePasses && IsUnbakedMesh(mesh) && OwnsOrdinarySurface(candidate, type, mesh, slot))
@@ -448,6 +456,8 @@ namespace ShaderConversion
             internal bool CanComposeCapture(long id, bool readsCapture)
             {
                 if (!candidates.TryGetValue(id, out var candidate)) return false;
+                if (candidate.PackedCapture && (!readsCapture || candidate.PackedMaterialsWithoutMesh?.Count != 0)) return false;
+                if (candidate.PackedStereo && readsCapture) return false;
                 if (candidate.Route is ForwardRoute.LitBillboard or ForwardRoute.LitSurface || candidate.SingleMonoBase)
                     return !readsCapture && HasOwner(candidate);
                 if (!CanCompose(id)) return false;
@@ -500,7 +510,7 @@ namespace ShaderConversion
             internal void RecordShader(long id, AssetTypeValueField shader, ShaderSerializationSchema schema,
                 AssetTypeValueField capturedPass = null, string captureBinding = null)
             {
-                if (schema.IsPlayer ? !nativeVariants || !(allowUnlit || unshadowedMeshFallback || allowLighting && rangeRelative && point || vertexLighting && sharedViewport) || capturedPass != null : !schema.HasLocalKeywordArrays) return;
+                if (schema.IsPlayer ? !nativeVariants || !(allowUnlit || unshadowedMeshFallback || allowLighting && rangeRelative && point || vertexLighting && sharedViewport) : !schema.HasLocalKeywordArrays) return;
                 var platforms = Items(shader, "platforms");
                 if (platforms.Count != 1 || Number(platforms[0]) != 4) return;
                 var form = Field(shader, "m_ParsedForm");
@@ -509,6 +519,15 @@ namespace ShaderConversion
                     TryRecordUnshadowedMesh(id, shader, schema, subs)) return;
                 if (subs.Count != 1) return;
                 var passes = Items(subs[0], "m_Passes");
+                // The player scene-color inspection already owns the anonymous copy.
+                // A single ordinary mesh draw can reuse its checked bindings without
+                // changing the shader table, pass order or material queues.
+                bool packedCapture = schema.IsPlayer && capturedPass != null;
+                if (packedCapture && (!allowUnlit || !sharedViewport || passes.Count != 2 || passes[0] != capturedPass ||
+                    Text(capturedPass, "m_TextureName").Length != 0 || captureBinding == null || !TryLegacyQueue(subs[0], out _) ||
+                    !IsD3D11Pass(passes[1], schema) || Field(passes[1], "m_HasInstancingVariant").AsBool ||
+                    Text(passes[1], "m_UseName").Length != 0 || Text(passes[1], "m_TextureName").Length != 0 ||
+                    Field(Field(passes[1], "m_State"), "lighting").AsBool)) return;
                 if (schema.IsPlayer && allowLighting && rangeRelative && point && packedRealtimePoints && TryRecordPackedLit(id, shader, schema, subs[0], passes))
                     return;
                 if (schema.IsPlayer && vertexLighting && sharedViewport && TryRecordPackedVertexDirectional(id, shader, schema, form, passes)) return;
@@ -571,7 +590,7 @@ namespace ShaderConversion
                     var matches = Items(Field(Field(pass, "m_State"), "m_Tags"), "tags").Where(IsLightMode).ToArray();
                     // An untagged pass already draws as SRPDefaultUnlit. A direct read of
                     // the legacy light bank still needs the same binding as ForwardBase.
-                    bool implicitColor = matches.Length == 0 && passes.Count == 1 && capturedPass == null &&
+                    bool implicitColor = matches.Length == 0 && count == 0 && passes.Count <= 2 && capturedPass == null &&
                         nativeVariants && allowLighting && !schema.IsPlayer && !litBillboard;
                     if (!implicitColor && matches.Length != 1) return;
                     string mode = implicitColor ? LegacyMode : Text(matches[0], "second");
@@ -599,14 +618,19 @@ namespace ShaderConversion
                     }
                     // An explicit Always is a legacy color pass. URP only defaults an absent
                     // LightMode to SRPDefaultUnlit. Keep a separate shadow caster untouched.
-                    if (explicitUnlit || always && (!nativeVariants || !allowUnlit || count != 0)) return;
+                    if (explicitUnlit || always && (packedCapture || !nativeVariants || !allowUnlit || count != 0)) return;
                     explicitUnlit = always;
                     if (count >= ForwardModes.Length || count > 0 && !nativeVariants) return;
                     if (Number(pass, "m_ProgramMask") != 6
                         || GraphicsStages.Skip(2).Any(stage => !ShaderSerializationSchema.IsProgramStageEmpty(pass, stage))) return;
                     var names = Items(pass, "m_NameIndices");
-                    if (!schema.IsPlayer && !HasName(names, StereoOnly[0])) return;
+                    bool packedStereo = !schema.IsPlayer && !HasName(names, StereoOnly[0]);
                     bool procedural = ShaderSerializationSchema.ProceduralInstancing(pass);
+                    if (packedStereo && (!nativeVariants || !repairForwardEyes || !sharedViewport ||
+                        capturedPass != null && (captureBinding == null || HasName(names, captureBinding)) ||
+                        schema.EntrySize == 8 || !HasName(names, "UNITY_SINGLE_PASS_STEREO") ||
+                        !HasName(names, "UnityStereoEyeIndex") ||
+                        procedural && (!implicitColor || passes.Count != 1))) return;
                     if (procedural && (!nativeParticlePasses || schema.IsPlayer || count != 0 ||
                         capturedPass != null && Text(capturedPass, "m_TextureName").Length == 0)) return;
                     if (nativeVariants && (procedural != HasName(names, ProceduralKeyword) ||
@@ -615,7 +639,8 @@ namespace ShaderConversion
                     bool lighting = HasName(names, Lighting) && (nativeVariants
                         ? color || HasName(names, Direction)
                         : color && Selector.All(name => HasName(names, name)));
-                    if (implicitColor && (!lighting || !color || !HasName(names, Direction) || procedural)) return;
+                    if (packedStereo && HasName(names, "INSTANCING_ON") && (!implicitColor || lighting)) return;
+                    if (implicitColor && (lighting ? !color || !HasName(names, Direction) || procedural : !packedStereo)) return;
                     if (always && (lighting || procedural)) return;
                     if (schema.IsPlayer && (lighting || count != 0) || (lighting ? !allowLighting : !allowUnlit)) return;
                     if (litBillboard && (!procedural || !lighting || !color ||
@@ -623,7 +648,7 @@ namespace ShaderConversion
                     if (procedural && !litBillboard && (lighting || HasName(names, "DIRECTIONAL") || HasName(names, Lighting))) return;
                     var item = new Candidate { Shader = shader, Pass = pass, Mode = implicitColor ? null : Field(matches[0], "second"), Schema = schema,
                         Route = litBillboard ? (surface ? ForwardRoute.LitSurface : ForwardRoute.LitBillboard) : procedural ? ForwardRoute.ProceduralParticle : ForwardRoute.Standard,
-                        TargetMode = ForwardModes[count++], Unlit = !lighting, DirectionOnly = lighting && !color,
+                        TargetMode = ForwardModes[count++], PackedStereo = packedStereo, Unlit = !lighting, DirectionOnly = lighting && !color,
                         NativeBloom = !schema.IsPlayer && !lighting && allowNativeBloom && HasName(names, CurrentUrpForwardAdapterProof.BloomEyeName)
                             && HasName(names, CurrentUrpForwardAdapterProof.BloomTextureName) };
                     item.NativeFog = allowNativeBloom && item.Unlit && !item.NativeBloom && !schema.IsPlayer &&
@@ -633,6 +658,13 @@ namespace ShaderConversion
                     last = item;
                 }
                 if (candidate == null || addCount > count || explicitUnlit && addCount != 0) return;
+                // The only sibling of an implicit packed color pass may be an
+                // independent ShadowCaster. It keeps its original slot and variants.
+                if (candidate.Mode == null && passes.Count > 1 &&
+                    (!hasShadow || !candidate.PackedStereo || !candidate.Unlit)) return;
+                if (count > 1)
+                    for (var item = candidate; item != null; item = item.Next)
+                        if (item.PackedStereo) return;
                 if (hasDeferred && !litBillboard && (count != 1 || candidate.Unlit ||
                     candidate.Route != ForwardRoute.Standard)) return;
                 if (candidate.Route == ForwardRoute.ProceduralParticle &&
@@ -641,7 +673,7 @@ namespace ShaderConversion
                 if (count == 1 && !candidate.Unlit && !candidate.DirectionOnly && (point || spot)) candidate.Additional = additional;
                 candidate.HasAdditionalPass = addCount != 0;
                 candidate.CaptureBinding = captureBinding;
-                candidate.RequiresRenderer = candidate.UntaggedLighting || litBillboard || hasDeferred;
+                candidate.RequiresRenderer = packedCapture || candidate.PackedStereo || candidate.UntaggedLighting || litBillboard || hasDeferred;
                 if (count == 1 && !candidate.Unlit && !candidate.DirectionOnly && !schema.IsPlayer &&
                     candidate.Route == ForwardRoute.Standard && capturedPass == null && HasName(Items(candidate.Pass, "m_NameIndices"), "SHADOWS_SCREEN"))
                 {
@@ -665,10 +697,11 @@ namespace ShaderConversion
                     !StereoBlitResult.IsLightVolumeInput(captureBinding) && !candidate.NativeBloom &&
                     HasName(Items(candidate.Pass, "m_NameIndices"), VolumeBank);
                 if (preserveUnlitGlobals && candidate.Unlit && count == 1 &&
-                    !candidate.NativeBloom && captureBinding == null)
+                    !candidate.NativeBloom && (captureBinding == null || candidate.PackedStereo))
                     candidate.AllowUserInputs = true;
-                candidate.DepthCandidate = candidate.Route == ForwardRoute.Standard && allowNativeDepth && capturedPass != null && captureBinding != null &&
-                    Text(capturedPass, "m_TextureName").Length != 0 &&
+                candidate.DepthCandidate = candidate.Route == ForwardRoute.Standard &&
+                    (allowNativeDepth && capturedPass != null && captureBinding != null && Text(capturedPass, "m_TextureName").Length != 0 ||
+                     allowOpaqueDepth && candidate.PackedStereo && capturedPass == null && !candidate.Pass["m_HasInstancingVariant"].AsBool) &&
                     candidate.Unlit && count == 1 && addCount == 0 && !hasShadow &&
                     !candidate.OptionalVolume && !candidate.NativeBloom && !candidate.NativeFog;
                 if (candidate.DepthCandidate)
@@ -677,8 +710,20 @@ namespace ShaderConversion
                     candidate.DepthCandidate = HasName(names, OriginalSpiCaptureCameraAliasProof.DepthTexture) &&
                         !HasName(names, Lighting) && !HasName(names, IndirectColor);
                 }
+                if (candidate.PackedStereo && candidate.DepthCandidate)
+                {
+                    const string depth = OriginalSpiCaptureCameraAliasProof.DepthTexture;
+                    var bindings = Items(candidate.Pass, "m_NameIndices");
+                    if (passes.Count != 1 || ShaderDependencyRequirements.HasDeclarations(shader) ||
+                        !TryLegacyQueue(subs[0], out var queue) || SceneColorPlan.RenderQueue(-1, queue) < 0 ||
+                        HasName(bindings, OriginalSpiCaptureCameraAliasProof.DepthTexelSize) ||
+                        HasName(bindings, depth + "_ST") || HasName(bindings, depth + "_HDR")) return;
+                    HasOpaqueDepthCandidate = true;
+                }
                 if (candidate.Route == ForwardRoute.LitSurface)
                     candidate.DepthCandidate = allowNativeDepth && HasName(Items(candidate.Pass, "m_NameIndices"), OriginalSpiCaptureCameraAliasProof.DepthTexture);
+                // Player texture names can be stored in parameter banks, outside m_NameIndices.
+                if (packedCapture) candidate.DepthCandidate = allowNativeDepth;
                 candidate.SoftParticlesOff = inactiveSoftParticles && !schema.IsPlayer && passes.Count == 1 &&
                     candidate.Unlit && !candidate.NativeBloom && !candidate.NativeFog &&
                     HasName(Items(candidate.Pass, "m_NameIndices"), SoftParticles) && OnlyMonoSoftParticles(candidate.Pass);
@@ -788,7 +833,8 @@ namespace ShaderConversion
                 }
                 if (candidate.Route == ForwardRoute.OpaqueDepth)
                 {
-                    if (OpaqueDepthAliasAvailable && IsOpaqueDepthMaterial(material)) candidate.HasMaterial = true;
+                    if (OpaqueDepthAliasAvailable && IsOpaqueDepthMaterial(material, candidate.HasAuthoredInstancing))
+                        candidate.HasMaterial = true;
                     else Exclude(id);
                     return;
                 }
@@ -888,9 +934,15 @@ namespace ShaderConversion
                     instanced = false;
                 }
                 var invalid = material["m_InvalidKeywords"];
+                if (candidate.PackedStereo && candidate.DepthCandidate &&
+                    (!OpaqueDepthAliasAvailable || !IsOpaqueDepthMaterial(material)))
+                {
+                    Exclude(id);
+                    return;
+                }
                 if (candidate.SoftParticlesOff && (instanced || Number(material, "m_CustomRenderQueue") <= 2500 ||
                     !invalid.IsDummy && Array(invalid).Children.Any(k => k.AsString == SoftParticles)) ||
-                    (candidate.Schema.IsPlayer || candidate.UntaggedLighting ||
+                    (candidate.Schema.IsPlayer || candidate.UntaggedLighting || candidate.PackedStereo && candidate.Unlit ||
                         candidate.Route is ForwardRoute.ProceduralParticle or ForwardRoute.LitSurface || candidate.SoftParticlesOff || candidate.AuthoredSelectors != null ||
                         HasUnqualifiedMaterialKeywords(candidate, material)) && !QualifyAuthoredMaterialKeywords(candidate, material))
                 {
@@ -898,6 +950,15 @@ namespace ShaderConversion
                     return;
                 }
                 var disabled = Items(material, "disabledShaderPasses");
+                if (candidate.PackedCapture)
+                {
+                    if (instanced || chartSkybox || disabled.Count != 0 || Items(material, "stringTagMap").Count != 0)
+                    {
+                        Exclude(id);
+                        return;
+                    }
+                    (candidate.PackedMaterialsWithoutMesh ??= new HashSet<long>()).Add(materialId);
+                }
                 for (var item = candidate; item != null; item = item.Next)
                 {
                     if (instanced)
@@ -952,7 +1013,7 @@ namespace ShaderConversion
                                 if (candidate.Additional != null &&
                                     System.Array.IndexOf(StereoDirectionalLightingRequirement.PunctualNames, key) >= 0)
                                     candidate.Additional = null;
-                                if (!(candidate.Route == ForwardRoute.PackedPoint && PackedEngineInput(key)) &&
+                                if (!((candidate.Route == ForwardRoute.PackedPoint || candidate.PackedCapture) && PackedEngineInput(key)) &&
                                     !(candidate.Route == ForwardRoute.PackedVertexDirectional && PackedVertexDirectionalInput(key)) &&
                                     !IsOwnedField(key) && !(candidate.Route == ForwardRoute.LitBillboard && IsFourLightField(key)) &&
                                     !(ownsBloom && StereoBlitResult.IsBloomFogInput(key)) &&
@@ -1188,19 +1249,26 @@ namespace ShaderConversion
                 => name == BufferName || name == ColorName || name == LightColor || name == Direction
                     || name == OcclusionSelector || ShFields.Contains(name, StringComparer.Ordinal);
 
+            // Multiple eligible owners are ambiguous even if they share a lighting layout.
+            internal long? EnclosingRenderer { get; private set; } = 0;
+
             internal StereoDirectionalLightingRequirement Apply(AssetsFile file, MemberSnapshot member,
                 Action<AssetFileInfo, AssetTypeValueField> commit, CancellationToken token)
             {
                 if (member.Endianness) return null;
+                uint layeredMask = 0;
                 foreach (var pair in candidates)
                 {
                     token.ThrowIfCancellationRequested();
                     var info = file.GetAssetInfo(pair.Key);
                     // Geometry pairs require the successful eye and layer proof in SceneColorPlan.
-                    if (!pair.Value.NeedsPointTopology && pair.Value.Route != ForwardRoute.OrderedGeometry && info.Replacer == null &&
+                    if (!pair.Value.PackedCapture && !pair.Value.NeedsPointTopology && pair.Value.Route != ForwardRoute.OrderedGeometry && info.Replacer == null &&
                         HasOwner(pair.Value) && TryPrepare(pair.Value, member.UnityVersion, null))
                     {
+                        layeredMask |= TagLayeredDirectional(pair.Value);
                         commit(info, pair.Value.Shader);
+                        if (pair.Value.StereoVertexLight && pair.Value.SoleMeshRenderer != 0)
+                            EnclosingRenderer = EnclosingRenderer == 0 ? pair.Value.SoleMeshRenderer : null;
                         ConfirmFeedback(pair.Value);
                     }
                 }
@@ -1213,7 +1281,7 @@ namespace ShaderConversion
                     BillboardVertexLightingShaders = billboardVertexShaders, SharedFragmentLightShaders = sharedFragmentLightShaders,
                     PerObjectFragmentLightShaders = perObjectFragmentLightShaders,
                     PerObjectBillboardLightShaders = indexedBillboardShaders,
-                    UnshadowedMeshShaders = unshadowedMeshShaders };
+                    UnshadowedMeshShaders = unshadowedMeshShaders, LayeredDirectionalMask = layeredMask };
             }
 
             private bool TryPrepare(Candidate candidate, string version, List<byte[]> pending, Action<AssetTypeValueField> verify = null)
@@ -1280,7 +1348,8 @@ namespace ShaderConversion
                     if (item.NativeGlobals) ++NativeGlobalPasses;
                     if (item.Unlit) ++UnlitPasses;
                     if (!item.Unlit || item.ProbeLighting) usesLight = true;
-                    RequiresNativeDepth |= item.NativeDepth;
+                    if (item.PackedStereo && item.NativeDepth) RequiresOpaqueDepth = true;
+                    else RequiresNativeDepth |= item.NativeDepth;
                 }
                 if (repairedEye) ++RepairedEyeShaders;
                 if (candidate.Route is ForwardRoute.UnshadowedMesh or ForwardRoute.ImportedDirectionalBase or ForwardRoute.LitSurface ||
@@ -1328,6 +1397,8 @@ namespace ShaderConversion
                             candidate.OptionalVolume && StereoBlitResult.IsLightVolumeInput(Text(p, "first")))),
                     "Directional input would replace an authored material property");
 
+                if (candidate.PackedStereo && candidate.DepthCandidate)
+                    RequireUnownedDepth(shader);
                 if (candidate.Schema.IsPlayer)
                 {
                     if (candidate.Route == ForwardRoute.PackedPoint) PreparePackedLit(candidate, properties, pending);
@@ -1341,6 +1412,19 @@ namespace ShaderConversion
                 var layout = ShaderProgramLayout.Read(shader, candidate.Schema.EntrySize, version, true);
                 Require(!layout.IsMixed, "Directional input requires a single D3D11 target");
                 int authoredCount = layout.TargetPrograms.Count;
+                if (candidate.PackedStereo)
+                {
+                    Require(pending == null && !candidate.NativeBloom &&
+                        !candidate.NativeFog && (candidate.Route == ForwardRoute.Standard ||
+                        candidate.Route == ForwardRoute.ProceduralParticle), "Unqualified packed forward variant");
+                    pending = new List<byte[]>(layout.TargetPrograms);
+                    var instanceProperties = candidate.HasAuthoredInstancing || candidate.Route == ForwardRoute.ProceduralParticle
+                        ? ShaderMaterialProperties.ReadOriginal(properties, version) : null;
+                    string source = candidate.DepthCandidate ? OriginalSpiCaptureCameraAliasProof.DepthTexture : null;
+                    Require(StereoBlitRule.Append(candidate.Pass, source, instanceProperties, pending, doubleWide: true) ==
+                        StereoBlitStatus.Added, "Cannot project packed forward");
+                    candidate.RepairedEye = true;
+                }
                 int[] owners = null;
                 if (pending != null)
                 {
@@ -1361,7 +1445,9 @@ namespace ShaderConversion
                 }
                 // All bases share one program table. Commit only after the complete
                 // pass family has verified, preserving authored ordinals and states.
-                List<byte[]> programs = null;
+                // A projected mesh owns its new table. Composed captures can
+                // still need their caller's unmodified copy on rejection.
+                List<byte[]> programs = candidate.PackedStereo ? pending : null;
                 for (var item = candidate; item != null; item = item.Next)
                 {
                     var names = ReadPassNames(item.Pass);
@@ -1466,6 +1552,9 @@ namespace ShaderConversion
                 // Some authored passes read the lighting bank directly, without a light
                 // keyword. Only demand pairs for features the pass actually exposes.
                 bool probes = names.ContainsValue("LIGHTPROBE_SH");
+                candidate.LayeredDirectionalAbi = candidate.LayeredReceiverLayers != 0 && !candidate.LayeredReceiverBlocked &&
+                    owners == null && !candidate.Instanced && !candidate.HasAuthoredInstancing &&
+                    candidate.AuthoredSelectors == null && candidate.Additional == null;
                 if (names.ContainsValue("DIRECTIONAL"))
                 {
                     if (!TryFragmentLights()) DirectionalPairs();
@@ -1488,15 +1577,16 @@ namespace ShaderConversion
 
                 bool TryFragmentLights()
                 {
-                    if (!FragmentLights || owners != null || !candidate.MeshLightOwner || candidate.IncompatibleLightOwner ||
+                    if (!FragmentLights || owners != null && (!candidate.PackedStereo || owners.Any(count => count != 1)) ||
+                        !candidate.MeshLightOwner || candidate.IncompatibleLightOwner ||
                         candidate.Next != null || candidate.DirectionOnly || candidate.OptionalVolume || candidate.CaptureBinding != null ||
                         candidate.Route != ForwardRoute.Standard || candidate.LitParticle != LitParticleRole.None ||
                         !names.ContainsValue(VertexLightKeyword) || !names.ContainsValue(VertexColors) ||
                         !LightPositionFields.All(names.ContainsValue)) return false;
 
-                    // No pending programs, vertex edits or pass writes are allowed on this
-                    // path. Publish all fragment selectors together, or retry the normal
-                    // forward route with the original records and additive passes intact.
+                    // Projected programs have one owner each. A failed attempt can
+                    // restore their unmodified slots before retrying the base route.
+                    // Publish all fragment selectors together, leaving additive passes intact.
                     // The receiver uses its own selector family. Do not replace its base
                     // with a fragment whose draw inputs the shadow selector cannot read.
                     if (perObjectFragmentLights && !candidate.ConflictingPerObjectInput &&
@@ -1514,6 +1604,7 @@ namespace ShaderConversion
                 bool TryPairs()
                 {
                     int start = programs.Count;
+                    bool layered = candidate.LayeredDirectionalAbi;
                     candidate.UsesFragmentLights = true;
                     try
                     {
@@ -1523,9 +1614,19 @@ namespace ShaderConversion
                     catch (UnsupportedShaderException) { }
                     catch (UnsupportedProgramException e) when (e.Kind == ProgramRejectionKind.Unsupported) { }
                     programs.RemoveRange(start, programs.Count - start);
+                    if (owners != null)
+                    {
+                        int first = layout.TargetPrograms.Count - owners.Length;
+                        for (int i = 0; i < owners.Length; i++)
+                        {
+                            owners[i] = 1;
+                            programs[first + i] = layout.TargetPrograms[first + i];
+                        }
+                    }
                     replacements.Clear();
                     replacements.AddRange(fragments.Children);
                     candidate.UsesFragmentLights = false;
+                    candidate.LayeredDirectionalAbi = layered;
                     return false;
                 }
 
@@ -1547,6 +1648,7 @@ namespace ShaderConversion
                     candidate.AuthoredSelectors == null && owners == null)
                 {
                     int start = programs.Count;
+                    bool layered = candidate.LayeredDirectionalAbi;
                     var stereo = replacements;
                     replacements = new List<AssetTypeValueField>(stereo);
                     try
@@ -1560,6 +1662,7 @@ namespace ShaderConversion
                     if (!candidate.UsesOffscreenLights)
                     {
                         replacements = stereo;
+                        candidate.LayeredDirectionalAbi = layered;
                         programs.RemoveRange(start, programs.Count - start);
                     }
                 }
@@ -1588,6 +1691,30 @@ namespace ShaderConversion
 
             // Carry the selected stages through structural validation and adaptation
             // so both operations use the same program bytes and resource layouts.
+            private static string[] PackedKeywords(string[] keys)
+            {
+                var packed = (string[])keys.Clone();
+                packed[System.Array.IndexOf(keys, StereoOnly[0])] = "UNITY_SINGLE_PASS_STEREO";
+                System.Array.Sort(packed, StringComparer.Ordinal);
+                return packed;
+            }
+
+            private static void ProjectLightingPair(Candidate candidate, ShaderProgramLayout layout, AssetTypeValueField pass,
+                Func<long, string> name, string[] keys, int model, long spi,
+                out (AssetTypeValueField Record, UnityProgram Program) vertex,
+                out (AssetTypeValueField Record, UnityProgram Program) pixel)
+            {
+                var packed = PackedKeywords(keys);
+                var mono = keys.Where(key => key != StereoOnly[0]).ToArray();
+                vertex = ReadStage(candidate, layout, pass, packed, name, "progVertex", model);
+                int pixelModel = (int)vertex.Program.ProgramType + 2;
+                pixel = ReadStage(candidate, layout, pass, packed, name, "progFragment", pixelModel);
+                // The packed pair must have the same shader-model family in mono.
+                ReadStage(candidate, layout, pass, mono, name, "progVertex", (int)vertex.Program.ProgramType);
+                ReadStage(candidate, layout, pass, mono, name, "progFragment", pixelModel);
+                StereoBlitRule.ProjectLightingPair(ref vertex, ref pixel, name, spi);
+            }
+
             private readonly struct ForwardStagePair
             {
                 internal readonly (AssetTypeValueField Record, UnityProgram Program) Vertex, Pixel;
@@ -1596,8 +1723,16 @@ namespace ShaderConversion
                 internal ForwardStagePair(Candidate candidate, ShaderProgramLayout layout, string[] keys, Func<long, string> name,
                     bool instanced, int model, AuthoredSelector authored)
                 {
-                    Vertex = ReadStage(candidate, layout, candidate.Pass, keys, name, "progVertex", model, authored);
-                    Pixel = ReadStage(candidate, layout, candidate.Pass, keys, name, "progFragment", (int)Vertex.Program.ProgramType + 2, authored);
+                    if (candidate.PackedStereo && authored == null && keys.Contains(VertexLightKeyword) && keys.Contains(StereoOnly[0]))
+                    {
+                        long spi = Number(Items(candidate.Pass, "m_NameIndices").Single(k => Text(k, "first") == StereoOnly[0]), "second");
+                        ProjectLightingPair(candidate, layout, candidate.Pass, name, keys, model, spi, out Vertex, out Pixel);
+                    }
+                    else
+                    {
+                        Vertex = ReadStage(candidate, layout, candidate.Pass, keys, name, "progVertex", model, authored);
+                        Pixel = ReadStage(candidate, layout, candidate.Pass, keys, name, "progFragment", (int)Vertex.Program.ProgramType + 2, authored);
+                    }
                     Require(Number(Vertex.Record, "m_ShaderRequirements") == Number(Pixel.Record, "m_ShaderRequirements"),
                         "Directional SPI pair has different shader capability selectors");
                     bool stereo = System.Array.IndexOf(keys, StereoOnly[0]) >= 0;
@@ -1643,6 +1778,15 @@ namespace ShaderConversion
                     if (keys == InstancedProbes) RequireInstances(ps, true);
                     else Require(ps.Arrays.Count == 0, "Unexpected fragment instance array");
                 }
+                if (vertexLighting && keys == StereoOnly && candidate.Route == ForwardRoute.Standard &&
+                    !candidate.PackedStereo && !candidate.DirectionOnly && !candidate.OptionalVolume &&
+                    !candidate.NativeBloom && !candidate.NativeFog && candidate.CaptureBinding == null &&
+                    vs.Buffers.Any(bank => bank.Layout.SourceBufferName == Lighting))
+                {
+                    PrepareStereoVertexLighting(candidate, layout, Name, pair, bufferIndex, colorIndex, programs, replacements, owners);
+                    candidate.StereoVertexLight = true;
+                    return;
+                }
                 bool vertexLit = vertexLighting && (keys == Selector || keys == WithoutProbes) && candidate.CaptureBinding == null &&
                     !candidate.DirectionOnly && vs.Buffers.Any(b => b.Layout.SourceBufferName == Lighting);
                 bool vertexColor = vertexLit && vs.Buffers.Any(b => b.Layout.SourceBufferName == "$Globals" &&
@@ -1668,7 +1812,10 @@ namespace ShaderConversion
                     CurrentUrpForwardAdapterProof.MigrateUnshadowedLighting(vertex.Record, vertex.Record, vertex.Program,
                         vs, Name, _ => colorIndex, BufferName, ColorName, vertex: true);
                     channels[ColorRow] = 15;
-                    DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(vertex.Program.Dxbc, 1, bank.Register, channels, vs.Plan.Textures);
+                    DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(vertex.Program.Dxbc, 1, bank.Register, channels,
+                        vs.Plan.Textures, out ulong rows);
+                    candidate.LayeredDirectionalAbi = candidate.LayeredDirectionalAbi && !candidate.UsesFragmentLights &&
+                        HasLayeredDirectionalReads(rows);
                     BindLighting(vertex.Record, Name, bufferIndex);
                     UnityBindings.Validate(vertex.Program, vertex.Record, Name);
                     var moved = OriginalSpiPipelineSourceLayout.Read(vertex.Record, Name, 1, true, false, false, vertex.Program.Dxbc);
@@ -1739,6 +1886,7 @@ namespace ShaderConversion
                         ref pixel.Program.Dxbc, ps.Plan, globals.Register, first, capacity);
                     CheckLink(vertex.Program, vs, pixel.Program, ps);
                 }
+                ulong vertexRows = 0;
                 if (candidate.Route == ForwardRoute.LitBillboard)
                 {
                     vs = PrepareBillboardVertex(candidate, layout, Name, keys, authored, bufferIndex, vertex,
@@ -1749,7 +1897,7 @@ namespace ShaderConversion
                 {
                     // Split SH evaluation places the quadratic terms in the vertex stage.
                     // Retain the exact coefficient layout and executable in both stages.
-                    QualifyLightingBank(Buffer(vs, Lighting), vertex.Program, vs, false, false, false, stage: 1);
+                    QualifyLightingBank(Buffer(vs, Lighting), vertex.Program, vs, false, false, false, out vertexRows, stage: 1);
                     RenameLighting(vertex.Program, vertex.Record, Name);
                     BindLighting(vertex.Record, Name, bufferIndex);
                     UnityBindings.Validate(vertex.Program, vertex.Record, Name);
@@ -1786,10 +1934,17 @@ namespace ShaderConversion
                             Name, _ => colorIndex, BufferName, ColorName, keys == InstancedProbes ? ps.Arrays[0].Register : (int?)null,
                             hasDirection: masks[0] != 0, volumeBounds: volumeBounds);
                         masks[ColorRow] = 15;
-                        DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(pixel.Program.Dxbc, 0, lighting.Register, masks, ps.Plan.Textures);
+                        DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(pixel.Program.Dxbc, 0, lighting.Register,
+                            masks, ps.Plan.Textures, out ulong pixelRows);
+                        if (candidate.LayeredDirectionalAbi)
+                            candidate.LayeredDirectionalAbi = !candidate.UsesFragmentLights &&
+                                (keys == Selector || keys == WithoutProbes || keys == StereoOnly) &&
+                                HasLayeredDirectionalReads(vertexRows | pixelRows);
                     }
                     BindLighting(recordCopy, Name, bufferIndex);
                 }
+                if (lighting == null || ambientOnly || candidate.DirectionOnly)
+                    candidate.LayeredDirectionalAbi = false;
                 UnityBindings.Validate(pixel.Program, recordCopy, Name);
                 var changedPs = OriginalSpiPipelineSourceLayout.Read(recordCopy, Name, 0, ps.Plan.Stereo, instanced, false, pixel.Program.Dxbc);
                 if (!candidate.OptionalVolume) CheckLink(vertex.Program, vs, pixel.Program, changedPs);
@@ -1806,6 +1961,74 @@ namespace ShaderConversion
                 var records = Items(Field(pass, "progFragment"), "m_SubPrograms");
                 replacements[records.IndexOf(pair.Pixel.Record)] = recordCopy;
                 Store(recordCopy, pixel.Program.Encode(), layout, programs, owners);
+            }
+
+            private void PrepareStereoVertexLighting(Candidate candidate, ShaderProgramLayout layout, Func<long, string> name,
+                ForwardStagePair pair, int bufferIndex, int colorIndex, List<byte[]> programs,
+                List<AssetTypeValueField> replacements, int[] owners)
+            {
+                var (vertexRecord, vertex) = pair.Vertex;
+                var (pixelRecord, pixel) = pair.Pixel;
+                var vs = pair.Vs;
+                var ps = pair.Ps;
+                var properties = UnlitProperties(Items(Field(Field(candidate.Shader, "m_ParsedForm"), "m_PropInfo"), "m_Props"));
+                Require(!vs.Textures.Any(NeedsSeparateLighting) && !ps.Textures.Any(NeedsSeparateLighting),
+                    "Stereo vertex lighting cannot supply a probe, shadow or lightmap texture");
+                ValidateUnlitStage(candidate, vertexRecord, vertex, vs, 1, false, name, properties, false, stereoVertexLighting: true);
+                ValidateUnlitStage(candidate, pixelRecord, pixel, ps, 0, false, name, properties, false, stereoVertexLighting: true);
+                CheckLink(vertex, vs, pixel, ps);
+
+                var vertexBank = Buffer(vs, Lighting);
+                var lanes = QualifyDirection(vertexBank, vertex, vs, 1);
+                var pixelBank = ps.Buffers.SingleOrDefault(bank => bank.Layout.SourceBufferName == Lighting);
+                if (pixelBank != null) QualifyDirection(pixelBank, pixel, ps, 0);
+
+                var vertexCopy = vertexRecord.Clone();
+                if (vs.Buffers.Any(bank => bank.Layout.SourceBufferName == "$Globals" &&
+                    bank.Layout.Members.Any(member => member.Parameter.Semantic == LightColor)))
+                {
+                    Vector(Buffer(vs, "$Globals"), LightColor);
+                    CurrentUrpForwardAdapterProof.MigrateUnshadowedLighting(vertexRecord, vertexCopy, vertex,
+                        vs, name, _ => colorIndex, BufferName, ColorName, vertex: true);
+                    lanes[ColorRow] = 15;
+                    DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(vertex.Dxbc, 1, vertexBank.Register, lanes, vs.Plan.Textures);
+                }
+                else RenameLighting(vertex, vertexRecord, name);
+                BindLighting(vertexCopy, name, bufferIndex);
+                UnityBindings.Validate(vertex, vertexCopy, name);
+                vs = OriginalSpiPipelineSourceLayout.Read(vertexCopy, name, 1, true, false, false, vertex.Dxbc);
+
+                AssetTypeValueField pixelCopy = null;
+                if (pixelBank != null)
+                {
+                    pixelCopy = pixelRecord.Clone();
+                    RenameLighting(pixel, pixelRecord, name);
+                    BindLighting(pixelCopy, name, bufferIndex);
+                    UnityBindings.Validate(pixel, pixelCopy, name);
+                    ps = OriginalSpiPipelineSourceLayout.Read(pixelCopy, name, 0, true, false, false, pixel.Dxbc);
+                }
+                CheckLink(vertex, vs, pixel, ps);
+
+                var vertices = Items(Field(candidate.Pass, "progVertex"), "m_SubPrograms");
+                Store(vertexCopy, vertex.Encode(), layout, programs, owners);
+                vertices[vertices.IndexOf(vertexRecord)] = vertexCopy;
+                if (pixelCopy != null)
+                {
+                    var fragments = Items(Field(candidate.Pass, "progFragment"), "m_SubPrograms");
+                    Store(pixelCopy, pixel.Encode(), layout, programs, owners);
+                    replacements[fragments.IndexOf(pixelRecord)] = pixelCopy;
+                }
+
+                static bool NeedsSeparateLighting(OriginalSpsSourceTexture texture)
+                    => IsShadowInput(texture.BindingName) || texture.BindingName is "unity_Lightmap" or "unity_LightmapInd" or "unity_ShadowMask";
+
+                static int[] QualifyDirection(OriginalSpsSourceBuffer bank, UnityProgram program, OriginalSpiPipelineSourceLayout source, int stage)
+                {
+                    Require(bank.Register < D3D11CurrentUrpForwardAdapter.BindableConstantBufferCount &&
+                        bank.Layout.Members.Count == 1 && bank.Layout.Members[0].Parameter.Semantic == Direction,
+                        "Stereo vertex lighting requires a bindable direction-only bank in each consuming stage");
+                    return QualifyLightingBank(bank, program, source, false, false, true, stage: stage);
+                }
             }
 
             private static void Store(AssetTypeValueField record, byte[] encoded, ShaderProgramLayout layout,
@@ -1844,6 +2067,10 @@ namespace ShaderConversion
 
             private static int[] QualifyLightingBank(OriginalSpsSourceBuffer lighting, UnityProgram program, OriginalSpiPipelineSourceLayout layout,
                 bool volume, bool selector, bool directionOnly, int stage = 0, bool zeroVertexColors = false, bool sharedLights = false)
+                => QualifyLightingBank(lighting, program, layout, volume, selector, directionOnly, out _, stage, zeroVertexColors, sharedLights);
+
+            private static int[] QualifyLightingBank(OriginalSpsSourceBuffer lighting, UnityProgram program, OriginalSpiPipelineSourceLayout layout,
+                bool volume, bool selector, bool directionOnly, out ulong rows, int stage = 0, bool zeroVertexColors = false, bool sharedLights = false)
             {
                 Require(lighting.Layout.ByteSize == BufferBytes, "Directional lighting extent differs");
                 var masks = new int[BufferBytes / RowBytes];
@@ -1886,7 +2113,8 @@ namespace ShaderConversion
                     Require(probe.Layout.ByteSize == 112, "Directional proxy layout extent differs");
                     Vector(probe, "unity_ProbeVolumeParams", 0);
                 }
-                bool consumed = DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(program.Dxbc, stage, lighting.Register, masks, layout.Plan.Textures);
+                bool consumed = DxbcCurrentNonProxyVolume.RequireOnlyProvidedBufferReads(program.Dxbc, stage, lighting.Register,
+                    masks, layout.Plan.Textures, out rows);
                 Require(consumed || stage == 0 && !directionOnly, "No direct read of the lighting bank");
                 return masks;
             }
@@ -2019,7 +2247,7 @@ namespace ShaderConversion
 
             private static Dictionary<string, AssetTypeValueField> IndexAuthoredStages(ShaderProgramLayout layout,
                 AssetTypeValueField pass, string stage, Func<long, string> name, Func<string, bool> ownsArray,
-                bool requireStereoCoverage = false, bool allowIdenticalLightVertices = false, bool proveTiers = false)
+                bool requireStereoCoverage = false, bool allowIdenticalLightVertices = false, bool proveTiers = false, bool includePacked = false)
             {
                 var result = new Dictionary<string, AssetTypeValueField>(StringComparer.Ordinal);
                 Dictionary<string, (AssetTypeValueField first, int mask)> tiers = null;
@@ -2027,7 +2255,8 @@ namespace ShaderConversion
                 foreach (var record in layout.TargetRecords(pass, stage))
                 {
                     var global = Keywords(record, "m_GlobalKeywordIndices");
-                    if (!global.Contains(StereoOnly[0], StringComparer.Ordinal))
+                    if (!global.Contains(StereoOnly[0], StringComparer.Ordinal) &&
+                        !(includePacked && global.Contains("UNITY_SINGLE_PASS_STEREO", StringComparer.Ordinal)))
                     {
                         if (requireStereoCoverage)
                         {

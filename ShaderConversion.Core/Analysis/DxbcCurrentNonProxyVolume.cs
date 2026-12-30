@@ -148,8 +148,15 @@ namespace ShaderConversion.Core
 
         internal static bool RequireOnlyProvidedBufferReads(byte[] bytes, int stage, int buffer,
             IReadOnlyList<int> masks, IReadOnlyList<TextureSlot> textures)
+            => RequireOnlyProvidedBufferReads(bytes, stage, buffer, masks, textures, out _);
+
+        // Report the low rows used by the executable during the existing bounds walk.
+        // All rows, including those beyond the bit set, remain subject to validation.
+        internal static bool RequireOnlyProvidedBufferReads(byte[] bytes, int stage, int buffer,
+            IReadOnlyList<int> masks, IReadOnlyList<TextureSlot> textures, out ulong lowRows)
         {
             var source = DxbcOriginalPipelineFormat.BorrowForValidation(bytes, stage);
+            lowRows = 0;
             bool consumed = false;
             foreach (var instruction in source.Shader.Instructions)
             {
@@ -169,6 +176,7 @@ namespace ShaderConversion.Core
                     int read = D3D11OriginalSpiPipelineSource.ReadMask(instruction, position, textures);
                     Require(read != 0 && (read & ~masks[row]) == 0,
                         "A current SH program reads another lighting field, lane or padding word");
+                    if (row < 64) lowRows |= 1UL << row;
                     consumed = true;
                 }
             }

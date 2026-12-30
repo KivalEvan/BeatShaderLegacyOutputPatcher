@@ -24,6 +24,9 @@ namespace ShaderConversion
                 internal string Binding, LightMode, Queue;
                 internal int Owners, Index;
                 internal bool Enabled, Instanced, Reader, Unnamed, Referenced, RepairedEyes, TexelSize, Early;
+                internal List<byte[]> ProjectedPrograms;
+                internal bool OtherOwner;
+                internal HashSet<long> ParticleMaterials;
             }
 
             private readonly SortedDictionary<long, Capture> records = new SortedDictionary<long, Capture>();
@@ -112,6 +115,10 @@ namespace ShaderConversion
 
             internal void Read(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member, CancellationToken token)
             {
+                if (AdditionalForeground != null && (assets.file.GetAssetsOfType(AssetClassID.Camera).Count != 0 ||
+                    assets.file.GetAssetsOfType(AssetClassID.ReflectionProbe).Count != 0 ||
+                    assets.file.GetAssetsOfType(AssetClassID.SortingGroup).Count != 0))
+                    AdditionalForeground = null;
                 var mentions = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
                 var properties = new HashSet<string>(StringComparer.Ordinal);
                 var packedShaders = new List<long>();
@@ -128,10 +135,11 @@ namespace ShaderConversion
                     TextScale?.Consider(info.PathId, form);
                     foreach (var pair in ShaderSerializationSchema.NonModifiableTextures(shader)) properties.Add(Text(pair, "first"));
                     var subs = Items(form, "m_SubShaders");
+                    Directional?.ObserveLayeredShaderTags(subs);
                     if (CheckTrailQueue)
                         foreach (var sub in subs) ObserveTrailQueue(info.PathId, sub, subs.Count == 1 && !schema.IsPlayer);
                     bool canProduce = DiscoverLayers && !schema.IsPlayer;
-                    if ((canProduce || ForegroundPrefabs?.Count > 0) && subs.Count == 1)
+                    if ((canProduce || HasForeground || LateParticles) && subs.Count == 1)
                         ObserveLayerShader(info.PathId, subs[0], canProduce);
                     bool eligible = repairStaticEyes && !schema.IsPlayer && subs.Count == 1;
                     bool originalMono = false;
@@ -141,6 +149,10 @@ namespace ShaderConversion
                         var passes = Items(sub, "m_Passes");
                         foreach (var pass in passes)
                         {
+                            if (LateParticles && HasReservedMode(pass, StereoBlitResult.AfterTransparentColorLightMode))
+                                LateParticles = false;
+                            if (AdditionalForeground != null && HasReservedMode(pass, StereoBlitResult.AfterOpaqueCopyLightMode))
+                                AdditionalForeground = null;
                             if ((Prefix != null || DiscoverLayers) && HasReservedMode(pass))
                             {
                                 Prefix = null;
@@ -197,6 +209,11 @@ namespace ShaderConversion
                             });
                         }
                     }
+                    if (Directional != null && sharedViewport && repairStaticEyes && !member.Endianness && !schema.IsPlayer &&
+                        records.TryGetValue(info.PathId, out var color) && color.Index == 0 &&
+                        (!color.Unnamed || Directional.CanProjectUnlit) &&
+                        TryPackedProjection(color, member.UnityVersion, token))
+                        shader = color.Shader;
                     if (Directional != null && !Directional.TryRecordImportedDirectionalBase(
                         info.PathId, shader, schema, manager, assets, member))
                         Directional.RecordShader(info.PathId, shader, schema,
@@ -225,6 +242,8 @@ namespace ShaderConversion
                         token.ThrowIfCancellationRequested();
                         var tree = records.TryGetValue(id, out var capture) ? capture.Shader : manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
                         var packed = PackedSceneColorProof.Inspect(tree, aliases, capture?.Binding, token);
+                        if (capture != null && !packed.Reads.Any(r => r.Binding == capture.Binding && r.Spi && r.Verified))
+                            Directional?.Exclude(id);
                         foreach (var read in packed.Reads) Mention(read.Binding, id);
                         foreach (var name in packed.OtherNames)
                         {
@@ -273,8 +292,12 @@ namespace ShaderConversion
 
                 // The stock copy is shared. An independent consumer must keep its
                 // original opaque-only image, including bindings in player banks.
-                if (DiscoverLayers && hasAlpha && records.Count != 0 && !AliasAvailable("_CameraOpaqueTexture"))
+                if ((DiscoverLayers && hasAlpha || AdditionalForeground != null) && records.Count != 0 &&
+                    !AliasAvailable("_CameraOpaqueTexture"))
+                {
                     DiscoverLayers = false;
+                    AdditionalForeground = null;
+                }
                 if (Directional?.HasOpaqueDepthCandidate == true)
                     Directional.OpaqueDepthAliasAvailable = AliasAvailable(StereoBlitResult.OpaqueDepthTexture);
                 if (AllowBlitDepth && mentions.TryGetValue(OriginalSpiCaptureCameraAliasProof.DepthTexture, out var readersOfDepth) &&
@@ -495,6 +518,7 @@ namespace ShaderConversion
                 {
                     int queue = RenderQueue(Number(material, "m_CustomRenderQueue"), c.Queue);
                     Require(queue >= 0, "Unknown scene-color reader queue");
+                    if (LateParticles && (queue != 3000 || chartSkybox || Overrides(material))) c.OtherOwner = true;
                     if (queue >= FirstTransparent) firstLateReader = Math.Min(firstLateReader, queue);
                     else
                     {
@@ -540,7 +564,7 @@ namespace ShaderConversion
                     // An omitted unread capture exposes an ordinary repair candidate on the
                     // next load. Apply the same opted-in repair while the capture is still indexed.
                     List<byte[]> pending = null;
-                    if (repairStaticEyes && !c.Schema.IsPlayer && (!c.Reader
+                    if (c.ProjectedPrograms == null && repairStaticEyes && !c.Schema.IsPlayer && (!c.Reader
                         || c.Passes.Children.Any(pass => SceneColorTextureArray.HasLegacySelector(pass, c.Binding)))
                         && MarkerlessStaticSpiRepair.TryPrepare(c.Shader, member.UnityVersion, sharedViewport, c.Reader,
                             out var repaired, out pending, out _))
@@ -559,43 +583,39 @@ namespace ShaderConversion
                         continue;
                     }
                     Require(c.Enabled, "Capture needs a different producer");
+                    // The host publishes and retires this name. It must never replace
+                    // an existing camera input, even when that input's reader is off.
+                    if (ReservedCaptureBinding(c.Binding))
+                        throw new UnsupportedShaderException($"Scene color cannot publish reserved binding [{c.Binding}]");
                     if (c.Index == -1)
                         Require(records.Values.Any(owner => owner.Index >= 0 && !owner.Unnamed &&
                             owner.Enabled && owner.Reader && owner.Binding == c.Binding), "Missing independent capture producer");
-                    if (!c.Schema.IsPlayer) VerifyReads(c, member.UnityVersion, pending);
+                    if (!c.Schema.IsPlayer && c.ProjectedPrograms == null) VerifyReads(c, member.UnityVersion, pending);
                     names.Add(c.Binding);
                     if (c.TexelSize) sizes.Add(c.Binding + "_TexelSize");
                 }
-                // Keep the foreground out of the snapshot without another screen copy.
-                // Equal source queues remain tied, including across material owners.
-                int readerQueues = earlyReaders.Count;
-                if (foreground != null && readerQueues != 0)
-                    TryAppendForeground(manager, assets, token);
-                int nextQueue = FirstTransparent;
-                foreach (var owners in earlyReaders.Values)
-                {
-                    foreach (var owner in owners)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        SetNumber(Field(owner.material, "m_CustomRenderQueue"), nextQueue);
-                        byte[] data = owner.material.WriteToByteArray(member.Endianness);
-                        assets.file.GetAssetInfo(owner.id).SetNewData(data);
-                        member.Objects[owner.id].Payload = BundleScriptStripper.ObjectSpan.FromBytes(data);
-                        if (nextQueue - FirstTransparent < readerQueues) ++result.DeferredCaptureMaterials;
-                        else ++result.DeferredForegroundMaterials;
-                    }
-                    ++nextQueue;
-                }
+                // Wait until other shader repairs have selected their owners. Foreground variants
+                // must be derived from untouched programs and keep their original material slots.
+                pendingOpaqueOrder = opaqueForeground?.Materials.Count > 0 && earlyReaders.Count != 0 &&
+                    names.Count == 1 && !interleaved && Prefix == null && readerOwners != null;
+                if (!pendingOpaqueOrder) DeferQueues(manager, assets, member, result, token);
+                var late = LateParticles && earlyReaders.Count == 0 && !member.Endianness && Prefix == null &&
+                    !interleaved ? ParticleCapture() : null;
                 foreach (var c in records.Values)
                 {
                     token.ThrowIfCancellationRequested();
                     if (c.Index >= 0)
                     {
-                        if (!member.Endianness && Directional?.CanComposeCapture(c.Id, c.Reader) == true)
+                        Require(c.ProjectedPrograms == null || c.Reader && !c.Instanced && (!c.Unnamed || !c.Early) &&
+                            Directional.CanComposeCapture(c.Id, true),
+                            "Projected capture requires a native non-instanced forward pass");
+                        if (!member.Endianness && (!c.Schema.IsPlayer || !c.Early && !c.Instanced && c.Index == 0 && c.Unnamed) &&
+                            Directional?.CanComposeCapture(c.Id, c.Reader) == true)
                         {
                             var blend = Directional.RequiredSpriteBlend(c.Id);
-                            c.Shader = Directional.ComposeStereo(c.Id, c.Shader, null, member.UnityVersion, VerifyCapture,
-                                unreadCapture: !c.Reader);
+                            c.Shader = Directional.ComposeStereo(c.Id, c.Shader, c.ProjectedPrograms, member.UnityVersion, VerifyCapture,
+                                requireForward: c.ProjectedPrograms != null, unreadCapture: !c.Reader);
+                            Require(c.Shader != null, "Projected capture failed its native forward proof");
                             c.Passes = PassArray(c.Shader);
 
                             void VerifyCapture(AssetTypeValueField shader)
@@ -609,7 +629,9 @@ namespace ShaderConversion
                                     foreach (var other in records.Values)
                                         Require(other == c || other.Binding != c.Binding, "Another shader uses the capture");
                                 }
-                                if (!c.Reader) return;
+                                // PackedSceneColorProof already verified the source SPI reads.
+                                // This composition changes only the draw's LightMode.
+                                if (!c.Reader || c.Schema.IsPlayer) return;
                                 VerifyReads(new Capture { Shader = shader, Passes = PassArray(shader), Schema = c.Schema,
                                     Binding = c.Binding, Index = c.Index, Instanced = c.Instanced, TexelSize = c.TexelSize },
                                     member.UnityVersion, null, blend);
@@ -625,11 +647,19 @@ namespace ShaderConversion
                         }
                         var remaining = new List<AssetTypeValueField>(c.Passes.Children);
                         remaining.RemoveAt(c.Index);
+                        if (c == late && CanUseTransparentColor(remaining[0]))
+                        {
+                            AppendPair(ShaderFields.Array(Field(Field(Field(remaining[0], "m_State"), "m_Tags"), "tags")),
+                                "LIGHTMODE", StereoBlitResult.AfterTransparentColorLightMode);
+                            result.TransparentParticleBinding = c.Binding;
+                            result.RequiredInputs |= StereoRenderingInputs.TransparentParticleColor;
+                        }
                         ReplaceArray(c.Passes, remaining);
                         ++result.RemovedGrabPasses;
                     }
                     if (c.Reader && c.Unnamed && names.Contains(c.Binding)) result.ApproximatedPerObjectCapture = true;
                     if (c.RepairedEyes) ++result.RepairedEyeShaders;
+                    if (pendingOpaqueOrder && c.Early) continue;
                     byte[] bytes = c.Shader.WriteToByteArray(member.Endianness);
                     assets.file.GetAssetInfo(c.Id).SetNewData(bytes);
                     member.Objects[c.Id].Payload = BundleScriptStripper.ObjectSpan.FromBytes(bytes);
@@ -688,6 +718,76 @@ namespace ShaderConversion
                 result.ApproximatedInterleavedCapture = interleaved;
             }
 
+            private static bool ReservedCaptureBinding(string name)
+            {
+                if (name.IndexOf('\0') >= 0 || name.StartsWith("unity_", StringComparison.Ordinal) ||
+                    name.StartsWith("BSLOP_", StringComparison.Ordinal) || name.StartsWith("_BSLOP_", StringComparison.Ordinal))
+                    return true;
+                const string size = "_TexelSize";
+                if (name.EndsWith(size, StringComparison.Ordinal))
+                    name = name.Substring(0, name.Length - size.Length);
+                return StereoBlitResult.IsPlayerTexture(name) || StereoBlitResult.IsBloomFogInput(name) ||
+                    name is "_MotionVectorTexture" or "_BlitTexture" or "_ShadowMapTexture";
+            }
+
+            private void DeferQueues(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member,
+                StereoBlitResult result, CancellationToken token)
+            {
+                // Keep the foreground out of the snapshot without another screen copy.
+                // Equal source queues remain tied, including across material owners.
+                int readerQueues = earlyReaders.Count;
+                if (legacyForeground != null && readerQueues != 0)
+                    TryAppendForeground(manager, assets, token);
+                int nextQueue = FirstTransparent;
+                foreach (var owners in earlyReaders.Values)
+                {
+                    foreach (var owner in owners)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        SetNumber(Field(owner.material, "m_CustomRenderQueue"), nextQueue);
+                        byte[] data = owner.material.WriteToByteArray(member.Endianness);
+                        assets.file.GetAssetInfo(owner.id).SetNewData(data);
+                        member.Objects[owner.id].Payload = BundleScriptStripper.ObjectSpan.FromBytes(data);
+                        if (nextQueue - FirstTransparent < readerQueues) ++result.DeferredCaptureMaterials;
+                        else ++result.DeferredForegroundMaterials;
+                    }
+                    ++nextQueue;
+                }
+            }
+
+            private static bool TryPackedProjection(Capture c, string version, CancellationToken token)
+            {
+                bool Reads(AssetTypeValueField p, string key) => Items(p, "m_NameIndices").Any(t => Text(t, "first") == key);
+                var passes = c.Passes.Children;
+                // An anonymous grab samples the framebuffer at this draw. Only compose
+                // its single transparent reader. Keep the per-object capture warning.
+                if (c.Unnamed && (passes.Count != 2 || RenderQueue(-1, c.Queue) < FirstTransparent)) return false;
+                if (passes.Count < 2 || !CaptureMode(passes[1]).Equals("ForwardBase", StringComparison.OrdinalIgnoreCase) || !Reads(passes[1], c.Binding) ||
+                    !Reads(passes[1], "unity_StereoScaleOffset") || !Reads(passes[1], "UNITY_SINGLE_PASS_STEREO") ||
+                    Reads(passes[1], "STEREO_INSTANCING_ON")) return false;
+                if (c.Unnamed && !StereoBlitRule.HasPackedFragmentEye(passes[1])) return false;
+                var shader = c.Shader.Clone();
+                var form = Field(shader, "m_ParsedForm");
+                var projected = ShaderFields.Array(Field(Items(form, "m_SubShaders").Single(), "m_Passes"));
+                var layout = ShaderProgramLayout.Read(shader, c.Schema.EntrySize, version, true);
+                Require(!layout.IsMixed, "Multiple platform banks for a capture");
+                var programs = layout.TargetPrograms;
+                var props = ShaderMaterialProperties.Read(Items(Field(form, "m_PropInfo"), "m_Props"), version);
+                for (int i = 1; i < projected.Children.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var p = projected.Children[i];
+                    if (!Reads(p, c.Binding)) continue;
+                    Require((i == 1 || CaptureMode(p).Equals("ForwardAdd", StringComparison.OrdinalIgnoreCase)) &&
+                        StereoBlitRule.Append(p, c.Binding, props, programs, capturedScene: true, doubleWide: true)
+                            == StereoBlitStatus.Added, "Could not convert packed scene color");
+                }
+                c.Shader = shader;
+                c.Passes = projected;
+                c.ProjectedPrograms = programs;
+                return true;
+            }
+
             private void VerifyReads(Capture capture, string version, List<byte[]> pending, SpriteBlendPlan blend = null)
             {
                 var layout = ShaderProgramLayout.Read(capture.Shader, capture.Schema.EntrySize, version, true);
@@ -729,18 +829,17 @@ namespace ShaderConversion
                         throw new ShaderValidationException("Unknown capture name index");
                     var vertexRows = Items(Field(pass, "progVertex"), "m_SubPrograms");
                     var fragmentRows = Items(Field(pass, "progFragment"), "m_SubPrograms");
-                    // The same verified 2D -> two-layer transformation also works for
-                    // captured meshes with a single, non-instanced MONO program pair.
-                    if (!capture.Instanced && vertexRows.Count == 1 && fragmentRows.Count == 1 &&
-                        Items(vertexRows[0], "m_GlobalKeywordIndices").Count == 0 &&
-                        Items(fragmentRows[0], "m_GlobalKeywordIndices").Count == 0)
+                    if (!StereoBlitRule.HasStereoSelector(vertexRows, Name) && !StereoBlitRule.HasStereoSelector(fragmentRows, Name))
                     {
                         var props = ShaderMaterialProperties.Read(Items(Field(Field(capture.Shader, "m_ParsedForm"),
                             "m_PropInfo"), "m_Props"), version);
-                        Require(StereoBlitRule.Append(pass, capture.Binding, props, programs, capturedScene: true) == StereoBlitStatus.Added,
+                        // Generation checks every reachable stage link, including stage-local
+                        // features. A second exact keyword join would reject those links.
+                        Require(blend == null && StereoBlitRule.Append(pass, capture.Binding, props, programs,
+                            capturedScene: true, instancedOwner: capture.Instanced) == StereoBlitStatus.Added,
                             "Could not generate a verified capture pair");
-                        names.Clear();
-                        foreach (var pair in Items(pass, "m_NameIndices")) names.Add(Number(pair, "second"), Text(pair, "first"));
+                        witnessed = true;
+                        continue;
                     }
                     (string Keywords, long Tier)? Key(AssetTypeValueField row)
                     {

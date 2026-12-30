@@ -6,6 +6,16 @@ namespace ShaderConversion
 {
     internal static class ShaderFields
     {
+        internal static bool SameProgramField(AssetTypeValueField a, AssetTypeValueField b, bool ignoreTier = false)
+        {
+            if (a.TemplateField != b.TemplateField || a.Children.Count != b.Children.Count) return false;
+            if (a.Value?.ValueType != AssetValueType.Array && !Equals(a.Value?.AsObject, b.Value?.AsObject)) return false;
+            for (int i = 0; i < a.Children.Count; ++i)
+                if (!(ignoreTier && a.Children[i].FieldName == "m_ShaderHardwareTier") &&
+                    !SameProgramField(a.Children[i], b.Children[i])) return false;
+            return true;
+        }
+
         internal static void Require(bool condition, string message)
         { if (!condition) throw new UnsupportedShaderException(message); }
 

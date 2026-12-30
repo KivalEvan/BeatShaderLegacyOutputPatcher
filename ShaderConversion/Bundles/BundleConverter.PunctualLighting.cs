@@ -66,7 +66,8 @@ namespace ShaderConversion
                 bool punctual = (inputs & StereoRenderingInputs.PunctualLighting) != 0;
                 bool reflections = nativeVariants && allowLighting && (inputs & StereoRenderingInputs.ReflectionLighting) != 0 &&
                     assets.file.GetAssetsOfType(AssetClassID.ReflectionProbe).Any();
-                if (!punctual && !FragmentLights && !reflections) return;
+                bool layered = nativeVariants && allowLighting && sharedViewport && unshadowedMeshFallback;
+                if (!punctual && !FragmentLights && !reflections && !layered) return;
                 // Only specialize roles requested by the consumer and present in this bundle.
                 // A light may start inactive and appear through a later prefab or animation.
                 packedRealtimePoints = punctual && rangeRelative && nativeVariants &&
@@ -82,6 +83,7 @@ namespace ShaderConversion
                     long type = Number(field);
                     directionalOnly &= type == 1;
                     hasDirectional |= type == 1;
+                    if (layered && type == 1) RecordLayeredLight(manager, assets, light.PathId, value);
                     if (FragmentLights && type is 0 or 2)
                     {
                         ++localLights;
@@ -92,8 +94,9 @@ namespace ShaderConversion
                     spot |= punctual && type == 0;
                     point |= punctual && type == 2;
                     if (packedRealtimePoints && !PackedRealtimePoint(value, type)) packedRealtimePoints = false;
-                    if (!directionalOnly && !FragmentLights && (!punctual || point && spot)) break;
+                    if (!layered && !directionalOnly && !FragmentLights && (!punctual || point && spot)) break;
                 }
+                FinishLayeredLightGroups(assets);
                 sharedFragmentLights &= localLights != 0;
                 perObjectFragmentLights &= localLights != 0;
                 // A reflection can use the base directional pair without any four-light inputs.
@@ -106,7 +109,7 @@ namespace ShaderConversion
 
             // Retain the archive's own, one-based Unity resource reference. A path by
             // itself is insufficient evidence and adding a new dependency is unnecessary.
-            private static int FindDefaultResources(AssetsFile file)
+            internal static int FindDefaultResources(AssetsFile file)
             {
                 var entries = file.Metadata.Externals;
                 int id = 0;
@@ -180,6 +183,15 @@ namespace ShaderConversion
                     var pass = candidate.Additional;
                     bool projected = isSpot && SpotResourceFileId > 0 && !candidate.Shader["m_NonModifiableTextures"].IsDummy;
                     var names = ReadPassNames(pass);
+                    long projectedEye = -1;
+                    if (candidate.PackedStereo && !names.ContainsValue(StereoOnly[0]) && names.ContainsValue("UNITY_SINGLE_PASS_STEREO"))
+                    {
+                        pass = pass.Clone();
+                        projectedEye = names.Keys.Max() + 1;
+                        Require(projectedEye <= ushort.MaxValue, "Stereo keyword space exhausted");
+                        AppendPair(Array(Field(pass, "m_NameIndices")), StereoOnly[0], (int)projectedEye);
+                        names.Add(projectedEye, StereoOnly[0]);
+                    }
                     string Name(long index) => ResolveName(names, index);
                     int count = candidate.Instanced ? 2 : 1;
                     var vertices = new List<AssetTypeValueField>(count);
@@ -214,8 +226,14 @@ namespace ShaderConversion
 
                     void PreparePair(string[] selector, bool instanced)
                     {
-                        var vertex = ReadStage(candidate, layout, pass, selector, Name, "progVertex", 16);
-                        var pixel = ReadStage(candidate, layout, pass, selector, Name, "progFragment", 18);
+                        (AssetTypeValueField Record, UnityProgram Program) vertex, pixel;
+                        if (projectedEye >= 0)
+                            ProjectLightingPair(candidate, layout, pass, Name, selector, 16, projectedEye, out vertex, out pixel);
+                        else
+                        {
+                            vertex = ReadStage(candidate, layout, pass, selector, Name, "progVertex", 16);
+                            pixel = ReadStage(candidate, layout, pass, selector, Name, "progFragment", 18);
+                        }
                         Require(Number(vertex.Record, "m_ShaderRequirements") == Number(pixel.Record, "m_ShaderRequirements"),
                             "Punctual stage capabilities differ");
                         var vs = OriginalSpiPipelineSourceLayout.Read(vertex.Record, Name, 1, true, instanced, false, vertex.Program.Dxbc);

@@ -4,11 +4,13 @@ This experimental integration lets [Vivify at e808fab](https://github.com/Steven
 
 The [patch](Vivify-1.47.patch) connects the [loader](BSLOP/BlitBundleLoader.cs) to StevenTheDemon's fork and adjusts camera, capture and effect lifetimes. Vivify owns chart events, prefab pools and the URP renderer. This integration runs independently of `ShaderConversion.Unity.dll` and `BeatShaderRuntime.dll`.
 
+The [shared URP library](../../ShaderConversion.URP/README.md) supplies the camera and lighting inputs required by converted assets. Leave stock draws, material passes and quality settings under the current game's control. For example, a fullscreen effect can still read the correct opaque depth even when the current game no longer includes its saber blades in that image.
+
 ## Use the integration
 
 Use Beat Saber `1.47.0_38915`, Unity `6000.3.19f1`, Direct3D 11 and active Single Pass Instanced XR. The [manifest](Vivify.manifest.json) lists the required mods. Map dependencies are separate.
 
-1. [Build the plugin](#build-from-source) against the matching game and mod references. With the game closed, back up any files you will replace. Keep one `Plugins/Vivify.dll`. Put the matching `ShaderConversion.dll`, `ShaderConversion.Core.dll` and [player-compatible dependencies](../../ShaderConversion/DEPENDENCY-LICENSES.txt) in `Libs`.
+1. [Build the plugin](#build-from-source) against the matching game and mod references. With the game closed, back up any files you will replace. Keep one `Plugins/Vivify.dll`. Put the matching `ShaderConversion.dll`, `ShaderConversion.Core.dll`, `ShaderConversion.URP.dll` and [player-compatible dependencies](../../ShaderConversion/DEPENDENCY-LICENSES.txt) in `Libs`.
 2. Load a level normally with Heck debug mode off. Look for `[BSLOP] Vivify source=` in the game log. Use the table below if the line is missing.
 3. Inspect the scene and fullscreen effects in each eye at the times the chart uses them. Check any `[BSLOP] Vivify degraded` lines against the [rendering contract](../../docs/VIVIFY.md#read-the-setup-log).
 
@@ -27,7 +29,7 @@ Both normal Windows 2021 paths require a nonzero `_windows2021` checksum. A miss
 
 ## Build from source
 
-Use a clean, disposable copy of the pinned fork. The project reads the patched source directly and emits one plugin. It never runs the upstream installer. Supply a matching game with the mod references available under `Plugins`. Set `-p:PluginsDir=/path/to/refs` to supply them from another directory. Use the same .NET SDK for both builds.
+Use a clean, disposable copy of the pinned fork. The project reads the patched source directly and emits one plugin. It never runs the upstream installer. Supply a matching game with the mod references available under `Plugins`. Set `-p:PluginsDir=/path/to/refs` to supply them from another directory. Use one .NET SDK for the converter, shared library and plugin.
 
 From the BSLOP root in fish, set `fork` to the directory containing the fork's `Vivify.sln`.
 
@@ -35,17 +37,20 @@ From the BSLOP root in fish, set `fork` to the directory containing the fork's `
 set fork "/absolute/path/to/Vivify-e808fab"
 set game "/absolute/path/to/Beat Saber"
 set patchfile "$PWD/Integrations/Vivify/Vivify-1.47.patch"
+set libs "$PWD/ShaderConversion/bin/Release/netstandard2.0"
+set urp "$PWD/ShaderConversion.URP/bin/Release/net472/ShaderConversion.URP.dll"
 
 patch --dry-run --fuzz=0 --batch -d "$fork" -p1 -i "$patchfile"
 and patch --fuzz=0 --batch -d "$fork" -p1 -i "$patchfile"
 and dotnet build ShaderConversion/ShaderConversion.csproj -c Release
+and dotnet build ShaderConversion.URP -c Release "-p:BeatSaberDir=$game" "-p:BSLOPLibs=$libs"
 and dotnet build Integrations/Vivify/Vivify.csproj -c Release \
-    "-p:VivifyDir=$fork" "-p:BeatSaberDir=$game"
+    "-p:VivifyDir=$fork" "-p:BeatSaberDir=$game" "-p:SceneInputsAssembly=$urp"
 ```
 
 The plugin is written to `Integrations/Vivify/bin/Release/net48/Vivify.dll`. The converter pair is in `ShaderConversion/bin/Release/netstandard2.0/`.
 
-To use an existing matching converter pair, set `-p:BSLOPLibs=/path/to/Libs`. Check for compatible copies of `AssetsTools.NET`, `K4os.Compression.LZ4`, `System.Buffers`, `System.Memory`, `System.Numerics.Vectors` and `System.Runtime.CompilerServices.Unsafe` in the player. Use .NET Framework compatible builds of these dependencies. The .NET Standard build can select different NuGet binaries.
+Use one copy of the URP library for all mods. For a prebuilt set, pass `-p:BSLOPLibs=/path/to/Libs` to the Vivify build. It looks for all three BSLOP DLLs there unless you set `SceneInputsAssembly` separately. Check for compatible copies of `AssetsTools.NET`, `K4os.Compression.LZ4`, `System.Buffers`, `System.Memory`, `System.Numerics.Vectors` and `System.Runtime.CompilerServices.Unsafe` in the player. Use .NET Framework compatible builds of these dependencies. The .NET Standard build can select different NuGet binaries.
 
 Keep [the upstream license](LICENSE.Vivify.txt), the [BSLOP license](../../LICENSE), [dependency licenses](../../ShaderConversion/DEPENDENCY-LICENSES.txt) and [third-party notices](../../ShaderConversion.Core/THIRD-PARTY-NOTICES.txt) with redistributed files.
 

@@ -9,6 +9,16 @@ namespace ShaderConversion.Core
     // Preserve one original UInt32 index definition and every structured field read.
     internal static class DxbcProceduralParticleProof
     {
+        internal static OriginalProceduralParticleInstancingPlan TransformPlan(byte[] bytes, int baseSlot, bool paired = false)
+        {
+            var sections = ParseContainer(bytes);
+            var inputs = DecodeSignature(sections.Single(s => s.Tag == "ISGN").Data);
+            var outputs = DecodeSignature(sections.Single(s => s.Tag == "OSGN").Data);
+            var input = DxbcInstanceStageProof.Carrier(inputs, true);
+            return new OriginalProceduralParticleInstancingPlan(baseSlot, (int)input.Register,
+                outputs.Any(IsOrdinaryCarrier), paired);
+        }
+
         internal static Instruction RequireReadable(Shader shader, ProgramRetargetingPlan plan,
             Dictionary<uint, Tuple<uint, bool>> declarations, Instruction carrier)
         {
@@ -84,9 +94,9 @@ namespace ShaderConversion.Core
                 else if (instruction.Operands.Take(DxbcStructuredControlFlow.DestinationCount(instruction.Opcode))
                     .Any(o => IsRegister(o, Temp, register) && (o.Components & indexMask) != 0)) live = false;
             }
-            Require(inputReads == (carrier == null ? 1 : 2) && baseReads == 1 && loads == (particle.ShadowCaster && !particle.AlphaBlend ? 4 : 5)
+            Require(inputReads == (carrier == null ? 1 : 2) && baseReads == 1 && loads == (particle.TransformOnly || particle.ShadowCaster && !particle.AlphaBlend ? 4 : 5)
                 && readWords.SetEquals(particle.ReadableWordOffsets), "Incomplete original particle index or structured field reads");
-            Require(body.Count(i => i.Opcode == Rcp) == (particle.ShadowCaster || particle.ReconstructForwardInverse ? 1 : 0)
+            if (!particle.TransformOnly) Require(body.Count(i => i.Opcode == Rcp) == (particle.ShadowCaster || particle.ReconstructForwardInverse ? 1 : 0)
                 && body.Count(i => i.Opcode == Ubfe) == (particle.ShadowCaster ? 0 : 1), "Unqualified original particle inverse/color arithmetic cohort");
             return add;
         }

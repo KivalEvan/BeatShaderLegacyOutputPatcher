@@ -83,10 +83,15 @@ namespace ShaderConversion.Core
                     || IsSignatureOnlyCarrier(shader, plan.Stage == 1 ? outputs : inputs, plan.Stage == 1),
                     "Original instance transfer was declared absent but has a declared or consumed carrier");
             var proof = new DxbcInstanceStageProof { InputRegister = input == null ? -1 : (int)input.Register };
-            Require(shader.Instructions.Count(i => i.Opcode == Ret) == 1 && shader.Instructions.Last().Opcode == Ret
+            // A terminating fragment arm has no outgoing carrier. The existing
+            // intersection at endif can only discard facts from that arm. Never
+            // relax the single return required to prove a vertex carrier write.
+            int returns = shader.Instructions.Count(i => i.Opcode == Ret);
+            Require((returns == 1 || plan.Stage == 0 && !instance.AllowsInstanceIndependentLoops) && shader.Instructions.Last().Opcode == Ret
                 && !shader.Instructions.Any(i => (!instance.AllowsInstanceIndependentLoops && (i.Opcode == 48 || i.Opcode == 22 || i.Opcode == Break || i.Opcode == 3)) || DxbcStructuredControlFlow.IsSwitchToken(i.Opcode)),
-                "Original instance definitions require acyclic IF/ELSE flow and one terminal return");
+                "Original instance definitions require supported structured control flow and a terminal return");
             var flow = DxbcStructuredControlFlow.Create(shader);
+            if (returns > 1) DxbcAcyclicOutputProof.RequirePixelWrittenAtReturns(shader, outputs, flow);
             var inputDeclarations = shader.Instructions.Where(i => i.Opcode >= 95 && i.Opcode <= 100 && i.Operands[0].Kind == Input && input != null && i.Operands[0].Indices.Last().Immediate == input.Register).ToArray();
             Require(inputDeclarations.Length == (instance.RequiresGenuineVertexInstanceId || instance.BaseBufferRegister.HasValue ? 1 : 0), "Instance carrier declaration/use mismatch");
             if (inputDeclarations.Length != 0)

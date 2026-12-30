@@ -317,7 +317,7 @@ namespace ShaderConversion
             {
                 var original = record.Clone();
                 var edits = new List<BufferBindingEdit>();
-                var layout = NativeCameraGlobals.Merge(record, name, index, edits, program.Version, includeQualifiedFog: true);
+                var layout = NativeCameraGlobals.Merge(record, name, index, edits, program.Version);
                 program.Bindings = UnityBindings.Rewrite(program, original, name, edits, new HashSet<string>());
                 UnityBindings.Validate(program, record, name);
                 var dxbc = DxbcOriginalPipelineFormat.Parse(program.Dxbc, stage);

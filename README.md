@@ -12,7 +12,9 @@ Convert supported shaders from Unity's Built-in Render Pipeline (BiRP) for use i
 
 BSLOP can run in a tool or inside a mod while a level loads. It inspects the original archive, rewrites eligible programs and checks the result before Unity loads it. URP then draws compatible materials through its normal passes. Effects that read a live camera image, per-eye matrices or lighting still need a producer at draw time.
 
-**Vivify** uses the [chart-aware loader](Integrations/Vivify/README.md#which-bundle-loads) for Windows 2021 bundles. It verifies the original checksum, prepares the selected chart in memory and leaves the map files untouched. It uses Vivify's renderer for live inputs. **Prefab mods** can use the [Unity adapter and Beat Shader Runtime](docs/RENDERING.md) when they need those services.
+BSLOP adapts the bundle to the current game. If a new game version changes how its own objects render, leave that behavior intact. Record the difference separately when [comparing versions](verification/release-cases.md).
+
+**Vivify** uses the [chart-aware loader](Integrations/Vivify/README.md#which-bundle-loads) for Windows 2021 bundles. It verifies the original checksum, prepares the selected chart in memory and leaves the map files untouched. The renderer requests scene inputs from [ShaderConversion.URP](ShaderConversion.URP/README.md). Saber, note, wall and environment mods can use the same library without a chart. Mods that need prefab binding and registration services can use the [Unity adapter and Beat Shader Runtime](docs/RENDERING.md).
 
 **0.1.0 · experimental** · Runtime target **Beat Saber 1.47.0** (build 38915), Unity 6000.3.19f1, URP 17.3 with Render Graph, Windows Direct3D 11. Shader coverage depends on the compiled programs, serialized layout and available inputs.
 
@@ -51,7 +53,10 @@ flowchart TD
     Input --> Prepared["Prepare prefab inputs"]
     Input --> Chart["Prepare with chart events"]
     Chart --> Vivify["Vivify loads and schedules effects"]
-    Vivify --> Views["Check each target view"]
+    Input --> Scene["Custom mod prepares a scene"]
+    Scene --> Shared["ShaderConversion.URP<br/>Requested camera inputs"]
+    Vivify --> Shared
+    Shared --> Views["Check each target view"]
     Tool --> Report["Bytes and diagnostics"]
     Direct -->|Service-free| Load["Mod loads the archive"]
     Prepared -->|Prepared| Load
@@ -61,10 +66,11 @@ flowchart TD
 | Goal | Start with |
 | --- | --- |
 | Convert or inspect a bundle in a tool | [`BundleConverter.ConvertAsync`](ShaderConversion/README.md#start-here) and the .NET Standard 2.0 libraries. |
+| Supply scene color, depth or lighting from a mod's own renderer feature | [Shared URP inputs](ShaderConversion.URP/README.md). Each mod keeps its own asset handles and shares the installed producer library. |
 | Load Windows 2021 Vivify scenes and fullscreen effects in Beat Saber 1.47 | [Vivify integration](Integrations/Vivify/README.md), [stereo preparation contract](docs/VIVIFY.md) and [scene limitations](docs/COVERAGE.md#what-still-blocks-a-load-or-draw). |
 | Load only a complete conversion that needs no extra shader services | [`BundleConverter.ConvertForDirectLoad`](docs/CONVERSION.md#choosing-an-entry-point). A rejection can still qualify for a prepared route. |
 | Handle a bundle without shaders or explicitly strip serialized scripts | [`BundleUpdater`](ShaderConversion/Bundles/BundleUpdater.cs). Script removal is opt-in and cannot recreate the original behavior. |
-| Use live inputs, extra cameras or independent renderer groups | [Integrate a consuming mod](RuntimeMod/README.md#prepared-consumer-flow) with the [Unity adapter](ShaderConversion.Unity/README.md#prepared-compatibility-groups). |
+| Bind prepared prefab groups, manage camera registrations or handle partial rendering | [Integrate a consuming mod](RuntimeMod/README.md#prepared-consumer-flow) with the [Unity adapter](ShaderConversion.Unity/README.md#prepared-compatibility-groups). |
 | Diagnose a specific rendering failure | [Trace one renderer](docs/RENDERING.md#trace-one-renderer) and check the [preview tool](PreviewMod/README.md). |
 
 ### Calling the library
@@ -105,7 +111,7 @@ A **prefab** registration reports **Working**, **Degraded** or **Blocked** for e
 dotnet run --project verification/ShaderConversion.RegressionTests -c Release
 ```
 
-The portable checks run without the game. The [development guide](docs/DEVELOPMENT.md) covers the full solution, the optional [pass-routing helper](ShaderConversion.UrpPassRouting/README.md) and game references. See [player checks](verification/release-cases.md) for what needs an actual player.
+The portable checks run without the game. Use the [standalone Unity harness](verification/StandaloneUnity/README.md) to compare a prefab or material across legacy BiRP, Unity 6.3 BiRP and Unity 6.3 URP. Then use [in-game checks](verification/release-cases.md) for authored events, live camera inputs and gameplay. The [development guide](docs/DEVELOPMENT.md) covers the full solution, the optional [pass-routing helper](ShaderConversion.UrpPassRouting/README.md) and game references.
 
 ## License
 

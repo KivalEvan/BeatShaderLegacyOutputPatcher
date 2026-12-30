@@ -29,7 +29,10 @@ namespace ShaderConversion
                         Route = ForwardRoute.UnshadowedMesh, RequiresRenderer = true });
                     return true;
                 }
-                var authored = ReadAuthoredSelectors(pass, out bool hasInstancing, key => key is
+                var names = Items(pass, "m_NameIndices");
+                bool packed = repairForwardEyes && sharedViewport && nativeVariants && schema.EntrySize != 8 &&
+                    HasName(names, "UNITY_SINGLE_PASS_STEREO") && !HasName(names, StereoOnly[0]);
+                var authored = ReadAuthoredSelectors(pass, out bool hasInstancing, key => packed && key == "UNITY_SINGLE_PASS_STEREO" || key is
                     "DIRECTIONAL" or "SHADOWS_SCREEN" or "LIGHTPROBE_SH" or "STEREO_INSTANCING_ON" or "VERTEXLIGHT_ON" or "_EMISSION");
                 if (authored == null || hasInstancing || authored.Any(selector =>
                     selector.Local.Any(key => key is not ("_NORMALMAP" or AlphaBlendKeyword or PremultiplyKeyword)) ||
@@ -47,7 +50,7 @@ namespace ShaderConversion
                     shaderNames.UnionWith(Items(variantPass, "m_NameIndices").Select(row => Text(row, "first")));
                 candidates.Add(id, new Candidate { Shader = shader, Pass = pass, Schema = schema,
                     Route = ForwardRoute.UnshadowedMesh, RequiresRenderer = true, AuthoredSelectors = authored,
-                    MeshShaderNames = shaderNames });
+                    MeshShaderNames = shaderNames, PackedStereo = packed });
                 return true;
 
                 static bool QualifiedSubshader(AssetTypeValueField sub, bool primary)
@@ -154,12 +157,18 @@ namespace ShaderConversion
                 adapted.Pass = pass;
                 adapted.Shader = tree;
                 adapted.CameraCandidate = repairForwardEyes;
+                adapted.LayeredDirectionalAbi = !candidate.PackedStereo && candidate.LayeredReceiverLayers != 0 &&
+                    !candidate.LayeredReceiverBlocked;
+                var table = ShaderProgramLayout.Read(tree, candidate.Schema.EntrySize, version, true);
+                int originalPrograms = table.TargetPrograms.Count;
+                if (candidate.PackedStereo)
+                    Require(!table.IsMixed && StereoBlitRule.Append(pass, null, null, table.TargetPrograms, doubleWide: true)
+                        == StereoBlitStatus.Added, "Cannot project unshadowed mesh");
                 var names = ReadPassNames(pass);
                 string Name(long index) => ResolveName(names, index);
                 Require(!Items(Field(form, "m_PropInfo"), "m_Props").Any(property => IsOwnedField(Text(property, "m_Name"))),
                     "The directional substitute must keep authored material property ownership");
-                var table = ShaderProgramLayout.Read(tree, candidate.Schema.EntrySize, version, true);
-                var output = table.TargetPrograms.ToList();
+                var output = table.TargetPrograms.GetRange(0, originalPrograms);
                 int originalCount = output.Count;
                 long maxName = names.Keys.Max();
                 RequireLimit(maxName <= ushort.MaxValue - 2, "Directional name-index limit");
@@ -167,8 +176,8 @@ namespace ShaderConversion
                 names.Add(bufferIndex, BufferName);
                 names.Add(colorIndex, ColorName);
                 var materials = CurrentUrpForwardAdapterProof.IndexOriginalSpiProperties(Items(Field(form, "m_PropInfo"), "m_Props"));
-                adapted.AuthoredVertices = IndexAuthoredStages(table, pass, "progVertex", Name, null);
-                adapted.AuthoredFragments = IndexAuthoredStages(table, pass, "progFragment", Name, null);
+                adapted.AuthoredVertices = IndexAuthoredStages(table, pass, "progVertex", Name, null, includePacked: candidate.PackedStereo);
+                adapted.AuthoredFragments = IndexAuthoredStages(table, pass, "progFragment", Name, null, includePacked: candidate.PackedStereo);
                 var fragments = Array(Field(Field(pass, "progFragment"), "m_SubPrograms"));
                 var replacements = fragments.Children.ToList();
                 var selectedVertices = new List<AssetTypeValueField>(candidate.AuthoredSelectors.Length);
@@ -181,8 +190,9 @@ namespace ShaderConversion
                     // Each material tuple owns its original SPI program on both
                     // sides of the screen-shadow selector. Only the sibling without
                     // the screen-shadow input is admitted to the current pipeline.
-                    var shadowed = ReadStage(adapted, table, pass, ShadowedMeshKeywords, Name, "progVertex", 0, selector);
-                    ReadStage(adapted, table, pass, ShadowedMeshKeywords, Name, "progFragment", (int)shadowed.Program.ProgramType + 2, selector);
+                    var shadowKeys = candidate.PackedStereo ? PackedKeywords(ShadowedMeshKeywords) : ShadowedMeshKeywords;
+                    var shadowed = ReadStage(adapted, table, pass, shadowKeys, Name, "progVertex", 0, selector);
+                    ReadStage(adapted, table, pass, shadowKeys, Name, "progFragment", (int)shadowed.Program.ProgramType + 2, selector);
                     var pair = new ForwardStagePair(adapted, table, Selector, Name, false, 0, selector);
                     var vertex = pair.Vertex.Record;
                     var pixel = pair.Pixel.Record;
@@ -207,7 +217,8 @@ namespace ShaderConversion
                 RequirePreserved(output.Count == reread.Count && output.Zip(reread, (a, b) => a.SequenceEqual(b)).All(equal => equal),
                     "Unshadowed substitute program table differs after repack");
                 candidate.Shader = tree;
-                candidate.RepairedEye = adapted.RepairedEye;
+                candidate.LayeredDirectionalAbi = adapted.LayeredDirectionalAbi;
+                candidate.RepairedEye = adapted.RepairedEye || candidate.PackedStereo;
 
                 AssetTypeValueField Select(AssetTypeValueField row, OriginalSpiPipelineSourceLayout layout, byte[] sourceCode, bool vertex)
                 {

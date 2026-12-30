@@ -195,12 +195,25 @@ namespace ShaderConversion
                 }
                 Require(!names.Values.Intersect(new[] { Spi, Marker, "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "INSTANCING_ON",
                     "PROCEDURAL_INSTANCING_ON", "DOTS_INSTANCING_ON" }).Any(), "Static native-field rule requires original MONO-only static selectors");
-                var fragmentLocalOnly = new HashSet<string>(layout.TargetRecords(pass, "progFragment")
-                    .SelectMany(LocalKeywords).Select(Number).Select(Name).Except(layout.TargetRecords(pass, "progVertex")
-                    .SelectMany(LocalKeywords).Select(Number).Select(Name)));
+                // The layout above is D3D11-only. Reuse each stage table and the
+                // complete set of fragment programs for all vertex field proofs.
+                var vertexRecords = Items(Field(pass, "progVertex"), "m_SubPrograms");
+                var pixelRecords = Items(Field(pass, "progFragment"), "m_SubPrograms");
+                var fragmentLocalOnly = new HashSet<string>(StringComparer.Ordinal);
+                bool projectLight = mode == "FORWARDBASE";
+                foreach (var row in pixelRecords)
+                {
+                    foreach (var key in LocalKeywords(row)) fragmentLocalOnly.Add(Name(Number(key)));
+                    if (!projectLight) continue;
+                    foreach (var key in Items(row, keywordField))
+                        if (Name(Number(key)) == "VERTEXLIGHT_ON") { projectLight = false; break; }
+                }
+                foreach (var row in vertexRecords)
+                    foreach (var key in LocalKeywords(row)) fragmentLocalOnly.Remove(Name(Number(key)));
                 Require(fragmentLocalOnly.Count == 0 || mode == "FORWARDBASE", "Fragment-only local selector projection requires an original ForwardBase role");
-                var stages = new List<Stage>();
-                foreach (bool vertex in new[] { true, false }) foreach (var record in layout.TargetRecords(pass, vertex ? "progVertex" : "progFragment"))
+                byte[][] originalPixels = null;
+                var stages = new List<Stage>(vertexRecords.Count + pixelRecords.Count);
+                foreach (bool vertex in new[] { true, false }) foreach (var record in vertex ? vertexRecords : pixelRecords)
                 {
                     int index = checked((int)Number(record, "m_BlobIndex")); RequireValid(index >= 0 && index < envelopes.Length, "Invalid static MONO program index"); covered.Add(index);
                     var envelope = envelopes[index];
@@ -217,7 +230,7 @@ namespace ShaderConversion
                     var stage = new Stage { Record = record, Envelope = envelope, Vertex = vertex, Shadow = shadow, Program = index };
                     if (vertex && !shadow && !pairedOriginalBanks)
                         stage.FieldAnalysis = new FieldAnalysis { Vertex = envelope.Dxbc,
-                            Fragments = layout.TargetRecords(pass, "progFragment").Select(peer =>
+                            Fragments = originalPixels ??= pixelRecords.Select(peer =>
                             {
                                 long peerIndex = Number(peer, "m_BlobIndex");
                                 RequireValid(peerIndex >= 0 && peerIndex < envelopes.Length, "Invalid static MONO fragment program index");
@@ -241,38 +254,49 @@ namespace ShaderConversion
                         Require(free.Length >= stage.Plan.Buffers.Count, "Insufficient fresh slots for complete original buffer banks");
                         stage.OriginalBanks = stage.Plan.Buffers.Select((b, i) => new MonoOriginalBufferBank(b.Register, free[i], b.Rows)).ToArray();
                     }
-                    string[] global = envelope.Keywords;
-                    // This is the existing ForwardBase VS-only feature production contract.
-                    // Preserve the selector itself and qualify every original projected link below.
-                    if (vertex && mode == "FORWARDBASE" && !layout.TargetRecords(pass, "progFragment").Any(r => Items(r, keywordField).Select(Number).Select(Name).Contains("VERTEXLIGHT_ON")))
-                        global = global.Where(k => k != "VERTEXLIGHT_ON").ToArray();
+                    // Use the unique numeric keyword indices for matching. Preserve
+                    // the authored keyword order and both independent stage features.
+                    var global = Items(record, keywordField).Select(Number)
+                        .Where(key => !vertex || !projectLight || Name(key) != "VERTEXLIGHT_ON");
+                    var local = LocalKeywords(record).Select(Number).Where(key => !fragmentLocalOnly.Contains(Name(key)));
                     stage.Selector = (Number(record, "m_GpuProgramType") == (vertex ? 15 : 17) ? "SM4:" : "SM5:") + Number(record, "m_ShaderHardwareTier") + ":" + Number(record, "m_ShaderRequirements") + ":"
-                        + string.Join(",", global.OrderBy(k => k, StringComparer.Ordinal)) + "|" + string.Join(",", envelope.LocalKeywords.Where(k => !fragmentLocalOnly.Contains(k)).OrderBy(k => k, StringComparer.Ordinal));
+                        + string.Join(",", global.OrderBy(k => k)) + "|" + string.Join(",", local.OrderBy(k => k));
                     if (!shadow && vertex) Require(stage.Mappings.Any(m => m.Target == "unity_StereoMatrixVP"), "Viewer vertex lacks a qualified original native VP field");
                     stages.Add(stage);
                 }
                 var vertices = stages.Where(s => s.Vertex).ToArray(); var pixels = stages.Where(s => !s.Vertex).ToArray();
                 if (!mixedGroups && pixels.Any(pixel => pixel.RetainsMixedMaterialGroups))
                     foreach (var stage in stages) ValidateMixedGroupChannels(stage.Record, stage.Envelope, stage.Vertex);
-                bool HasOriginalProducer(Stage pixel)
-                {
-                    var matches = vertices.Where(v => v.Selector == pixel.Selector).ToArray();
-                    if (!pairedOriginalBanks) return fragmentLocalOnly.Count == 0 ? matches.Length > 0 : matches.Length == 1;
-                    if (matches.Length == 1) return true;
-                    // ForwardBase retains its authored baseline and VS-only vertex-light producer.
-                    // Both compiled links are proved below; no fragment-local ambiguity is added.
-                    return mode == "FORWARDBASE" && fragmentLocalOnly.Count == 0 && matches.Length == 2
-                        && matches.Select(v => v.Envelope.Keywords.Contains("VERTEXLIGHT_ON")).Distinct().Count() == 2;
-                }
-                Require(vertices.Length > 0 && pixels.Length > 0 && pixels.All(HasOriginalProducer), "Incomplete original static MONO selector graph");
+                var producers = new Dictionary<string, int>(vertices.Length, StringComparer.Ordinal);
+                bool requireSingleProducer = pairedOriginalBanks && fragmentLocalOnly.Count != 0;
                 foreach (var vertex in vertices)
                 {
-                    var matches = pixels.Where(p => p.Selector == vertex.Selector).ToArray();
-                    // A projected family retains distinct complete fragment selectors;
-                    // projection must not collapse duplicate occurrences into one choice.
-                    Require(matches.Length > 0 && (pairedOriginalBanks || matches.Length == 1 || fragmentLocalOnly.Count != 0
-                        && matches.Select(pixel => string.Join(",", pixel.Envelope.LocalKeywords.OrderBy(key => key, StringComparer.Ordinal)))
-                            .Distinct(StringComparer.Ordinal).Count() == matches.Length), "Ambiguous original static MONO vertex/fragment link");
+                    int flag = projectLight && vertex.Envelope.Keywords.Contains("VERTEXLIGHT_ON") ? 2 : 1;
+                    producers.TryGetValue(vertex.Selector, out int existing);
+                    // A projected fragment may have a baseline and a vertex-light
+                    // producer. Never merge two producers for the same light state.
+                    if (pairedOriginalBanks || fragmentLocalOnly.Count != 0)
+                        Require(existing == 0 || !requireSingleProducer && (existing & flag) == 0,
+                            "Ambiguous original static MONO vertex producer");
+                    producers[vertex.Selector] = existing | flag;
+                }
+                var consumers = new Dictionary<string, List<Stage>>(producers.Count, StringComparer.Ordinal);
+                var localVariants = !pairedOriginalBanks && fragmentLocalOnly.Count != 0
+                    ? new HashSet<(string, string)>() : null;
+                foreach (var pixel in pixels)
+                {
+                    Require(producers.ContainsKey(pixel.Selector), "Incomplete original static MONO selector graph");
+                    if (!consumers.TryGetValue(pixel.Selector, out var peers)) consumers.Add(pixel.Selector, peers = new List<Stage>(1));
+                    if (!pairedOriginalBanks)
+                        Require(localVariants == null ? peers.Count == 0 :
+                            localVariants.Add((pixel.Selector, string.Join(",", LocalKeywords(pixel.Record).Select(Number).OrderBy(k => k)))),
+                            "Ambiguous original static MONO vertex/fragment link");
+                    peers.Add(pixel);
+                }
+                Require(vertices.Length > 0 && pixels.Length > 0 && producers.Count == consumers.Count, "Incomplete original static MONO selector graph");
+                foreach (var vertex in vertices)
+                {
+                    var matches = consumers[vertex.Selector];
                     foreach (var pixel in matches)
                     {
                         var proof = D3D11ProgramRetargeter.ValidateOriginalStaticLink(vertex.Envelope.Dxbc, vertex.Plan, pixel.Envelope.Dxbc, pixel.Plan);
@@ -294,11 +318,12 @@ namespace ShaderConversion
                     RequireProgram(stage.Converted.RejectionKind, "Static MONO native-field DXBC: " + string.Join("; ", stage.Converted.Diagnostics));
                     if (shadow) RequirePreserved(stage.Converted.Program.SequenceEqual(stage.Envelope.Dxbc), "Original shadow arithmetic must remain byte-exact MONO");
                 }
+                byte[][] generatedPixels = null;
                 foreach (var vertex in vertices.Where(vertex => vertex.FieldAnalysis != null))
                 foreach (var field in vertex.FieldAnalysis.Fields)
                 {
                     var proof = D3D11ProgramRetargeter.ValidateUnobservableVertexField(vertex.Converted.Program,
-                        pixels.Select(pixel => pixel.Converted.Program).ToArray(), field.Register, field.Offset, field.Bytes, out _);
+                        generatedPixels ??= pixels.Select(pixel => pixel.Converted.Program).ToArray(), field.Register, field.Offset, field.Bytes, out _);
                     RequireProgram(proof.RejectionKind, "Generated unobservable field: " + string.Join("; ", proof.Diagnostics));
                     requirements.Add(new ShaderRuntimeRequirement("StaticMonoUnobservableField", field.Buffer + "/" + field.Name,
                         "Complete original byte range " + field.Offset + "+" + field.Bytes + " at vertex cb" + field.Register
@@ -307,7 +332,7 @@ namespace ShaderConversion
                 }
                 if (!shadow) foreach (var vertex in vertices)
                 {
-                    foreach (var pixel in pixels.Where(p => p.Selector == vertex.Selector))
+                    foreach (var pixel in consumers[vertex.Selector])
                     {
                         var proof = D3D11MonoToSpiRetargeter.ValidateNativeFieldEyeLink(vertex.Converted.Program, pixel.Converted.Program);
                         RequireProgram(proof.RejectionKind, "Static MONO generated eye link: " + string.Join("; ", proof.Diagnostics));
@@ -366,7 +391,7 @@ namespace ShaderConversion
                 requirements.Add(new ShaderRuntimeRequirement("StaticMonoOriginalPassSelection", mode,
                     "UNFULFILLED original ordered pass/state/tag, property/default/attribute, selector/model/tier/requirement, dependency/fallback and draw scheduling. Preserve every original static selector and capability flag; qualify each consumed original stage link, projecting only VS-only ForwardBase VERTEXLIGHT_ON and independently qualified fragment-only local selector dimensions. Added viewer variants require SPI+compatibility; added ShadowCaster variants require compatibility with all viewer stereo keywords disabled and remain original MONO. No cross-product, shader substitution, instance expansion, pass scheduler, native association or runtime admission is supplied.", 0, passIndex));
                 if (fragmentLocalOnly.Count != 0) requirements.Add(new ShaderRuntimeRequirement("UnadmittedOriginalFragmentLocalSelectors", string.Join(",", fragmentLocalOnly.OrderBy(k => k, StringComparer.Ordinal)),
-                    "UNFULFILLED original fragment-only local feature production, material/native keyword state and stage selection. Preserve every original and appended local selector and all original programs; project only names absent from every original vertex program when proving the unique original vertex producer for each original fragment program. Every original consumed stage link and appended generated eye link is independently validated; no cross-product, omitted variant or substituted producer is supplied.", 0, passIndex));
+                    "UNFULFILLED original fragment-only local feature production, material/native keyword state and stage selection. Preserve every original and appended local selector and all original programs; project only names absent from every original vertex program when matching each fragment to its original vertex producers. A separate vertex-only VERTEXLIGHT_ON toggle can select two distinct producers. Every original consumed stage link and appended generated eye link is independently validated; no cross-product, omitted variant or substituted producer is supplied.", 0, passIndex));
                 foreach (var stage in stages) requirements.AddRange(BufferRequirements(stage, Name, properties, passIndex, pairedOriginalBanks, mixedGroups || stage.RetainsMixedMaterialGroups));
             }
             RequireValid(covered.OrderBy(i => i).SequenceEqual(Enumerable.Range(0, original.Count)), "Unreferenced original static MONO program");
@@ -384,22 +409,40 @@ namespace ShaderConversion
         // source cohort and independently proves all selected original/generated links.
         internal static Stage PrepareNativeCohort(AssetTypeValueField record, UnityProgram envelope, bool vertex,
             Func<long, string> name, Dictionary<string, AssetTypeValueField> properties, bool retainMixedMaterialGroups = false,
-            string captureBinding = null, Func<string, bool> retainUserUniform = null)
+            string captureBinding = null, Func<string, bool> retainUserUniform = null, string blitSource = null, int captureSlot = -1,
+            Dictionary<int, int> additionalColors = null)
         {
             Require(envelope.Version == 201806140 && Number(record, "m_ShaderHardwareTier") >= 1
                 && Number(record, "m_ShaderHardwareTier") <= 3, "Typed native cohort envelope/model/tier differs from the native-field schema");
-            Require(Items(record, "m_ConstantBuffers").All(group => Items(group, "m_StructParams").Count == 0),
-                "A non-instanced cohort still requires unsupported original structured constant-buffer delivery");
+            var instance = blitSource != null && envelope.Keywords.Contains("INSTANCING_ON")
+                ? OriginalInstanceSourceProfile.ReadCapturedMesh(record, vertex ? 1 : 0, name, properties, envelope.Dxbc)
+                : null;
+            OriginalProceduralParticleInstancingPlan particle = null;
+            if (blitSource != null && vertex && envelope.Keywords.Contains("PROCEDURAL_INSTANCING_ON"))
+            {
+                var original = OriginalProceduralSourceProfile.ReadSpi(record, name, 1, false, properties, envelope.Dxbc);
+                Require(original.Plan.BaseBuffer.HasValue, "Missing native particle base");
+                try { particle = DxbcProceduralParticleProof.TransformPlan(envelope.Dxbc, original.Plan.BaseBuffer.Value); }
+                catch (UnsupportedProgramException e) { throw new UnsupportedShaderException(e.Message); }
+            }
             var stage = new Stage { Record = record, Envelope = envelope, Vertex = vertex,
                 RetainsMixedMaterialGroups = retainMixedMaterialGroups
                     && Items(record, "m_ConstantBuffers").Any(group => RequiresNativeMixedFloatGroupRetention(group, name, properties)) };
             if (stage.RetainsMixedMaterialGroups) ValidateMixedGroupChannels(record, envelope, vertex);
             stage.Plan = Plan(record, vertex, false, name, properties, out stage.Mappings, out stage.Eyes, out stage.Target,
-                false, false, mixedGroups: stage.RetainsMixedMaterialGroups, captureBinding: captureBinding, retainUserUniform: retainUserUniform);
+                false, false, mixedGroups: stage.RetainsMixedMaterialGroups, captureBinding: captureBinding,
+                retainUserUniform: retainUserUniform, blitSource: blitSource, instance: instance, particle: particle,
+                additionalColors: additionalColors);
             Require(!vertex || stage.Mappings.Any(mapping => mapping.Target == "unity_StereoMatrixVP"),
                 "Typed native cohort vertex lacks an original native VP field");
-            stage.Converted = D3D11MonoToSpiRetargeter.ConvertNativeFields(envelope.Dxbc, stage.Plan,
-                stage.Mappings.Select(mapping => mapping.Bank), stage.Target, stage.Eyes);
+            var banks = stage.Mappings.Select(mapping => mapping.Bank);
+            if (instance != null || particle != null) Require(stage.Eyes.Count == 0, "Unexpected native eye in instance bank");
+            stage.Converted = instance != null || particle != null
+                ? D3D11MonoToSpiRetargeter.ConvertNativeMeshFields(envelope.Dxbc, stage.Plan, banks, stage.Target, false,
+                    captureSlot < 0 ? (int?)null : captureSlot)
+                : captureSlot < 0
+                ? D3D11MonoToSpiRetargeter.ConvertNativeFields(envelope.Dxbc, stage.Plan, banks, stage.Target, stage.Eyes)
+                : D3D11MonoToSpiRetargeter.ConvertNativeCaptureFields(envelope.Dxbc, stage.Plan, banks, stage.Target, stage.Eyes, captureSlot, additionalColors);
             RequireProgram(stage.Converted.RejectionKind, "Typed native cohort: " + string.Join("; ", stage.Converted.Diagnostics));
             return stage;
         }
@@ -462,11 +505,13 @@ namespace ShaderConversion
             => BufferRequirements(stage, name, properties, pass, false, stage.RetainsMixedMaterialGroups);
 
         private static ProgramRetargetingPlan Plan(AssetTypeValueField record, bool vertex, bool shadow, Func<long, string> name,
-            Dictionary<string, AssetTypeValueField> properties, out List<Mapping> mappings, out List<BufferScalarLocation> eyes, out int target, bool originalBanks, bool extendedNativeFields, FieldAnalysis fieldAnalysis = null, bool mixedGroups = false, bool allowDraw160 = false, string captureBinding = null, Stage scalarCamera = null, Func<string, bool> retainUserUniform = null)
+            Dictionary<string, AssetTypeValueField> properties, out List<Mapping> mappings, out List<BufferScalarLocation> eyes, out int target, bool originalBanks, bool extendedNativeFields, FieldAnalysis fieldAnalysis = null, bool mixedGroups = false, bool allowDraw160 = false, string captureBinding = null, Stage scalarCamera = null, Func<string, bool> retainUserUniform = null,
+            string blitSource = null, OriginalInstanceSourceProfile instance = null, OriginalProceduralParticleInstancingPlan particle = null,
+            Dictionary<int, int> additionalColors = null)
         {
             mappings = new List<Mapping>(); eyes = new List<BufferScalarLocation>(); var buffers = new List<ConstantBufferSlot>();
             foreach (string field in new[] { "m_VectorParams", "m_MatrixParams", "m_BufferParams", "m_UAVParams" })
-                Require(Items(record, field).Count == 0, "Static MONO native-field rule excludes loose/structured bindings");
+                Require(Items(record, field).Count == (field == "m_BufferParams" && particle != null ? 1 : 0), "Unexpected loose/structured binding");
             var groups = Items(record, "m_ConstantBuffers"); var bindings = Items(record, "m_ConstantBufferBindings");
             RequireValid(groups.Count == bindings.Count && groups.Select(g => Number(g, "m_NameIndex")).Distinct().Count() == groups.Count
                 && bindings.Select(b => Number(b, "m_NameIndex")).Distinct().Count() == groups.Count && bindings.Select(b => Number(b, "m_Index")).Distinct().Count() == groups.Count,
@@ -474,15 +519,31 @@ namespace ShaderConversion
             foreach (var group in groups)
             {
                 string semantic = name(Number(group, "m_NameIndex")); long size = Number(group, "m_Size");
-                RequireValid(size > 0 && size % 16 == 0 && size <= 65536 && ShaderSerializationSchema.ConstantBufferStructures(group).Count == 0, "Invalid static MONO constant-buffer layout");
+                RequireValid(size > 0 && size % 16 == 0 && size <= 65536, "Invalid static MONO constant-buffer extent");
                 bool mixed = mixedGroups && RequiresNativeMixedFloatGroupRetention(group, name, properties);
                 int slot = checked((int)Number(bindings.Single(b => Number(b, "m_NameIndex") == Number(group, "m_NameIndex")), "m_Index"));
-                RequireValid(slot >= 0 && slot < 15, "Invalid static MONO buffer slot"); var masks = new int[size / 16];
+                RequireValid(slot >= 0 && slot < 15, "Invalid static MONO buffer slot");
+                var arrayBinding = instance?.Arrays.SingleOrDefault(a => a.Register == slot);
+                if (arrayBinding != null)
+                {
+                    Require(arrayBinding.Layout.ByteSize == size, "Instance buffer extent changed");
+                    buffers.Add(new ConstantBufferSlot(slot, (int)size / 16, arrayBinding.Layout.ReadableMasks));
+                    continue;
+                }
+                Require(ShaderSerializationSchema.ConstantBufferStructures(group).Count == 0, "Unqualified structured constant buffer");
+                if (instance?.Plan.BaseBufferRegister == slot || particle?.BaseBufferRegister == slot)
+                {
+                    buffers.Add(new ConstantBufferSlot(slot, 1, new[] { 1 }));
+                    continue;
+                }
+                var masks = new int[size / 16];
                 foreach (bool matrix in new[] { false, true }) foreach (var field in Items(group, matrix ? "m_MatrixParams" : "m_VectorParams"))
                 {
                     string fieldName = name(Number(field, "m_NameIndex")); int offset = checked((int)Number(field, "m_Index"));
                     int dimension = checked((int)Number(field, matrix ? "m_RowCount" : "m_Dim")), array = checked((int)Number(field, "m_ArraySize"));
-                    bool native = NativeField(semantic, (int)size, fieldName, offset, dimension, array, matrix, allowDraw160)
+                    bool cameraToWorld = blitSource != null && !shadow && semantic == "UnityPerCameraRare" && size == 352 &&
+                        matrix && dimension == 4 && array == 0 && fieldName == "unity_CameraToWorld" && offset == 288;
+                    bool native = cameraToWorld || NativeField(semantic, (int)size, fieldName, offset, dimension, array, matrix, allowDraw160)
                         || extendedNativeFields && ExtendedOriginalNativeField(semantic, (int)size, fieldName, offset, dimension, array, matrix);
                     bool raw = originalBanks && !matrix && (semantic == "$Globals" || semantic == "Props")
                         && !properties.ContainsKey(fieldName) && (Number(field, "m_Type") == 0 || Number(field, "m_Type") == 1);
@@ -496,6 +557,19 @@ namespace ShaderConversion
                     bool userUniform = retainUserUniform != null && semantic == "$Globals" && !matrix && array == 0
                         && Number(field, "m_Type") == 0 && dimension >= 1 && dimension <= 4 && !properties.ContainsKey(fieldName)
                         && retainUserUniform(fieldName);
+                    // Preserve the existing float4. A captured source has a verified
+                    // provider in SceneColorPlan. Ordinary texture properties retain
+                    // Unity's own companion, including a fullscreen source of type Any.
+                    const string suffix = "_TexelSize";
+                    if (blitSource != null && semantic == "$Globals" && !matrix && array == 0 && dimension == 4 &&
+                        Number(field, "m_Type") == 0 && !properties.ContainsKey(fieldName) &&
+                        fieldName.EndsWith(suffix, StringComparison.Ordinal))
+                    {
+                        var texture = fieldName.Substring(0, fieldName.Length - suffix.Length);
+                        userUniform |= texture == captureBinding || properties.TryGetValue(texture, out var prop) &&
+                            Number(prop, "m_Type") == 4 && (Number(Field(prop, "m_DefTexture"), "m_TexDim") == 2 ||
+                                texture == blitSource && Number(Field(prop, "m_DefTexture"), "m_TexDim") == 1);
+                    }
                     bool unobservable = false;
                     if (!native && !raw && !material && fieldAnalysis != null && !matrix && array == 0
                         && (Number(field, "m_Type") == 0 || Number(field, "m_Type") == 1))
@@ -522,7 +596,9 @@ namespace ShaderConversion
                         scalarCamera.RetainsMixedMaterialGroups = true;
                     }
                     bool eye = fieldName == "unity_StereoEyeIndex" && semantic == "UnityPerFrame";
-                    Require(raw || unobservable || Number(field, "m_Type") == (eye ? 1 : 0), "Unqualified static MONO field scalar type: " + fieldName);
+                    bool integerProperty = blitSource != null && material && dimension == 1 && !matrix &&
+                        properties.TryGetValue(fieldName, out var propInfo) && (Number(propInfo, "m_Type") == 2 || Number(propInfo, "m_Type") == 3);
+                    Require(raw || unobservable || Number(field, "m_Type") == (eye ? 1 : 0) || integerProperty && Number(field, "m_Type") == 1, "Unqualified static MONO field scalar type: " + fieldName);
                     RequireValid(offset >= 0 && offset % (matrix || array > 0 ? 16 : 4) == 0 && dimension >= 1 && dimension <= 4
                         && (matrix || offset % 16 / 4 + dimension <= 4) && array >= 0, "Invalid static MONO field alignment/dimension");
                     int count = Math.Max(1, array); int stride = matrix ? dimension * 16 : array > 0 ? 16 : dimension * 4;
@@ -539,9 +615,21 @@ namespace ShaderConversion
                         : fieldName == "unity_MatrixInvV" && semantic == "UnityPerFrame" ? "unity_StereoMatrixInvV"
                         : fieldName == "unity_CameraInvProjection" && semantic == "UnityPerCameraRare" ? "unity_StereoCameraInvProjection"
                         : fieldName == "_WorldSpaceCameraPos" && semantic == "UnityPerCamera" ? "unity_StereoWorldSpaceCameraPos" : null : null;
+                    if (cameraToWorld)
+                    {
+                        Require(!mappings.Any(m => m.Bank.TargetRow == 24), "Overlapping inverse-view bindings");
+                        mappings.Add(new Mapping { Bank = MonoNativeStereoField.CameraToWorld(slot, offset / 16),
+                            Field = field, Matrix = true, Target = "unity_StereoMatrixInvV" });
+                    }
+                    if (stereo == "unity_StereoMatrixInvV")
+                        Require(!mappings.Any(m => m.Bank.NegateForwardColumn), "Overlapping camera-to-world bindings");
+                    // URP's UnityStereoViewBuffer stores the raw camera inverse projection
+                    // at byte 896. The existing host-supplied camera bank uses byte 128.
                     if (stereo != null) mappings.Add(new Mapping { Bank = new MonoNativeStereoField(slot, offset / 16, matrix ? 4 : 1,
                         stereo == "unity_StereoMatrixVP" ? 32 : stereo == "unity_StereoMatrixV" ? 16
-                            : stereo == "unity_StereoMatrixInvV" ? 24 : stereo == "unity_StereoCameraInvProjection" ? 8 : matrix ? 0 : 64), Field = field, Matrix = matrix, Target = stereo });
+                            : stereo == "unity_StereoMatrixInvV" ? 24
+                            : stereo == "unity_StereoCameraInvProjection" ? (blitSource != null ? 56 : 8)
+                            : matrix ? 0 : 64), Field = field, Matrix = matrix, Target = stereo });
                 }
                 buffers.Add(new ConstantBufferSlot(slot, (int)size / 16, masks));
             }
@@ -551,27 +639,34 @@ namespace ShaderConversion
             foreach (var texture in Items(record, "m_TextureParams"))
             {
                 string semantic = name(Number(texture, "m_NameIndex")); int dimension = (int)Number(texture, "m_Dim");
-                bool material = properties.TryGetValue(semantic, out var property) && Number(property, "m_Type") == 4 && Number(Field(property, "m_DefTexture"), "m_TexDim") == dimension;
-                // These native textures retain their exact source binding and dimensionality.
-                // Their matching typed native group must already have passed complete field validation.
+                bool material = properties.TryGetValue(semantic, out var property) && Number(property, "m_Type") == 4 &&
+                    (Number(Field(property, "m_DefTexture"), "m_TexDim") == dimension || semantic == blitSource &&
+                        dimension == 2 && Number(Field(property, "m_DefTexture"), "m_TexDim") == 1);
+                // A captured fragment may sample the first reflection cube directly,
+                // without a companion probe buffer. Keep its original cube and sampler.
                 bool native = !shadow && !properties.ContainsKey(semantic)
                     && (dimension == 4 && (semantic == "unity_SpecCube0" || semantic == "unity_SpecCube1")
-                        && groups.Any(group => name(Number(group, "m_NameIndex")) == "UnityReflectionProbes" && Number(group, "m_Size") == 128)
+                        && (blitSource != null && captureBinding == blitSource && !vertex && semantic == "unity_SpecCube0" ||
+                            groups.Any(group => name(Number(group, "m_NameIndex")) == "UnityReflectionProbes" && Number(group, "m_Size") == 128))
                         || dimension == 3 && semantic == "unity_ProbeVolumeSH"
                         && groups.Any(group => name(Number(group, "m_NameIndex")) == "UnityProbeVolume" && Number(group, "m_Size") == 112)
                         || OriginalScreenShadowTexture(semantic, dimension));
                 bool gameTexture = !originalBanks && !shadow && !properties.ContainsKey(semantic)
                     && NativeBindingRequirements.Texture(semantic, dimension) != null;
-                bool capture = !vertex && !shadow && !originalBanks && captureBinding == semantic && dimension == 2
+                bool capture = !vertex && !shadow && !originalBanks && dimension == 2
+                    && (captureBinding == semantic || additionalColors?.ContainsKey((int)Number(texture, "m_Index")) == true)
                     && !properties.ContainsKey(semantic) && Number(texture, "m_SamplerIndex") >= 0;
                 bool namedGlobal = !originalBanks && !shadow && IsNamedGlobalTexture(record, semantic, name, properties, captureBinding);
                 Require(material || native || gameTexture || capture || namedGlobal || originalBanks && !properties.ContainsKey(semantic) || shadow && semantic == "_DitherMaskLOD" && dimension == 3, "Unqualified original static MONO resource: " + semantic);
-                Require(!ShaderSerializationSchema.MultisampledTexture(texture) && (dimension == 2 || dimension == 3 || dimension == 4), "Unsupported static MONO texture dimension");
+                Require(!ShaderSerializationSchema.MultisampledTexture(texture) && (dimension == 2 || dimension == 3 || dimension == 4 ||
+                    blitSource != null && material && dimension == 5 && semantic != blitSource), "Unsupported static MONO texture dimension");
                 int slot = (int)Number(texture, "m_Index"), sampler = (int)Number(texture, "m_SamplerIndex");
                 RequireValid(slot >= 0 && slot < 128 && sampler >= -1 && sampler < 16, "Invalid static MONO resource/sampler slot");
-                textures.Add(new TextureSlot(slot, dimension == 2 ? 3 : dimension == 3 ? 5 : 6)); if (sampler >= 0) samplers.Add(sampler);
+                textures.Add(dimension == 5 ? TextureSlot.ForOriginalTexture2DArray(slot) :
+                    new TextureSlot(slot, dimension == 2 ? 3 : dimension == 3 ? 5 : 6));
+                if (sampler >= 0) samplers.Add(sampler);
             }
-            var inlineSamplers = retainUserUniform == null
+            var inlineSamplers = retainUserUniform == null || blitSource != null
                 ? ReadInlineSamplerSlots(record, samplers, originalBanks)
                 : ReadRetainedInlineSamplerSlots(record, samplers, originalBanks, retainTypedSampler: true);
             foreach (int slot in inlineSamplers) samplers.Add(slot);
@@ -582,7 +677,8 @@ namespace ShaderConversion
                 && Items(channels, "m_Channels").All(p => Number(p, "source") >= 0 && Number(p, "source") <= 13 && Number(p, "target") >= 0 && Number(p, "target") <= 13
                     && (Number(channels, "m_SourceMap") & 1L << (int)Number(p, "source")) != 0),
                 "Invalid original static MONO mesh channels");
-            return new ProgramRetargetingPlan(vertex ? 1 : 0, buffers, textures, samplers, new BufferScalarLocation[0], null, new StereoRowMapping[0], stereoInstancing: false);
+            return new ProgramRetargetingPlan(vertex ? 1 : 0, buffers, textures, samplers, System.Array.Empty<BufferScalarLocation>(),
+                null, System.Array.Empty<StereoRowMapping>(), false, false, null, System.Array.Empty<SignedScalarInputRange>(), null, instance?.Plan, particle);
         }
 
         private static bool RequiresNativeMixedFloatGroupRetention(AssetTypeValueField group, Func<long, string> name,
@@ -679,8 +775,7 @@ namespace ShaderConversion
         {
             if (properties.ContainsKey(texture) || properties.ContainsKey(texture + "_ST") || texture == captureBinding
                 || texture.StartsWith("unity_", StringComparison.Ordinal)
-                || new[] { "_GrabTexture", "_CameraDepthTexture", "_CameraDepthNormalsTexture", "_CameraNormalsTexture",
-                    "_CameraMotionVectorsTexture", "_CameraOpaqueTexture", "_CameraColorTexture", "_BloomPrePassTexture", "_DitherMaskLOD" }.Contains(texture)) return false;
+                || texture == "_GrabTexture" || StereoBlitResult.IsPlayerTexture(texture)) return false;
             var textures = Items(record, "m_TextureParams").Where(input => name(Number(input, "m_NameIndex")) == texture).ToArray();
             if (textures.Length != 1 || Number(textures[0], "m_Dim") != 2) return false;
             var fields = Items(record, "m_ConstantBuffers").Where(group => name(Number(group, "m_NameIndex")) == "$Globals")
@@ -761,7 +856,11 @@ namespace ShaderConversion
 
         private static void AddStereoMetadata(AssetTypeValueField record, Stage stage, Func<string, long> index)
         {
-            var group = Items(record, "m_ConstantBuffers")[0].Clone(); SetNumber(Field(group, "m_NameIndex"), index("UnityStereoViewBuffer")); SetNumber(Field(group, "m_Size"), 1056);
+            // An instance array carries per-object structures. Clone only a flat
+            // buffer template for the per-camera bank.
+            var group = Items(record, "m_ConstantBuffers").First(g => ShaderSerializationSchema.ConstantBufferStructures(g).Count == 0).Clone();
+            SetNumber(Field(group, "m_NameIndex"), index("UnityStereoViewBuffer"));
+            SetNumber(Field(group, "m_Size"), 1056);
             foreach (bool matrix in new[] { false, true })
             {
                 var fields = stage.Mappings.Where(m => m.Matrix == matrix).Select(m => {
@@ -779,7 +878,20 @@ namespace ShaderConversion
             int cursor = 0; int Integer() { RequireValid(cursor <= original.Length - 4, "Truncated static MONO binding"); int v = BitConverter.ToInt32(original, cursor); cursor += 4; return v; }
             void SkipName() { int n = Integer(); RequireValid(n >= 0 && n <= original.Length - cursor, "Invalid static MONO binding name"); cursor = (cursor + n + 3) & ~3; }
             Integer(); int channels = Integer(); cursor += channels * 8; int groupAt = cursor, groups = Integer();
-            for (int i = 0; i < groups; i++) { SkipName(); Integer(); int fields = Integer(); for (int f = 0; f < fields; f++) { SkipName(); cursor += 24; } RequireValid(Integer() == 0, "Unexpected static MONO envelope structure"); }
+            for (int i = 0; i < groups; i++)
+            {
+                SkipName(); Integer(); SkipFields();
+                int structures = Integer();
+                for (int s = 0; s < structures; s++)
+                {
+                    SkipName(); Integer(); Integer(); Integer(); SkipFields();
+                }
+            }
+            void SkipFields()
+            {
+                int count = Integer();
+                for (int f = 0; f < count; f++) { SkipName(); cursor += 24; }
+            }
             int bindingAt = cursor, bindings = Integer();
             using (var stream = new MemoryStream()) using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
             {

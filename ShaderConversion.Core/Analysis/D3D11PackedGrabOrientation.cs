@@ -181,6 +181,77 @@ namespace ShaderConversion.Core
             catch (InvalidOperationException) { return false; }
         }
 
+        // A separate caster-depth array can replace a packed camera texture only
+        // when its sampled UV comes from the same projected varying. Retain a
+        // scalar horizontal bias, but reject manual packing, clamps or rescaling.
+        internal static void RequireProjectedDepth(byte[] vertex, byte[] fragment, int bank, int depth, int? eye)
+        {
+            const int Div = 14, Itof = 43, Sample = 69;
+            var vs = DxbcOriginalPipelineFormat.Parse(vertex, 1).Shader.Instructions;
+            var ps = DxbcOriginalPipelineFormat.Parse(fragment, 0).Shader.Instructions
+                .Where(i => !IsDeclaration(i.Opcode)).ToArray();
+            int read = -1;
+            for (int i = 0; i < ps.Length; ++i)
+            {
+                if (ps[i].Operands.Any(o => o.Kind == Resource))
+                {
+                    Require(Plain(ps[i], Sample, 4) && IsRegister(ps[i].Operands[2], Resource),
+                        "Unexpected projected depth resource");
+                    if (IsRegister(ps[i].Operands[2], Resource, (uint)depth))
+                    {
+                        Require(read < 0, "Repeated projected depth sample");
+                        read = i;
+                    }
+                    else Require(!eye.HasValue && read >= 0 && IsRegister(ps[i].Operands[1], Input),
+                        "Expected separate material coordinates after depth");
+                }
+                else if (read < 0)
+                    Require(DxbcStructuredControlFlow.DestinationCount(ps[i].Opcode) == 1 &&
+                        ps[i].Operands.Length > 1 && IsRegister(ps[i].Operands[0], Temp), "Depth coordinates cross a control boundary");
+            }
+            Require(read >= 0, "Missing projected depth sample");
+            var x = SourceWrite(ps, (read, 0), 1);
+            var y = SourceWrite(ps, (read, 1), 1);
+            if (Plain(ps[x.index], Mad, 4))
+            {
+                Require(eye.HasValue, "Depth bias requires a packed eye binding");
+                var bias = ps[x.index].Operands[1];
+                var amount = ps[x.index].Operands[2];
+                Require(IsRegister(bias, Temp) && bias.Modifier is 0 or 1 && amount.Kind == Immediate32 &&
+                    amount.Modifier == 0 && amount.Literals.Length == 1, "Non-scalar depth bias");
+                var term = Write(ps, Temp, bias.Indices[0].Immediate, Lane(bias, x.lane), x.index);
+                if (Plain(ps[term.index], Add, 3) && ps[term.index].Operands[2].Kind == Immediate32)
+                    term = SourceWrite(ps, term, 1);
+                var index = ps[term.index].Operands[1];
+                Require(Plain(ps[term.index], Itof, 2) && index.Kind == Cb && index.Indices[0].Immediate == eye.Value &&
+                    index.Indices[1].Immediate == 0 && index.Modifier == 0 && Lane(index, term.lane) == 0,
+                    "Depth bias must depend only on the eye");
+                x = SourceWrite(ps, x, 3);
+            }
+            Require(x.index == y.index && Plain(ps[x.index], Div, 3), "Unproved depth perspective divide");
+            var xy = ps[x.index].Operands[1];
+            var w = ps[x.index].Operands[2];
+            Require(IsRegister(xy, Input) && IsRegister(w, Input, xy.Indices[0].Immediate) &&
+                xy.Modifier == 0 && w.Modifier == 0 && Lane(xy, x.lane) == 0 && Lane(xy, y.lane) == 1 &&
+                Lane(w, x.lane) == 3 && Lane(w, y.lane) == 3, "Depth sample needs one projected XYW varying");
+            uint varying = xy.Indices[0].Immediate;
+            for (int i = read + 1; i < ps.Length; ++i)
+                if (ps[i].Opcode == Sample)
+                    Require(!IsRegister(ps[i].Operands[1], Input, varying), "Projected depth varying also supplies material UV");
+            // The vertex proof already checked the full scale/offset operation.
+            // Trace its two lanes into this sample rather than trusting the name.
+            var code = vs.Where(i => !IsDeclaration(i.Opcode) && i.Opcode != Ret).ToArray();
+            Require(code.All(i => i.Operands.Length >= 2 && (IsRegister(i.Operands[0], Temp) || IsRegister(i.Operands[0], Output))),
+                "Unsupported projected depth vertex flow");
+            var u = Write(code, Output, varying, 0, code.Length);
+            var v = Write(code, Output, varying, 1, code.Length);
+            Require(u.index == v.index && u.lane == 0 && v.lane == 1 && Plain(code[u.index], Mad, 4),
+                "Missing linked depth projection");
+            var scale = code[u.index].Operands[2];
+            Require(scale.Kind == Cb && scale.Indices[0].Immediate == bank && scale.Indices[1].Immediate == 66,
+                "Depth sample bypasses the packed viewport");
+        }
+
         private static Instruction[] Straight(FieldProgram stage)
         {
             var instructions = stage.Shader.Instructions.Where(i => !IsDeclaration(i.Opcode)).ToArray();

@@ -6,7 +6,7 @@ A conversion report can describe a shader that samples scene color. Only the pla
 
 ## Who does what
 
-The flow below covers the prefab adapter. For a mod that owns its fullscreen draws and its render passes, see [the Vivify camera and lighting flow](VIVIFY.md#during-rendering).
+The flow below covers the prefab adapter. If your mod already owns a renderer feature, see [shared URP inputs](../ShaderConversion.URP/README.md). The [Vivify camera and lighting flow](VIVIFY.md#during-rendering) is one example. Choose one owner for each draw and binding.
 
 ```mermaid
 sequenceDiagram

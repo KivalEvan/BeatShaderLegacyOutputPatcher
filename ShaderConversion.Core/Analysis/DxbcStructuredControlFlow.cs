@@ -9,6 +9,8 @@ namespace ShaderConversion.Core
     // not host float-to-integer conversions or inferred range constraints.
     internal sealed class DxbcStructuredControlFlow
     {
+        // Count copied or compared facts, including fan-out into switch arms.
+        internal const int MaximumAcyclicStateWork = 262144;
         internal readonly int[] Ends, EnclosingLoops;
         // Shared conservative successors also drive integer reaching-definition proofs.
         internal readonly int[][] Successors;

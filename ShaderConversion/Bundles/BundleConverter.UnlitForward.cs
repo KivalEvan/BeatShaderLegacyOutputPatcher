@@ -119,6 +119,10 @@ namespace ShaderConversion
                 Require(IsD3D11Pass(pass, candidate.Schema), "Player unlit requires D3D11");
                 var names = ReadPassNames(pass);
                 var fields = UnlitProperties(properties);
+                if (candidate.PackedCapture)
+                    Require(!fields.Keys.Any(PackedEngineInput) && !ShaderSerializationSchema.NonModifiableTextures(candidate.Shader)
+                        .Any(p => PackedEngineInput(Text(p, "first")) || Text(p, "first") == candidate.CaptureBinding),
+                        "Material overrides a packed camera input");
 
                 // The compiled tuples, including disabled authored features, define the cohort.
                 // Keyword masks also include stripped options with no stored programs.
@@ -148,6 +152,19 @@ namespace ShaderConversion
                     var v = Layout(vertex, 1, instanced);
                     var p = Layout(fragment, 0, instanced);
                     CheckLink(vs, v.Plan, ps, p.Plan);
+                    if (candidate.PackedCapture)
+                    {
+                        bool color = false;
+                        foreach (var texture in p.Textures)
+                        {
+                            if (texture.BindingName == candidate.CaptureBinding) color = true;
+                            if (texture.BindingName != OriginalSpiCaptureCameraAliasProof.DepthTexture) continue;
+                            Require(candidate.DepthCandidate, "Missing native camera depth producer");
+                            RequireDepthLink(vs, ps, v.Plan, p.Plan, texture.Register, texture.SamplerRegister, texture.UnityDimension);
+                            candidate.NativeDepth = true;
+                        }
+                        Require(color, "Packed pass has no matched capture");
+                    }
                     foreach (var bank in v.Buffers.Where(b => b.BindingName == Lighting || b.BindingName == "UnityInstancing_PerDraw2"))
                     {
                         // The linked source proof above has independently checked all dynamic addresses.
@@ -162,6 +179,7 @@ namespace ShaderConversion
                 {
                     var common = Field(Field(pass, stage), "m_CommonParameters");
                     var result = new Dictionary<string, Unity2021PlayerVariant>(StringComparer.Ordinal);
+                    List<Unity2021PlayerVariant> lightingVariants = null;
                     foreach (var variant in source.Variants)
                     {
                         if (variant.CommonParameters != common) continue;
@@ -178,7 +196,12 @@ namespace ShaderConversion
                         authored.Add(string.Join(" ", keys.Where(k => !IsSupportedEngineColorSelector(k)).OrderBy(k => k, StringComparer.Ordinal)));
                         probes |= keys.Contains("LIGHTPROBE_SH");
                         instances |= keys.Contains("INSTANCING_ON");
-                        if (!keys.Contains(StereoOnly[0]) || keys.Contains("VERTEXLIGHT_ON") || keys.Contains("SHADOWS_SCREEN")) continue;
+                        if (!keys.Contains(StereoOnly[0])) continue;
+                        if (keys.Contains("VERTEXLIGHT_ON") || keys.Contains("SHADOWS_SCREEN"))
+                        {
+                            if (candidate.PackedCapture) (lightingVariants ??= new List<Unity2021PlayerVariant>()).Add(variant);
+                            continue;
+                        }
                         if (warmupKeys != null && stage == "progVertex" &&
                             !keys.Contains("INSTANCING_ON") && !keys.Contains("LIGHTPROBE_SH"))
                             warmupKeys.Add(string.Join(" ", keys.Where(k => k != StereoOnly[0]).OrderBy(k => k, StringComparer.Ordinal)));
@@ -186,6 +209,21 @@ namespace ShaderConversion
                         Require(!result.ContainsKey(keyName), "Duplicate player unlit selector");
                         result.Add(keyName, variant);
                     }
+                    // URP need not select the old lighting permutations. Prove that erasing
+                    // only these two keywords preserves every affected authored selector.
+                    if (lightingVariants != null)
+                        foreach (var variant in lightingVariants)
+                        {
+                            var stored = source.Programs[variant.ProgramIndex];
+                            string key = string.Join(" ", stored.Keywords.Where(k => k != "VERTEXLIGHT_ON" && k != "SHADOWS_SCREEN")
+                                .OrderBy(k => k, StringComparer.Ordinal));
+                            Require(result.TryGetValue(key, out var plain) &&
+                                stored.ProgramType == source.Programs[plain.ProgramIndex].ProgramType &&
+                                Number(variant.Record, "m_ShaderRequirements") == Number(plain.Record, "m_ShaderRequirements") &&
+                                stored.Dxbc.AsSpan().SequenceEqual(source.Programs[plain.ProgramIndex].Dxbc) &&
+                                source.Entries[variant.ParameterIndex].AsSpan().SequenceEqual(source.Entries[plain.ParameterIndex]),
+                                "Packed capture selectors disagree on executable or bindings");
+                        }
                     return result;
                 }
 
@@ -223,6 +261,14 @@ namespace ShaderConversion
                         switch (bank.BindingName)
                         {
                             case "UnityStereoGlobals": case "UnityPerCamera": case "UnityPerDraw": break;
+                            case Reflection when candidate.PackedCapture:
+                                Require(allowLighting && stage == 0 && bank.Fields.Count == 1 &&
+                                    bank.Fields[0].StructureName == null && bank.Fields[0].BindingName == "unity_SpecCube0_HDR" &&
+                                    layout.Textures.Any(t => t.BindingName == "unity_SpecCube0"),
+                                    "Expected a native reflection cube and its HDR decoding field");
+                                LegacyNativePerDrawProfiles.PreserveReflection(LegacyNativePerDrawProfiles.Create(
+                                    Reflection, bank.VariantByteSize, bank.Fields.Select(Parameter)));
+                                break;
                             case "UnityDrawCallInfo": case "UnityInstancing_PerDraw0":
                                 Require(instanced && (bank.BindingName == "UnityDrawCallInfo" ||
                                     bank.Fields.Count == 2 && bank.Fields.All(f => f.StructureName == "unity_Builtins0Array")),
@@ -255,7 +301,24 @@ namespace ShaderConversion
                         }
                     }
                     foreach (var texture in layout.Textures)
+                    {
+                        if (candidate.PackedCapture && stage == 0 && !fields.ContainsKey(texture.BindingName))
+                        {
+                            if (texture.UnityDimension == 5 && (texture.BindingName == candidate.CaptureBinding ||
+                                candidate.DepthCandidate && texture.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture)) continue;
+                            if (texture.BindingName == "unity_SpecCube0" && layout.Buffers.Any(b => b.BindingName == Reflection))
+                            {
+                                int sampler = texture.SamplerRegister;
+                                Require(texture.UnityDimension == 4 && sampler >= 0 && sampler < 16 &&
+                                    layout.Textures.Count(t => t.SamplerRegister == sampler) == 1 &&
+                                    D3D11TextureSamplerBindings.ReadPixelTextureSamplers(program.Dxbc, layout.Plan.Textures,
+                                        layout.Plan.Samplers, texture.Register, allowCubeResourceInfo: true).SequenceEqual(new[] { sampler }),
+                                    "Native cube sampler has another owner");
+                                continue;
+                            }
+                        }
                         RequireUnlitTexture(candidate, texture, fields, program.Dxbc, stage);
+                    }
                     return layout;
                 }
             }
@@ -267,7 +330,7 @@ namespace ShaderConversion
             {
                 var pass = candidate.Pass;
                 var fields = UnlitProperties(authored);
-                int ambientIndex = -1, environmentIndex = -1;
+                int ambientIndex = -1, environmentIndex = -1, depthIndex = -1;
                 bool sampledBloom = false;
                 bool ambient = nativeVariants && allowLighting && indices.ContainsValue(Lighting);
                 if (candidate.NativeFog)
@@ -297,6 +360,8 @@ namespace ShaderConversion
                     if (candidate.Route == ForwardRoute.ProceduralParticle) Pair(ParticleStereo);
                 }
 
+                Require(!candidate.PackedStereo || !candidate.DepthCandidate || candidate.NativeDepth,
+                    "Projected depth pass lacks a qualified reader");
                 Require(!candidate.NativeBloom || sampledBloom, "Bloom pass lacks a qualified texture reader");
                 Require(!candidate.NativeFog || candidate.FogField, "Fog pass lacks a qualified field");
 
@@ -317,7 +382,7 @@ namespace ShaderConversion
                     bool instanced = selector == Instanced || selector == InstancedProbes || selector == InstancedStereo;
                     var vs = Stage(vertex.Record, vertex.Program, 1, instanced);
                     var ps = Stage(pixel.Record, pixel.Program, 0, instanced);
-                    if (instanced)
+                    if (instanced && !candidate.PackedStereo)
                     {
                         RequireVertexInstances(vs, nativeVariants && selector == InstancedProbes);
                         if (selector == InstancedProbes && ps.Arrays.Count != 0) RequireInstances(ps, true);
@@ -330,7 +395,15 @@ namespace ShaderConversion
                         SelectDisabledVolume(candidate, name, vertex.Record, vertex.Program, pixel.Record, pixel.Program, ps);
                     else if (candidate.DepthCandidate && ps.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture))
                     {
-                        RequireNativeDepthPair(candidate, vertex.Program, pixel.Program, vs, ps);
+                        int register = RequireNativeDepthPair(candidate, vertex.Program, pixel.Program, vs, ps);
+                        if (candidate.PackedStereo)
+                        {
+                            // One shader can own materials on both sides of the opaque
+                            // copy. Bind the same caster depth for every reader.
+                            if (depthIndex < 0) depthIndex = RegisterPassName(candidate, indices, StereoBlitResult.OpaqueDepthTexture);
+                            BindOpaqueDepth(pixel, name, depthIndex, register);
+                            corrected = true;
+                        }
                         candidate.NativeDepth = true;
                     }
                     else corrected = CheckForwardLink(candidate, layout, name, vertex.Program, vs,
@@ -395,7 +468,7 @@ namespace ShaderConversion
                     if (procedural && stage == 1)
                         Require(source.Structured != null && source.Plan.BaseBuffer.HasValue && !fields.ContainsKey("unity_BaseInstanceID"),
                             "Particle instancing requires an engine-owned base and instance buffer");
-                    ValidateUnlitStage(candidate, record, program, source, stage, instanced, name, fields, ambient);
+                    ValidateUnlitStage(candidate, record, program, source, stage, instanced, name, fields, ambient, orderedMesh: candidate.PackedStereo && instanced);
                     return source;
                 }
             }
@@ -422,18 +495,26 @@ namespace ShaderConversion
                 return lighting != null;
             }
 
-            private static void RequireNativeDepthPair(Candidate candidate, UnityProgram vertex, UnityProgram pixel,
+            private static int RequireNativeDepthPair(Candidate candidate, UnityProgram vertex, UnityProgram pixel,
                 OriginalSpiPipelineSourceLayout vs, OriginalSpiPipelineSourceLayout ps)
             {
                 var depth = ps.Textures.Single(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture);
-                Require(ps.Textures.Any(t => t.BindingName == candidate.CaptureBinding && t.UnityDimension == 5),
-                    "Native depth requires the existing stereo capture and an ordinary sampler");
-                Vector(Buffer(ps, "$Globals"), OriginalSpiCaptureCameraAliasProof.DepthTexelSize);
+                if (!candidate.PackedStereo)
+                {
+                    Require(ps.Textures.Any(t => t.BindingName == candidate.CaptureBinding && t.UnityDimension == 5),
+                        "Native depth requires the existing stereo capture and an ordinary sampler");
+                    Vector(Buffer(ps, "$Globals"), OriginalSpiCaptureCameraAliasProof.DepthTexelSize);
+                }
                 RequireDepthLink(vertex, pixel, vs, ps, depth.Register, depth.SamplerRegister, depth.UnityDimension);
+                return depth.Register;
             }
 
             private static void RequireDepthLink(UnityProgram vertex, UnityProgram pixel,
                 OriginalSpiPipelineSourceLayout vs, OriginalSpiPipelineSourceLayout ps, int slot, int sampler, int dimension)
+                => RequireDepthLink(vertex, pixel, vs.Plan, ps.Plan, slot, sampler, dimension);
+
+            private static void RequireDepthLink(UnityProgram vertex, UnityProgram pixel,
+                OriginalSpiPipelineStagePlan vs, OriginalSpiPipelineStagePlan ps, int slot, int sampler, int dimension)
             {
                 Require(dimension == 5 && sampler >= 0 && sampler < 16, "Expected a sampled stereo depth texture");
                 var eye = D3D11NativeCaptureArrayContract.Validate(vertex.Dxbc, pixel.Dxbc, slot, sampler);
@@ -441,14 +522,14 @@ namespace ShaderConversion
                 // Preserve nonterminal switches using the complete source-control proof.
                 // An omitted hidden guard would need another runtime owner.
                 var link = D3D11OriginalSpiPipelineSource.ValidateOriginalSourceControlLink(
-                    new[] { vertex.Dxbc, pixel.Dxbc }, new[] { vs.Plan, ps.Plan }, out _, out var control);
+                    new[] { vertex.Dxbc, pixel.Dxbc }, new[] { vs, ps }, out _, out var control);
                 RequireProgram(link.RejectionKind, "Native camera depth source link: " + string.Join("; ", link.Diagnostics));
                 Require(control.UniformExits.Count == 0, "Native depth cannot depend on a hidden camera exit");
             }
 
             private void ValidateUnlitStage(Candidate candidate, AssetTypeValueField record, UnityProgram program,
                 OriginalSpiPipelineSourceLayout source, int stage, bool instanced, Func<long, string> name,
-                Dictionary<string, AssetTypeValueField> fields, bool ambient, bool orderedMesh = false)
+                Dictionary<string, AssetTypeValueField> fields, bool ambient, bool orderedMesh = false, bool stereoVertexLighting = false)
             {
                 foreach (var group in Items(record, "m_ConstantBuffers"))
                 {
@@ -456,6 +537,7 @@ namespace ShaderConversion
                     switch (bank)
                     {
                         case Lighting:
+                            if (stereoVertexLighting) break; // The caller proves and rebinds this stage's bank.
                             if (ambient && stage == 0 && !instanced) break;
                             Require(!orderedMesh && nativeVariants && stage == 1 && !instanced && !candidate.NativeBloom
                                 && Buffer(source, bank).Layout.Members.All(m => ShFields.Contains(m.Parameter.Semantic, StringComparer.Ordinal)),
@@ -524,6 +606,7 @@ namespace ShaderConversion
                         case "$Globals":
                             foreach (var field in Buffer(source, bank).Layout.Members)
                             {
+                                if (stereoVertexLighting && stage == 1 && field.Parameter.Semantic == LightColor) continue;
                                 if (source.Structured != null && NativeParticleField(field.Parameter, fields)) continue;
                                 if (candidate.DepthCandidate && stage == 0 && field.Parameter.Semantic == OriginalSpiCaptureCameraAliasProof.DepthTexelSize &&
                                     source.Textures.Any(t => t.BindingName == OriginalSpiCaptureCameraAliasProof.DepthTexture && t.UnityDimension == 5)) continue;

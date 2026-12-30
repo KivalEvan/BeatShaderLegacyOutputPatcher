@@ -32,16 +32,6 @@ namespace ShaderConversion
                     !light["m_Lightmapping"].IsDummy && Number(light, "m_Lightmapping") == realtime;
             }
 
-            private static bool SameProgramField(AssetTypeValueField a, AssetTypeValueField b, bool ignoreTier = false)
-            {
-                if (a.TemplateField != b.TemplateField || a.Children.Count != b.Children.Count) return false;
-                if (a.Value?.ValueType != AssetValueType.Array && !Equals(a.Value?.AsObject, b.Value?.AsObject)) return false;
-                for (int i = 0; i < a.Children.Count; ++i)
-                    if (!(ignoreTier && a.Children[i].FieldName == "m_ShaderHardwareTier") &&
-                        !SameProgramField(a.Children[i], b.Children[i])) return false;
-                return true;
-            }
-
             private static void AddFourLightMasks(int[] masks, int first)
             {
                 for (int i = 0; i < LightPositionFields.Length; ++i) masks[first + i] = 15;

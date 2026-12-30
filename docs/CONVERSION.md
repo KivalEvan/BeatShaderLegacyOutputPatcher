@@ -15,6 +15,7 @@ Start with the original UnityFS bytes. Pick one row according to what your calle
 | Decide separately which independent Shader reports to accept | `BundleConverter.ConvertIndependentShaders` | Enables partial conversion. Return `null` from `rejectShader` to accept a candidate, or a reason to keep its original bytes. A local dependency closure needs joint admission and is held on this route. |
 | Upgrade serialized fields, process shader-free bundles or remove scripts | `BundleUpdater.Update` or `UpdateAsync` | Field upgrades and script removal are opt-in. Set `ConvertShaders = false` to preserve all shader payloads. |
 | Bind live inputs or isolate individual groups in a mod | [Prepare a standalone asset](RENDERING.md#prepare-before-loading) | This entry point runs conversion itself. It can prepare a different native load image and additional object addresses. |
+| Supply live scene inputs from a custom mod | [Stereo scene plan and shared URP library](../ShaderConversion.URP/README.md) | Use the original bytes and the actual fullscreen draws. An empty draw list still permits mesh, lighting and scene-color analysis. |
 | Own a chart's fullscreen draws and camera passes | [Prepare stereo rendering](VIVIFY.md) | Pass the original archive and the actual material addresses and pass indices. Retain the returned binding requirements with the prepared bytes. |
 
 `DirectLoadUnavailable` describes the direct route. A mod with runtime services can retry the **original** input through preparation. A direct rejection can occur before the converter examines the rest of the archive.
@@ -66,6 +67,27 @@ The [standalone dispatcher](../ShaderConversion/Rules/Legacy/LegacyUnlitRule.cs)
 
 MONO here means a shader variant for one view. SPI draws both eyes using instance information. A program that already uses instance IDs for object data must preserve that addressing when it selects an eye. This is why adding a stereo keyword or a pipeline tag by itself cannot establish compatibility.
 
+#### Double-wide and instanced stereo
+
+An older shader can store a plain program and a `UNITY_SINGLE_PASS_STEREO` program that packs both views side by side. Reusing the packed program with an array texture would apply its horizontal image transform to a full eye. [Stereo preparation](../ShaderConversion/Rules/MonoToSpi/StereoBlitRule.cs) preserves both sets. For many fullscreen and scene-color passes it can derive `STEREO_INSTANCING_ON` from the plain programs. That approach can lose a camera calculation that exists only in the stereo variant.
+
+For eligible meshes and named scene captures, the [double-wide rule](../ShaderConversion/Rules/MonoToSpi/StereoBlitRule.DoubleWide.cs) can use the compiled stereo variant instead. It replaces the dedicated eye scalar with the physical eye and preserves the shader’s camera calculations. A full-eye target needs no horizontal packing. The [projection check](../ShaderConversion.Core/Analysis/DxbcPackedCaptureProjection.cs) traces the scale, offset and clip W before removing that transform. A shader that uses the offset for another calculation cannot take this path.
+
+1. Match the stage, shader model, hardware tier and global and local keywords. When a packed set exists, require a matching plain variant for each packed variant and the same source usage. A feature can affect just one stage. Check every reachable vertex and fragment combination before appending each new program once.
+2. Keep ordinary material textures and existing array reads intact. Promote a verified camera-color read to an array sample using the physical eye. A scene material can have other variants that never sample the capture. Those variants keep their bindings.
+3. Keep object indexing separate from eye selection. For qualified instanced draws the low instance bit selects the eye. The remaining bits select the logical instance before the original base is added. A supported particle transform keeps its original structured buffer, record stride and loads. The caller still supplies the paired draw and particle records.
+4. Verify the actual linked layer and each capture sample. A saved eye index can cross a branch or loop only if it is initialized at entry and never overwritten. When the rasterizer's `SV_IsFrontFace` input occupies the new layer slot, the converter can exchange two isolated scalar registers and preserve the front-face test.
+
+For a static `ForwardBase` pass, the [MONO rule](../ShaderConversion/Rules/MonoToSpi/MonoToSpiNativeFieldsRule.cs) also handles a vertex-only `VERTEXLIGHT_ON` toggle alongside independent fragment-local features. It matches the shared selectors and verifies every reachable original and converted link. The converter preserves the stage-specific keywords. The host still controls feature selection and supplies the reported inputs.
+
+A single untagged color pass can coexist with a separate `ShadowCaster` in either order. The converter adds selectors to the qualified unlit color pass and leaves the caster and both pass indices in place. A second untagged draw requires its own ordering proof.
+
+For an untagged particle pass, the [structured buffer check](../ShaderConversion.Core/Analysis/DxbcProceduralParticleProof.cs) verifies the vertex transform at bytes 0–47 of each 56-byte record. It checks the ordinary instancing and procedural variants independently. This path requires an unchanged Int32 base, four transform loads and a fragment stage that does not consume a particle ID. A shader reading particle color or animation data needs a separate layout proof.
+
+The mesh path requires a renderer and compatible material owners. It checks the light variants separately. A vertex-light or screen-shadow sibling needs its own lighting or receiver proof before it can supply a draw. A named scene capture must also pass the forward and texture checks before the converter publishes the combined shader.
+
+Incomplete variant sets, ambiguous stage links and unproved buffer indices stop this route. The caller must still supply any requested camera image at the required time and verify rendering in both eyes.
+
 #### Which passes run
 
 Count the draws required by the consumer. A shader can retain every compiled program while a draw goes missing. The render queue sorts materials. The renderer selects passes separately.
@@ -78,6 +100,16 @@ Count the draws required by the consumer. A shader can retain every compiled pro
 | Scene-color capture | Compare the [snapshot and its consumer](VIVIFY.md#a-transparent-draw-before-refraction). Earlier draws must be present and later draws excluded at the moment of capture. |
 
 These rules cover specific pass relationships. An arbitrary sequence of compiled passes has no automatic replay guarantee.
+
+##### A transparent mesh after an anonymous GrabPass
+
+A packed player shader can contain a `GrabPass` followed by one transparent `ForwardBase` draw. Supplying the camera image solves only the first step. URP skips the draw if it still carries the legacy `LightMode`.
+
+The [scene-color planner](../ShaderConversion/Bundles/BundleConverter.SceneColor.cs) checks that the draw actually samples the anonymous capture in stereo. The [forward adapter](../ShaderConversion/Bundles/BundleConverter.UnlitForward.cs) can then select `SRPDefaultUnlit` for a non-instanced mesh draw. Every material must have a compatible mesh owner. The selected programs must agree on their bindings, and removing `VERTEXLIGHT_ON` or `SHADOWS_SCREEN` from a selector must leave equivalent code and bindings. The program table and render queues stay intact.
+
+The host must supply [the requested camera inputs](../ShaderConversion.URP/README.md). A verified depth read adds `NativeTransparentDepth`. A reflection probe still needs its own cubemap and sampler. Report `ApproximatedPerObjectCapture` as degraded even when the surface is visible. The opaque copy can be lower resolution and omit earlier transparent draws.
+
+##### Other mesh pass combinations
 
 An eligible opaque outline keeps both draws in authored order. The [pass rule](../ShaderConversion/Bundles/BundleConverter.OrderedOpaquePair.cs) accepts either order of opposing cull modes on two mesh passes, or a two-sided body followed by a front-culled shell. Both passes must write depth, replace color and leave stencil unchanged. The second draw gets a distinct URP slot. A material queue override keeps its sorting position. A separate shadow caster keeps its original role.
 
@@ -96,6 +128,12 @@ A [geometry pass](../ShaderConversion/Bundles/BundleConverter.StaticGeometry.cs)
 
 For [packed point lighting](../ShaderConversion/Bundles/BundleConverter.PackedPoint.cs), the converter checks shader and material state, actual mesh owners, stereo layer output and buffer layouts. The [program proof](../ShaderConversion/Programs/PunctualLightProgram.cs) follows the light coordinates to the radial lookup. An additional read of an intermediate before overwrite rules out that rewrite. The host must opt in to approximate attenuation and provide the punctual draw and light data.
 
+#### Camera inputs and ownership
+
+Check which pass reads the resource and when its producer runs. A fullscreen depth read can need the opaque casters even if later transparent draws have already replaced their depth. The [array check](../ShaderConversion.Core/Analysis/D3D11CaptureDepthArrayContract.cs) follows the eye value through the declared signature, conversions and supported control flow. Every reachable read must use the correct slice. An ambiguous merge, incompatible declaration or missing producer excludes that route.
+
+The [host plan](VIVIFY.md#what-the-host-supplies) identifies the runtime work the caller must provide. Protect player texture names and their size uniforms when resolving a named capture. Check camera ownership again when bindings change. Only a converted draw that needs the private input should use it.
+
 #### Native directional shadow receivers
 
 During stereo preparation a host can opt into [native main-light shadows](VIVIFY.md#native-directional-shadows). The [DXBC adapter](../ShaderConversion.Core/Conversion/D3D11CurrentUrpForwardAdapter.MainLightReceiver.cs) follows the original screen-shadow read, fade and attenuation. It verifies that the vertex and fragment programs agree on world position, perspective interpolation and the eye used for projection. It rejects shared samplers and intermediate values that escape the recognized calculation.
@@ -105,6 +143,10 @@ For compatible meshes, the new variant transforms the fragment's world position 
 #### Native camera and frame inputs
 
 `BundleConversionOptions.PreferNativeUrp` defaults to `true`. The [structural rule](../ShaderConversion/Rules/Structural/StructuralShaderRule.cs) checks the pass, every selected stage and the compiled reads. For a supported single color pass it places a URP subshader first and retains the authored subshader behind it. A qualifying `ForwardBase` becomes `UniversalForwardOnly`. The [camera layout code](../ShaderConversion/Rules/Structural/NativeCameraGlobals.cs) maps verified values from `UnityPerCamera` and `UnityPerFrame` into native globals, updates the serialized bindings and remaps the corresponding DXBC operands. Ambiguous field widths, unsupported per-eye inputs or a competing selection owner leave this route unavailable. General conversion can still try its other rules.
+
+The [fog layout check](../ShaderConversion/Rules/Legacy/LegacyFogLayoutProfile.cs) recognizes either or both Float32 vectors in a 32-byte `UnityFog` buffer. It expects `unity_FogColor` at byte 0 and `unity_FogParams` at byte 16. Only declared rows are readable. A material property with the same name disqualifies the mapping. The original fog arithmetic uses the target scene's values.
+
+An unexposed user scalar in `$Globals` can be preserved as an Int32 runtime requirement. The converter keeps the exact name and type and leaves the input unresolved. A similarly spelled material property cannot supply it.
 
 Inspect `ShaderConversionReport.NativeUrpCamera` for the rewritten shader digest, the number of converted buffer occurrences and whether the pass was rerouted. The report covers the selected subshader. Eligibility for a camera's draw list depends on the renderer layer and material queue at binding. Include both native options in conversion cache keys. Set `PreferNativeUrp = false` to compare against the earlier rule selection.
 

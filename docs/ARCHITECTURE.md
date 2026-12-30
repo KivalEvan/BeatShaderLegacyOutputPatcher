@@ -18,6 +18,7 @@ For a shell that distorts the scene behind it, a URP opaque image might be a use
 flowchart TD
     App["Prefab mod or tool"]
     Chart["Vivify<br/>Chart and effects"]
+    Inputs["ShaderConversion.URP<br/>Shared scene inputs"]
     Plugin["BeatShaderRuntime<br/>Shared host"]
     Adapter["ShaderConversion.Unity<br/>Bindings and passes"]
     Converter["ShaderConversion<br/>Bundles and rules"]
@@ -29,15 +30,24 @@ flowchart TD
     Adapter --> Converter
     Adapter -->|Schedules| Engine
     Chart -->|Bundle and chart| Converter
-    Chart -->|Loads and renders| Engine
+    Chart -->|Schedules its effects| Engine
+    Chart -->|Scene requests| Inputs
+    App -->|Mod-owned renderer| Inputs
+    Inputs -->|Camera inputs| Engine
     Converter --> Core
 ```
 
 The arrows show calls and ownership. The consuming mod owns its scene objects. The [runtime plugin](../RuntimeMod/README.md) publishes a shared provider through the adapter, so a consumer can discover it without referencing the plugin assembly. Tools such as the CLI can stop at portable conversion. The core has no Unity dependency.
 
+## Shared scene inputs
+
+Every mod that owns a renderer feature can use the same [URP library](../ShaderConversion.URP/README.md). It consumes a stereo plan and supplies the inputs those programs read. The library has no dependency on a chart format or game plugin. The caller selects its cameras, owns its objects and schedules any fullscreen effects.
+
+For example, a custom wall and a saber can request the same opaque image. Each keeps a separate handle. The camera supplies the image once, and the last reader closes the binding. Removing one asset leaves the other active. A stock object missing from the camera's depth stays absent.
+
 ## Pick the smallest route that fits
 
-Vivify owns its scene cameras, effect order and draw calls. Its [Windows 2021 integration](../Integrations/Vivify/README.md#which-bundle-loads) calls the portable library during level setup. It can prepare [native particle passes](VIVIFY.md#particle-renderers) and recover [authored text materials](VIVIFY.md#textmeshpro-fonts). The integration supplies live inputs through Vivify's renderer without registering the scene with the prefab runtime.
+Vivify owns its scene cameras, effect order and draw calls. Its [Windows 2021 integration](../Integrations/Vivify/README.md#which-bundle-loads) calls the portable library during level setup. It can prepare [native particle passes](VIVIFY.md#particle-renderers) and recover [authored text materials](VIVIFY.md#textmeshpro-fonts). Vivify enqueues the shared producers from its renderer feature. Its scene stays under Vivify's ownership.
 
 | When | What the Vivify path does |
 | --- | --- |
@@ -50,6 +60,7 @@ Vivify owns its scene cameras, effect order and draw calls. Its [Windows 2021 in
 | --- | --- | --- |
 | Can this bundle convert without any shader service at runtime? | `BundleConverter.ConvertForDirectLoad` | Complete direct output or a diagnostic. Other routes may still work. |
 | What can the converter transform and what inputs will it need? | `BundleConverter.Convert` or `ConvertAsync` | Byte array, per-shader reports, diagnostics and runtime obligations. |
+| Does a custom asset need camera inputs through a renderer feature you own? | [Shared URP inputs](../ShaderConversion.URP/README.md) | One handle per prepared asset. Use an empty draw list for a scene with no fullscreen effects. |
 | Does the caller own a chart's objects, cameras and fullscreen draws? | [`PrepareStereoRendering` or `PrepareStereoRenderingWithRepairs`](VIVIFY.md#before-the-level) | A chart-specific plan with optional replacement bytes, scene blockers, required inputs and a decision for every requested material and pass. |
 | Does a loader need field upgrades, a shader-free bundle or optional script removal? | `BundleUpdater.Update` or `UpdateAsync` | [Bundle preparation](../ShaderConversion/README.md#bundle-preparation) reports field changes, script removal and shader conversion separately. |
 | Can a loader prepare different treatments for different renderers? | `PreparedCurrentUrpForwardBundle.PrepareStandaloneAsset` | A completed update and the optional objects needed to load and bind it. |
@@ -89,6 +100,7 @@ The [rendering pipeline](RENDERING.md) follows one asset through these transitio
 | UnityFS and serialized objects | [Bundle entry points](../ShaderConversion/Bundles/), [serialization](../ShaderConversion/Serialization/) |
 | Compiled Direct3D shader bytecode (DXBC) | [Bytecode](../ShaderConversion.Core/Bytecode/), [analysis](../ShaderConversion.Core/Analysis/), [program records](../ShaderConversion/Programs/) |
 | Route selection and preservation | [Rules](../ShaderConversion/Rules/), [proofs](../ShaderConversion/Proofs/), [result types](../ShaderConversion/Bundles/BundleConversionResult.cs) |
+| Scene inputs for all mods | [Public entry point](../ShaderConversion.URP/StereoSceneInputs.cs), [lighting](../ShaderConversion.URP/StereoSceneLighting.cs), [scene color](../ShaderConversion.URP/SceneColor.cs) |
 | Vivify scenes and fullscreen effects | [Stereo plan](../ShaderConversion/Bundles/BundleConverter.StereoBlit.cs), [chart loader](../Integrations/Vivify/BSLOP/BlitBundleLoader.cs), [camera inputs](../Integrations/Vivify/BSLOP/SceneInputs.cs) |
 | Prepared Unity assets | [Contracts](../ShaderConversion.Unity/Contracts/), [backend](../ShaderConversion.Unity/Backend/), [fallback shader sources](../ShaderConversion.Unity/FallbackShaders/) |
 | Camera and draw lifetimes | [Runtime](../ShaderConversion.Unity/Runtime/), [input binding](../ShaderConversion.Unity/Inputs/), [render passes](../ShaderConversion.Unity/Rendering/) |

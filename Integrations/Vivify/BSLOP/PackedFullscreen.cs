@@ -74,7 +74,8 @@ internal sealed class PackedFullscreen
         internal readonly HashSet<string> Excluded = new(StringComparer.Ordinal);
     }
 
-    internal static bool TryChart(CustomBeatmapData data, out Chart chart, out string[] histories)
+    internal static bool TryChart(CustomBeatmapData data, out Chart chart, out string[] histories,
+        HashSet<(string Material, int Pass)>? cameraDraws = null)
     {
         chart = new Chart();
         histories = Array.Empty<string>();
@@ -141,6 +142,8 @@ internal sealed class PackedFullscreen
             int priority = custom.Get<int?>(PRIORITY) ?? 0;
             if (material != null)
             {
+                if (readMain && destination == CAMERA_TARGET && cameraDraws != null)
+                    cameraDraws.Add((material, Math.Max(0, custom.Get<int?>(PASS) ?? 0)));
                 if (!readMain || destination != CAMERA_TARGET || custom.Get<int?>(PASS) > 0)
                     chart.Excluded.Add(material);
                 else
@@ -178,7 +181,7 @@ internal sealed class PackedFullscreen
             written.CopyTo(histories);
             Array.Sort(histories, StringComparer.Ordinal);
         }
-        return chart.Readers.Count != 0;
+        return chart.Readers.Count != 0 || cameraDraws?.Count > 0;
     }
 
     private static void ExcludeIds(object? names, HashSet<string> conflicts)
@@ -191,6 +194,14 @@ internal sealed class PackedFullscreen
 
     internal static bool CanOwnMaterial(Chart chart, string material)
         => !chart.Excluded.Contains(material) && chart.Readers.ContainsKey(material);
+
+    internal static bool CanBlendCamera(Chart chart, string material)
+    {
+        if (chart.Overrides.Contains((material, "_MainTex"))) return false;
+        foreach (var reader in chart.Readers[material])
+            if (reader.Window.Stage != PostProcessingOrder.AfterMainEffect) return false;
+        return true;
+    }
 
     internal static bool HasOrderedProducer(Chart chart, string material, string history)
     {

@@ -27,7 +27,8 @@ namespace ShaderConversion.Core
             vertex = (byte[])vertex.Clone(); pixel = (byte[])pixel.Clone();
             try
             {
-                var vs = Read(vertex, 1); var ps = Read(pixel, 0);
+                var vs = Read(vertex, 1, out _);
+                var ps = Read(pixel, 0, out var fragmentFlow, nativeCapture);
                 Require(ps.Item1.Instructions.SelectMany(instruction => instruction.Operands.SelectMany(operand => operand.Walk()))
                     .Where(operand => operand.Kind == Resource || operand.Kind == Sampler)
                     .All(operand => operand.Indices.Length == 1 && operand.Indices[0].Relative == null),
@@ -40,10 +41,9 @@ namespace ShaderConversion.Core
                     && vertexLayer.UsedMask == (15 ^ vertexLayer.Mask) && pixelLayer.UsedMask == pixelLayer.Mask,
                     "Capture depth requires one linked, written and read layer component.");
                 int lane = vertexLayer.Mask == 1 ? 0 : vertexLayer.Mask == 2 ? 1 : vertexLayer.Mask == 4 ? 2 : 3;
-                var declaration = ps.Item1.Instructions.Where(i => i.Opcode >= 98 && i.Opcode <= 100
-                    && i.Operands[0].Indices[0].Immediate == pixelLayer.Register).ToArray();
-                Require(declaration.Length == 1 && declaration[0].Operands[0].Components == pixelLayer.Mask && (declaration[0].Words[0] >> 11 & 15) == 1,
-                    "Capture depth eye input must retain flat interpolation.");
+                RequireSystemLane(vs.Item1, instance, DclInputSgv, Input);
+                RequireSystemLane(vs.Item1, vertexLayer, DclOutputSiv, Output);
+                RequireSystemLane(ps.Item1, pixelLayer, 100, Input); // dcl_input_ps_siv
                 var outputs = Trace(vs.Item1, instance.Register, 0, false, -1, -1, nativeCapture);
                 Require(outputs.TryGetValue(Key(Output, vertexLayer.Register, lane), out var eye) && eye == Value.EyeInt,
                     "Capture depth vertex layer is not the current physical instance parity.");
@@ -53,8 +53,8 @@ namespace ShaderConversion.Core
                 var sampler = ps.Item1.Instructions.Where(i => i.Opcode == 90 && i.Operands[0].Indices[0].Immediate == samplerRegister).ToArray();
                 Require(sampler.Length == 1 && (sampler[0].Words[0] >> 11 & 15) == 0,
                     "Capture depth requires its original ordinary sampler.");
-                Trace(ps.Item1, pixelLayer.Register, lane, true, textureRegister, samplerRegister, nativeCapture);
-                return new ProgramValidationResult(ProgramRejectionKind.None, new string[0]);
+                Trace(ps.Item1, pixelLayer.Register, lane, true, textureRegister, samplerRegister, nativeCapture, fragmentFlow);
+                return new ProgramValidationResult(ProgramRejectionKind.None, Array.Empty<string>());
             }
             catch (UnsupportedProgramException error) { return new ProgramValidationResult(error.Kind, new[] { error.Message }); }
         }
@@ -71,24 +71,56 @@ namespace ShaderConversion.Core
                 "Capture depth has an ambiguous or mistyped physical-eye signature.");
             return found[0];
         }
-        private static Tuple<Shader, SignatureElement[], SignatureElement[]> Read(byte[] bytes, int stage)
+        private static void RequireSystemLane(Shader shader, SignatureElement signature, int opcode, int kind)
+        {
+            bool found = false;
+            foreach (var declaration in shader.Instructions)
+            {
+                if (!IsDeclaration(declaration.Opcode)) break;
+                if (declaration.Opcode < DclInput || declaration.Opcode > DclOutputSiv) continue;
+                var operand = declaration.Operands[0];
+                if (operand.Kind != kind || operand.Indices.Length != 1 ||
+                    operand.Indices[0].Immediate != signature.Register || (operand.Components & signature.Mask) == 0) continue;
+                Require(!found && declaration.Opcode == opcode && operand.Selection == 0 && operand.Components == signature.Mask &&
+                    operand.Indices[0].Relative == null && declaration.Suffix.Length == 1 && declaration.Suffix[0] == signature.SystemValue &&
+                    (opcode != 100 || (declaration.Words[0] >> 11 & 15) == 1),
+                    "Capture system input or output differs from its linked signature or interpolation.");
+                found = true;
+            }
+            Require(found, "Capture is missing a system-value lane declaration.");
+        }
+
+        private static Tuple<Shader, SignatureElement[], SignatureElement[]> Read(byte[] bytes, int stage,
+            out DxbcStructuredControlFlow flow, bool earlyFragmentReturns = false)
         {
             var valid = D3D11ProgramValidator.Validate(bytes);
             if (!valid.Success) throw new UnsupportedProgramException("Capture depth program: " + string.Join("; ", valid.Diagnostics), valid.RejectionKind);
             var sections = ParseContainer(bytes); var shader = DecodeShader(DxbcProgramModel.ShaderSection(sections).Data);
             DxbcProgramModel.RequireStage(shader.Version, stage);
-            Require(shader.Instructions.Last().Opcode == Ret && shader.Instructions.Count(i => i.Opcode == Ret) == 1,
-                "Capture depth requires one terminal return.");
+            int returns = shader.Instructions.Count(i => i.Opcode == Ret);
+            Require(shader.Instructions.Last().Opcode == Ret && (returns == 1 || earlyFragmentReturns && stage == 0),
+                "Capture requires a terminal return and supported exits.");
+            var outputs = DecodeSignature(sections.Single(s => s.Tag == "OSGN").Data);
+            flow = returns > 1 ? DxbcStructuredControlFlow.Create(shader) : null;
+            if (flow != null) DxbcAcyclicOutputProof.RequirePixelWrittenAtReturns(shader, outputs, flow);
             Require(stage != 1 || !shader.Instructions.Any(IsControlFlow),
                 "Capture depth vertex eye output requires straight-line reaching definitions.");
-            return Tuple.Create(shader, DecodeSignature(sections.Single(s => s.Tag == "ISGN").Data), DecodeSignature(sections.Single(s => s.Tag == "OSGN").Data));
+            return Tuple.Create(shader, DecodeSignature(sections.Single(s => s.Tag == "ISGN").Data), outputs);
         }
         private static bool IsControlFlow(Instruction instruction)
             => instruction.Opcode == 31 || instruction.Opcode == 18 || instruction.Opcode == 21 || instruction.Opcode == 48
                 || instruction.Opcode == 22 || instruction.Opcode == Break || instruction.Opcode == 3
                 || instruction.Opcode == Continue || DxbcStructuredControlFlow.IsSwitchToken(instruction.Opcode);
 
-        private static Dictionary<ulong, Value> Trace(Shader shader, uint input, int inputLane, bool pixel, int depth, int sampler, bool nativeCapture)
+        private static bool UsesResource(Instruction instruction, int register)
+        {
+            foreach (var operand in instruction.Operands)
+                if (operand.Kind == Resource && operand.Indices[0].Immediate == register) return true;
+            return false;
+        }
+
+        private static Dictionary<ulong, Value> Trace(Shader shader, uint input, int inputLane, bool pixel,
+            int depth, int sampler, bool nativeCapture, DxbcStructuredControlFlow fragmentFlow = null)
         {
             var values = new Dictionary<ulong, Value>(); int samples = 0;
             Value Read(Operand operand, int position)
@@ -102,21 +134,57 @@ namespace ShaderConversion.Core
                 if (operand.Kind == Input && register == input && lane == inputLane) return pixel ? Value.EyeInt : Value.Instance;
                 return values.TryGetValue(Key(operand.Kind, register, lane), out var value) ? value : Value.Unknown;
             }
-            var instructions = shader.Instructions.Where(i => !IsDeclaration(i.Opcode) && i.Opcode != Ret).ToArray();
+            var instructions = shader.Instructions;
+            int start = Array.FindIndex(instructions, i => !IsDeclaration(i.Opcode));
+            // A late declaration cannot sever an incoming control-flow edge.
+            Require(start >= 0, "Capture needs executable code.");
+            for (int i = start; i < instructions.Length; ++i)
+                Require(!IsDeclaration(instructions[i].Opcode), "Capture declarations must precede the executable.");
+            int last = instructions.Length - 1;
+            DxbcStructuredControlFlow flow = null;
+            Dictionary<ulong, Value>[] paths = null;
             if (pixel)
             {
-                int lastDepthUse = Array.FindLastIndex(instructions,
-                    instruction => instruction.Operands.Any(operand => operand.Kind == Resource && operand.Indices[0].Immediate == depth));
-                Require(lastDepthUse >= 0, "Capture depth has no actual depth-array sample.");
-                instructions = instructions.Take(lastDepthUse + 1).ToArray();
+                while (last >= start && !UsesResource(instructions[last], depth)) --last;
+                Require(last >= start, "Capture depth has no actual depth-array sample.");
+                // A conditional early return can separate the layer conversion from the sample.
+                // Only identical typed definitions on every incoming path survive a join.
+                if (nativeCapture && instructions.Any(IsControlFlow) && !instructions.Any(i => i.Opcode == 48))
+                {
+                    flow = fragmentFlow ?? DxbcStructuredControlFlow.Create(shader);
+                    paths = new Dictionary<ulong, Value>[last + 1];
+                    paths[start] = values;
+                }
             }
-            foreach (var instruction in instructions)
+            // The native retargeter may save flat layer parity once at entry, then
+            // sample inside a branch or loop. Only carry that single immutable
+            // lane across blocks. Check even writes after the last static sample
+            // because a loop back edge can bring them to its next iteration.
+            ulong? entryEye = pixel && nativeCapture && flow == null ? SingleEntryEye(instructions) : null;
+            // At most two destinations. Read all operands before killing any source lane.
+            var writes = new KeyValuePair<ulong, Value>[8];
+            List<ulong> removed = null;
+            int remainingWork = DxbcStructuredControlFlow.MaximumAcyclicStateWork;
+            for (int at = start; at <= last; ++at)
             {
-                // The flat pixel input is immutable. A temporary from a different
-                // branch or loop iteration cannot establish the sampled eye.
-                if (pixel && IsControlFlow(instruction)) values.Clear();
-                var resourceUses = instruction.Operands.Where(o => o.Kind == Resource && o.Indices[0].Immediate == depth).ToArray();
-                if (resourceUses.Length != 0)
+                var instruction = instructions[at];
+                if (flow != null)
+                {
+                    values = paths[at];
+                    paths[at] = null;
+                    if (values == null)
+                    {
+                        Require(!UsesResource(instruction, depth),
+                            "An unreachable sample cannot establish physical-eye ownership.");
+                        continue;
+                    }
+                }
+                else if (pixel && (IsControlFlow(instruction) || instruction.Opcode == Ret))
+                {
+                    values.Clear();
+                    if (entryEye.HasValue) values[entryEye.Value] = Value.EyeInt;
+                }
+                if (pixel && UsesResource(instruction, depth))
                 {
                     Require((nativeCapture ? instruction.Opcode == 69 || instruction.Opcode == 71 || instruction.Opcode == 72
                             || instruction.Opcode == SampleD || instruction.Opcode == SampleB
@@ -128,9 +196,10 @@ namespace ShaderConversion.Core
                     samples++;
                 }
                 int count = DxbcStructuredControlFlow.DestinationCount(instruction.Opcode);
-                var writes = new List<Tuple<ulong, Value>>();
-                foreach (var destination in instruction.Operands.Take(count))
+                int written = 0;
+                for (int index = 0; index < count; ++index)
                 {
+                    var destination = instruction.Operands[index];
                     if (destination.Kind == Null) continue;
                     Require((destination.Kind == Temp || destination.Kind == Output) && destination.Selection == 0
                         && destination.Indices.Length == 1 && destination.Indices[0].Relative == null,
@@ -149,13 +218,69 @@ namespace ShaderConversion.Core
                             }
                             else if (instruction.Opcode == 86 && Read(instruction.Operands[1], lane) == Value.EyeInt) value = Value.EyeFloat;
                         }
-                        writes.Add(Tuple.Create(Key(destination.Kind, destination.Indices[0].Immediate, lane), value));
+                        writes[written++] = new KeyValuePair<ulong, Value>(Key(destination.Kind, destination.Indices[0].Immediate, lane), value);
                     }
                 }
-                foreach (var write in writes) values[write.Item1] = write.Item2;
+                for (int index = 0; index < written; ++index)
+                {
+                    var write = writes[index];
+                    if (write.Value == Value.Unknown) values.Remove(write.Key);
+                    else values[write.Key] = write.Value;
+                }
+                if (flow == null || at == last) continue;
+                var successors = flow.Successors[at];
+                for (int i = 0; i < successors.Length; ++i)
+                {
+                    int next = successors[i];
+                    Require(next > at, "Capture branch has an unproved back edge.");
+                    if (next > last) continue;
+                    var incoming = paths[next];
+                    if (incoming == null && i == successors.Length - 1)
+                    {
+                        paths[next] = values;
+                        continue;
+                    }
+                    remainingWork -= incoming?.Count ?? (1 + values.Count);
+                    RequireLimit(remainingWork >= 0, "Capture eye proof exceeds its branch state work budget.");
+                    if (incoming == null)
+                    {
+                        paths[next] = new Dictionary<ulong, Value>(values);
+                        continue;
+                    }
+                    // A pending successor owns its dictionary. Buffer only the keys
+                    // lost at this join, since Mono cannot remove during enumeration.
+                    foreach (var pair in incoming)
+                        if (!values.TryGetValue(pair.Key, out var value) || pair.Value != value)
+                            (removed ??= new List<ulong>()).Add(pair.Key);
+                    if (removed == null) continue;
+                    foreach (ulong key in removed) incoming.Remove(key);
+                    removed.Clear();
+                }
             }
             Require(!pixel || samples != 0, "Capture depth has no actual depth-array sample.");
             return values;
+
+            ulong? SingleEntryEye(Instruction[] code)
+            {
+                var first = code[start];
+                if (first.Opcode != And || (first.Words[0] & 0x2000u) != 0 ||
+                    Read(first.Operands[1], 0) != Value.EyeInt || Read(first.Operands[2], 0) != Value.One) return null;
+                var saved = first.Operands[0];
+                if (saved.Kind != Temp || saved.Selection != 0 || saved.Components != 1 ||
+                    saved.Indices.Length != 1 || saved.Indices[0].Relative != null) return null;
+                uint register = saved.Indices[0].Immediate;
+                for (int i = start + 1; i < code.Length; ++i)
+                {
+                    int destinations = DxbcStructuredControlFlow.DestinationCount(code[i].Opcode);
+                    for (int j = 0; j < destinations; ++j)
+                    {
+                        var d = code[i].Operands[j];
+                        if (d.Kind == Temp && (d.Selection != 0 || d.Indices.Length != 1 || d.Indices[0].Relative != null ||
+                            d.Indices[0].Immediate == register && (d.Components & 1) != 0)) return null;
+                    }
+                }
+                return Key(Temp, register, 0);
+            }
         }
     }
 }

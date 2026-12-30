@@ -15,14 +15,20 @@ namespace ShaderConversion.Core
         /// native induction bodies and pure-relative eye-matrix proofs do not infer ranges through SWITCH.
         /// Switched programs require relocated relative stereo reads to use a direct eye-derived index before control starts.
         /// Relocated stereo reads, including unmasked plans, must stay in their original declared semantic bank and its target bank.
-        /// Relative indices require a straight-line MOV/ISHL proof for both original source eyes 0 and 1. No native eye values are inferred.
-        /// A proved lane survives a structured block only if no instruction in that entire block writes it.
+        /// Relative indices require a MOV/ISHL proof for both original source eyes 0 and 1. No native eye values are inferred.
+        /// An incoming lane can be read inside a branch before its first possible overwrite. A loop must
+        /// preserve it across every iteration. Acyclic paths can reestablish matching values at a join.
         /// Success proves structural edits only. The caller must implement reported runtime buffer/resource/pass requirements.</remarks>
         /// <param name="program">Complete original DXBC bytes, not retained or modified.</param>
         /// <param name="plan">Immutable binding plan proved against the original envelope and serialized program metadata.</param>
         /// <returns>A caller-owned program/report or an explicit rejection without partial output.</returns>
         public static StageConversionResult Convert(byte[] program, ProgramRetargetingPlan plan)
             => ConvertCore(program, plan, false);
+
+        // Only for a full-eye viewport. The caller validates the resulting
+        // vertex/pixel link against its mesh, instance or capture contract.
+        internal static StageConversionResult ConvertDoubleWide(byte[] program, ProgramRetargetingPlan plan)
+            => ConvertCore(program, plan, false, doubleWide: true);
 
         // Source-only graph qualification supplies a mandatory exact original draw/ID contract.
         internal static StageConversionResult ConvertWithOriginalVertexId(byte[] program, ProgramRetargetingPlan plan)
@@ -34,11 +40,11 @@ namespace ShaderConversion.Core
         internal static StageConversionResult ConvertWithNativeGlobals(byte[] program, ProgramRetargetingPlan plan,
             NativeGlobalLayout globals) => ConvertCore(program, plan, false, globals);
 
-        private static StageConversionResult ConvertCore(byte[] program, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null, bool typedOriginalVertexId = false)
+        private static StageConversionResult ConvertCore(byte[] program, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null, bool typedOriginalVertexId = false, bool doubleWide = false)
         {
             if (program == null) throw new ArgumentNullException(nameof(program));
             if (plan == null) throw new ArgumentNullException(nameof(plan));
-            try { return Rewrite((byte[])program.Clone(), plan, originalVertexId, globals, typedOriginalVertexId); }
+            try { return Rewrite((byte[])program.Clone(), plan, originalVertexId, globals, typedOriginalVertexId, doubleWide); }
             catch (UnsupportedProgramException exception) { return new StageConversionResult(null, null, new[] { exception.Message }, exception.Kind); }
         }
 
@@ -286,7 +292,7 @@ namespace ShaderConversion.Core
             internal bool CheckedStereoRows;
         }
 
-        private static Layout Validate(Shader shader, SignatureElement[] inputs, SignatureElement[] outputs, ProgramRetargetingPlan plan, bool originalVertexId = false, bool typedOriginalVertexId = false)
+        private static Layout Validate(Shader shader, SignatureElement[] inputs, SignatureElement[] outputs, ProgramRetargetingPlan plan, bool originalVertexId = false, bool typedOriginalVertexId = false, bool doubleWide = false)
         {
             DxbcProgramModel.RequireStage(shader.Version, plan.Stage);
             RequireValid(plan.Buffers.All(b => b != null) && plan.Textures.All(t => t != null)
@@ -397,7 +403,7 @@ namespace ShaderConversion.Core
             Require(firstExecutable != null && shader.Instructions.Last().Opcode == Ret, "A terminal return is required");
             ValidateIo(inputs, inputMasks, inputSystems, primitive, true, plan.Stage, plan.ObjectInstancing, plan.InstanceStage, plan.ProceduralParticle, originalVertexId);
             var particleCarrier = DxbcProceduralParticleProof.RequireCarrierWrite(shader, outputs, plan);
-            ValidateIo(outputs, outputMasks, outputSystems, false, false, plan.Stage, null, plan.InstanceStage, plan.ProceduralParticle, originalVertexId && inputs.Any(e => e.SystemValue == 6 && e.UsedMask != 0));
+            ValidateIo(outputs, outputMasks, outputSystems, false, false, plan.Stage, null, plan.InstanceStage, plan.ProceduralParticle, originalVertexId && inputs.Any(e => e.SystemValue == 6 && e.UsedMask != 0), doubleWide);
             var temporaryCount = temps ?? 0;
             indexableTemps.RequireBudget(temporaryCount);
             var control = DxbcStructuredControlFlow.Create(shader);
@@ -421,7 +427,13 @@ namespace ShaderConversion.Core
             foreach (var instruction in shader.Instructions.Where(i => !IsDeclaration(i.Opcode)))
             {
                 var opcode = instruction.Opcode;
-                if (opcode == DxbcStructuredParticleFormat.Rcp || opcode == DxbcStructuredParticleFormat.Ubfe || opcode == DxbcStructuredParticleFormat.LoadStructured)
+                if (doubleWide && opcode == DxbcStructuredParticleFormat.Rcp)
+                {
+                    var src = instruction.Operands[1];
+                    Require(plan.Stage == 0 && instruction.Operands[0].Kind == Temp && src.Kind == Temp &&
+                        (src.Modifier == 0 || src.Modifier == 2), "Unqualified reciprocal in packed color fragment");
+                }
+                else if (opcode == DxbcStructuredParticleFormat.Rcp || opcode == DxbcStructuredParticleFormat.Ubfe || opcode == DxbcStructuredParticleFormat.LoadStructured)
                 {
                     Require(plan.ProceduralParticle != null, "SM5 particle arithmetic/resources require the original procedural-particle contract");
                     if (opcode == DxbcStructuredParticleFormat.Rcp || opcode == DxbcStructuredParticleFormat.Ubfe)
@@ -595,7 +607,8 @@ namespace ShaderConversion.Core
             RequireValid(plan.Buffers.All(b => buffers.ContainsKey((uint)b.Register)) && plan.Textures.All(t => textures.ContainsKey((uint)t.Register))
                 && plan.Samplers.All(s => samplers.Contains((uint)s)), "Serialized metadata has undeclared resource slots");
             Require(plan.EyeLocations.All(e => buffers.TryGetValue((uint)e.Register, out var buffer) && e.Row < buffer.Item1), "Eye binding has an undeclared buffer row");
-            DxbcStereoIndexProof.RequireReadable(shader, control, plan, buffers, stereoReads);
+            DxbcStereoIndexProof.RequireReadable(shader, control, plan, buffers, stereoReads, doubleWide);
+            if (doubleWide) DxbcPackedCaptureProjection.Validate(shader, inputs, outputs, plan, control);
             var objectRead = DxbcObjectInstanceProof.RequireReadable(shader, plan, buffers, (i, p) => ReadMask(i, p, plan));
             var instanceProof = DxbcInstanceStageProof.RequireReadable(shader, inputs, outputs, plan, buffers, (i, p) => ReadMask(i, p, plan));
             var particleRead = DxbcProceduralParticleProof.RequireReadable(shader, plan, buffers, particleCarrier);
@@ -620,7 +633,7 @@ namespace ShaderConversion.Core
             return read;
         }
 
-        private static void ValidateIo(SignatureElement[] signature, Dictionary<uint, int> masks, Dictionary<uint, uint> systems, bool primitive, bool input, int stage, OriginalObjectInstancingPlan instancing, OriginalInstanceStagePlan instanceStage, OriginalProceduralParticleInstancingPlan particle, bool originalVertexId = false)
+        private static void ValidateIo(SignatureElement[] signature, Dictionary<uint, int> masks, Dictionary<uint, uint> systems, bool primitive, bool input, int stage, OriginalObjectInstancingPlan instancing, OriginalInstanceStagePlan instanceStage, OriginalProceduralParticleInstancingPlan particle, bool originalVertexId = false, bool doubleWide = false)
         {
             var vertexIds = signature.Where(e => e.SystemValue == 6 || e.Name.Equals("SV_VertexID", StringComparison.OrdinalIgnoreCase)).ToArray();
             if (originalVertexId && vertexIds.Any(e => e.UsedMask != 0 || masks.ContainsKey(e.Register)))
@@ -663,7 +676,7 @@ namespace ShaderConversion.Core
                     || carrier != null && group.Key == carrier.Register || input && stage == 1 && particle != null && group.Key == particle.InputRegister
                     || !input && stage == 1 && (particle?.TransfersUnusedInstanceId ?? false) && group.All(DxbcProceduralParticleProof.IsOrdinaryCarrier);
                 var vertexId = originalVertexId && input && stage == 1 && group.All(e => e.SystemValue == 6);
-                var sourceUIntOutput = originalVertexId && !input && stage == 1 && group.Count() == 1
+                var sourceUIntOutput = (originalVertexId || doubleWide) && !input && stage == 1 && group.Count() == 1
                     && group.All(e => e.SystemValue == 0 && e.ComponentType == 1 && e.Mask == 1);
                 if (face || instance || vertexId)
                     Require(group.Count() == 1, "Invalid front-face signature");
@@ -763,7 +776,7 @@ namespace ShaderConversion.Core
                 && shift.Kind == Immediate32 && shift.Literals.Length == 1 && shift.Literals[0] == 2;
         }
 
-        private static StageConversionResult Rewrite(byte[] data, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null, bool typedOriginalVertexId = false)
+        private static StageConversionResult Rewrite(byte[] data, ProgramRetargetingPlan plan, bool originalVertexId, NativeGlobalLayout globals = null, bool typedOriginalVertexId = false, bool doubleWide = false)
         {
             var sections = ParseContainer(data); var tags = new HashSet<string>(sections.Select(s => s.Tag), StringComparer.Ordinal);
             var codeSection = DxbcProgramModel.ShaderSection(sections);
@@ -776,7 +789,7 @@ namespace ShaderConversion.Core
             ValidateChecksum(data);
             var shader = BorrowDecodedShader(codeSection.Data); var inputs = DecodeSignature(byTag["ISGN"]); var outputs = DecodeSignature(byTag["OSGN"]);
             var writesDepth = DxbcDepthOutput.Validate(shader, inputs, outputs);
-            var layout = Validate(shader, inputs, outputs, plan, originalVertexId, typedOriginalVertexId);
+            var layout = Validate(shader, inputs, outputs, plan, originalVertexId, typedOriginalVertexId, doubleWide);
             IEnumerable<Operand> ExecutableOperands()
             {
                 foreach (var instruction in shader.Instructions)
@@ -863,7 +876,8 @@ namespace ShaderConversion.Core
                     Insert(logicalInitialize);
                 }
                 var words = instruction.Words;
-                if (globals != null && instruction.Opcode == DclCb && !globals.KeepDeclaration(instruction.Operands[0], ref words))
+                if (instruction.Opcode == DclCb && (doubleWide && instruction.Operands[0].Indices[0].Immediate == plan.EyeLocations[0].Register ||
+                    globals != null && !globals.KeepDeclaration(instruction.Operands[0], ref words)))
                 {
                     changed.Add(instruction.Offset);
                     continue;
@@ -935,7 +949,8 @@ namespace ShaderConversion.Core
                             }
                             if ((operand.Words[0] >> 25 & 7) == 2)
                             {
-                                Require(IsPreservedEyeIndexedMatrixRowZero(operand, mapping, instruction, shader, layout, plan),
+                                // The packed route already checked both reaching values against this exact bank.
+                                Require(doubleWide || IsPreservedEyeIndexedMatrixRowZero(operand, mapping, instruction, shader, layout, plan),
                                     "Pure-relative stereo row requires a preserved zero-base eye-indexed matrix bank");
                                 // SPI masks the eye to 0/1, so the proved shift reads
                                 // row 0/4 inside the unchanged eight-row bank. There

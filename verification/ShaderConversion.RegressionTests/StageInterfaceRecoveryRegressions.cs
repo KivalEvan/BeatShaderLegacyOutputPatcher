@@ -8,6 +8,59 @@ internal static class StageInterfaceRecoveryRegressions
 {
     internal static void Run(Action<string, Action> run)
     {
+        run("Stereo camera reads respect branch order and nested loop writes", CheckBranchEyeReads);
+        run("Only a complete double-wide screen transform becomes a full-view stereo projection", CheckDoubleWideProjection);
+        run("Native capture can sample a saved eye after a fragment early return", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), CaptureAfterBranch(), 0, 0);
+            Check(proof.Success, string.Join("; ", proof.Diagnostics));
+        });
+        run("A capture exit must write the fragment output", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), CaptureAfterBranch(omitColor: true), 0, 0);
+            Check(!proof.Success && proof.Diagnostics.Any(s => s.Contains("definite written output")), string.Join("; ", proof.Diagnostics));
+        });
+        run("Scalar face and eye inputs retain distinct registers across capture stages", () =>
+        {
+            var vertex = LayerVertex(0);
+            var pixel = CaptureAfterBranch(frontFace: true);
+            Check(!D3D11NativeCaptureArrayContract.Validate(vertex, pixel, 0, 0).Success, "Accepted the front-face slot as the eye.");
+            var align = typeof(D3D11MonoToSpiRetargeter).GetMethod("AlignCaptureFrontFace", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var aligned = (byte[])align.Invoke(null, [pixel, 1])!;
+            var proof = D3D11NativeCaptureArrayContract.Validate(vertex, aligned, 0, 0);
+            Check(proof.Success, string.Join("; ", proof.Diagnostics));
+            // The conditional still tests the face while the texture lookup uses the eye.
+            uint[] branch = Instruction(31, InputSelectOne(0, 2));
+            Check(aligned.AsSpan().IndexOf(System.Runtime.InteropServices.MemoryMarshal.AsBytes(branch.AsSpan())) >= 0,
+                "The branch lost its front-face input.");
+            Check(Catch(() => align.Invoke(null, [pixel, 0])) is TargetInvocationException,
+                "An unrelated register was available for exchange.");
+        });
+        run("A branch overwrite invalidates saved capture parity", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), CaptureAfterBranch(overwrite: true), 0, 0);
+            Check(!proof.Success && proof.Diagnostics.Any(s => s.Contains("linked physical-eye layer")), string.Join("; ", proof.Diagnostics));
+        });
+        run("A converted capture coordinate can reach a sample past an early return", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), HoistedCaptureCoordinate(false), 0, 0);
+            Check(proof.Success, string.Join("; ", proof.Diagnostics));
+        });
+        run("A late declaration cannot hide an overwrite on one incoming path", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), HoistedCaptureCoordinate(true), 0, 0);
+            Check(!proof.Success, "A declaration disconnected the clobbered eye coordinate from the sample.");
+        });
+        run("Writing saved parity after a loop sample invalidates the next iteration", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), CaptureAfterBranch(loop: true, overwrite: true), 0, 0);
+            Check(!proof.Success && proof.Diagnostics.Any(s => s.Contains("linked physical-eye layer")), string.Join("; ", proof.Diagnostics));
+        });
+        run("A loop can sample an immutable entry eye", () =>
+        {
+            var proof = D3D11NativeCaptureArrayContract.Validate(LayerVertex(0), CaptureAfterBranch(loop: true), 0, 0);
+            Check(proof.Success, string.Join("; ", proof.Diagnostics));
+        });
         run("Signature-only float output lanes may share a declared varying register", () =>
         {
             var source = FloatVertex(); var result = D3D11Original2021Source.Preserve(source, Mono(1));
@@ -370,6 +423,133 @@ internal static class StageInterfaceRecoveryRegressions
              Instruction(30, Destination(2, 0), counter, ImmediateScalar(step)), Instruction(22),
              Position(), Instruction(54, OutputDestination(1, 1), RegisterOperand(0, 2, 2, 0, 0)), Instruction(62)]));
     }
+    private static byte[] HoistedCaptureCoordinate(bool clobber)
+    {
+        var code = new List<uint[]>
+        {
+            ResourceDeclaration(8), SamplerDeclaration(),
+            InstructionWithSuffix(100 | 0x800, [4], RegisterOperand(1, 2, 0, 1, 1)),
+            OutputDeclaration(15), TemporaryDeclaration(1),
+            Instruction(54, Destination(15, 0), ImmediateVector(0, 0, 0, 0)),
+            Instruction(54, OutputDestination(15, 0), ImmediateVector(0, 0, 0, 0)),
+            Instruction(86, Destination(4, 0), InputSelectOne(0, 1)),
+            Instruction(31, InputSelectOne(0, 1))
+        };
+        if (clobber)
+        {
+            code.Add(Instruction(54, Destination(4, 0), ImmediateScalar(0)));
+            code.Add(Instruction(106)); // dcl_globalFlags inside the executable
+        }
+        else code.Add(Instruction(62));
+        code.Add(Instruction(21));
+        code.Add(Instruction(69, OutputDestination(15, 0), RegisterOperand(0, 2, 1, 0xe4, 0), ResourceOperand(0), SamplerOperand(0)));
+        code.Add(Instruction(62));
+        return BuildProgram(0, [new SignatureEntry("SV_RenderTargetArrayIndex", 0, 4, 1, 1, 1, 1)],
+            [new SignatureEntry("SV_Target", 0, 0, 3, 0, 15, 0)], code);
+    }
+
+    private static byte[] CaptureAfterBranch(bool loop = false, bool overwrite = false, bool omitColor = false, bool frontFace = false)
+    {
+        uint eye = frontFace ? 2u : 1u;
+        var layer = InputSelectOne(0, eye);
+        var inputs = new List<SignatureEntry> { new("SV_RenderTargetArrayIndex", 0, 4, 1, eye, 1, 1) };
+        var changeEye = Instruction(54, Destination(1, 0), ImmediateScalar(0));
+        var code = new List<uint[]>
+        {
+            ResourceDeclaration(8), SamplerDeclaration(),
+            InstructionWithSuffix(100 | 0x800, [4], RegisterOperand(1, 2, 0, 1, eye)),
+            OutputDeclaration(15), TemporaryDeclaration(2),
+            Instruction(1, Destination(1, 0), layer, ImmediateScalar(1)),
+            Instruction(54, Destination(15, 1), ImmediateVector(0, 0, 0, 0))
+        };
+        if (!omitColor) code.Add(Instruction(54, OutputDestination(15, 0), ImmediateVector(0, 0, 0, 0)));
+        if (frontFace)
+        {
+            inputs.Insert(0, new("SV_IsFrontFace", 0, 9, 1, 1, 1, 1));
+            code.Insert(2, InstructionWithSuffix(99 | 0x800, [9], RegisterOperand(1, 2, 0, 1, 1)));
+        }
+        if (loop) code.Add(Instruction(48));
+        code.Add(Instruction(31, InputSelectOne(0, 1)));
+        code.Add(loop ? Instruction(2) : overwrite ? changeEye : Instruction(62));
+        code.Add(Instruction(21));
+        code.Add(Instruction(86, Destination(4, 1), RegisterOperand(0, 2, 2, 0, 0)));
+        code.Add(Instruction(69, OutputDestination(15, 0), RegisterOperand(0, 2, 1, 0xe4, 1), ResourceOperand(0), SamplerOperand(0)));
+        if (loop)
+        {
+            if (overwrite) code.Add(changeEye);
+            code.Add(Instruction(22));
+        }
+        code.Add(Instruction(62));
+        return BuildProgram(0, inputs,
+            [new SignatureEntry("SV_Target", 0, 0, 3, 0, 15, 0)], code);
+    }
+
+    private static void CheckDoubleWideProjection()
+    {
+        // The same input W reaches clip position and both lanes of the UV offset.
+        // Only the packed screen transform is an identity on a full-eye target.
+        var convert = typeof(D3D11ProgramRetargeter).GetMethod("ConvertDoubleWide", All)!;
+        var plan = new ProgramRetargetingPlan(1, [new ConstantBufferSlot(0, 68), new ConstantBufferSlot(1, 1, [1])],
+            [], [], [new BufferScalarLocation(1, 0, 0)], 0, [new StereoRowMapping(66, 2, 0, true)], forwardEye: true);
+        uint[] Viewport(int swizzle) => [0x00208006u | (uint)swizzle << 4 | 3u << 25, 0, 66, .. RegisterOperand(0, 2, 2, 3, 0)];
+        StageConversionResult Project(int component = 3, int offset = 0xee, params uint[][] beforeScale)
+        {
+            var vertex = BuildProgram(1, [new SignatureEntry("POSITION", 0, 0, 3, 0, 15, 15)],
+                [new SignatureEntry("SV_POSITION", 0, 1, 3, 0, 15, 0), new SignatureEntry("TEXCOORD", 0, 0, 3, 1, 3, 12)],
+                [Instruction(89 | 0x800, RegisterOperand(8, 2, 1, 0xe4, 0, 68)),
+                 Instruction(89, RegisterOperand(8, 2, 1, 0xe4, 1, 1)), InputDeclaration(15),
+                 InstructionWithSuffix(103, [1], OutputDestination(15, 0)), OutputDeclaration(3, 1), TemporaryDeclaration(2),
+                 Instruction(54, Destination(8, 0), RegisterOperand(8, 2, 2, 0, 1, 0)),
+                 Instruction(54, OutputDestination(15, 0), InputSwizzle(0)),
+                 Instruction(54, Destination(3, 0), InputSwizzle(0)),
+                 Instruction(56, Destination(3, 1), InputSelectOne(component, 0), Viewport(offset)), .. beforeScale,
+                 Instruction(50, OutputDestination(3, 1), RegisterOperand(0, 2, 1, 0xe4, 0), Viewport(0xe4),
+                     RegisterOperand(0, 2, 1, 0xe4, 1)), Instruction(62)]);
+            return (StageConversionResult)Invoke(convert, null, vertex, plan)!;
+        }
+        var result = Project();
+        Check(result.Success && result.Report.EyeOutputRegister >= 0, Describe(result));
+        Check(!Project(component: 2).Success, "Accepted Z in place of clip W.");
+        Check(!Project(offset: 0xeb).Success, "Accepted exchanged viewport offsets.");
+        Check(!Project(3, 0xee, Instruction(54, Destination(1, 1), ImmediateScalar(0))).Success,
+            "Accepted an overwritten offset component.");
+        Check(!Project(3, 0xee, Instruction(54, Destination(1, 0), RegisterOperand(0, 2, 2, 3, 0))).Success,
+            "Accepted a packed-eye clamp outside the screen transform.");
+    }
+
+    private static void CheckBranchEyeReads()
+    {
+        var plan = new ProgramRetargetingPlan(0, [new ConstantBufferSlot(0, 66), new ConstantBufferSlot(1, 2)],
+            [], [], [new BufferScalarLocation(1, 0, 0)], 0, [new StereoRowMapping(64, 2, 64)]);
+        var eye = RegisterOperand(8, 2, 2, 0, 1, 0);
+        var condition = RegisterOperand(8, 2, 2, 0, 1, 1);
+        uint[] camera = [0x0020800au | 3u << 25, 0, 64, .. RegisterOperand(0, 2, 2, 3, 0)];
+        var read = Instruction(54, OutputDestination(1, 0), camera);
+        var write = Instruction(54, Destination(8, 0), ImmediateScalar(2));
+        var loop = Instruction(48);
+        var stop = Instruction(3, RegisterOperand(0, 2, 2, 0, 0));
+        var start = Instruction(54, Destination(1, 0), ImmediateScalar(1));
+        var next = Instruction(54, Destination(1, 0), ImmediateScalar(0));
+        var end = Instruction(22);
+        var join = Instruction(21);
+        void Verify(bool valid, params uint[][] tail)
+        {
+            var pixel = BuildProgram(0, [], [new SignatureEntry("SV_Target", 0, 0, 3, 0, 1, 14)],
+                [InstructionWithSuffix(89 | 0x800, [], RegisterOperand(8, 2, 1, 0xe4, 0, 66)),
+                 Instruction(89, RegisterOperand(8, 2, 1, 0xe4, 1, 2)), OutputDeclaration(1), TemporaryDeclaration(1),
+                 Instruction(54, Destination(8, 0), eye), start,
+                 Instruction(54, OutputDestination(1, 0), ImmediateScalar(0)),
+                 loop, stop, next, end, Instruction(31, condition), .. tail, Instruction(62)]);
+            var result = D3D11ProgramRetargeter.Convert(pixel, plan);
+            Check(valid ? result.Success && result.Report.EyeInputRegister >= 0 :
+                !result.Success && result.Diagnostics.Any(s => s.Contains("proved straight-line eye index")), Describe(result));
+        }
+        Verify(true, read, write, join);
+        Verify(false, write, read, join);
+        Verify(false, write, join, read);
+        Verify(false, start, loop, read, write, stop, next, end, join);
+    }
+
     private static byte[] LayerVertex(int layerLane, bool constantLayer = false, bool constantCarrier = false, bool phantomCarrier = false)
     {
         int mask = 1 << layerLane, carrierMask = layerLane == 0 ? 2 : 1;

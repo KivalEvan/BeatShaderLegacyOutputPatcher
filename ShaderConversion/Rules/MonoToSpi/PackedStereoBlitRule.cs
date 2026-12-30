@@ -27,10 +27,11 @@ namespace ShaderConversion
 
         internal static StereoBlitStatus Prepare(AssetTypeValueField shader, AssetTypeValueField pass, string version,
             StereoBlit draw, Unity2021ShaderInspection info, bool bigEndian, ISet<string> approvedPackedHistories,
-            out AssetTypeValueField changed, out PackedStereoBlitArrays aliases)
+            bool allowDepthNormals, out AssetTypeValueField changed, out PackedStereoBlitArrays aliases, out bool readsDepthNormals)
         {
             changed = null;
             aliases = default;
+            readsDepthNormals = false;
             if (Number(pass, "m_Type") != 0 || Number(pass, "m_ProgramMask") != 6) return StereoBlitStatus.Unsupported;
             var names = ReadNames(pass);
             var selected = new HashSet<AssetTypeValueField>(new[] { "progVertex", "progFragment" }.SelectMany(stage =>
@@ -42,7 +43,11 @@ namespace ShaderConversion
             {
                 if (vertex.Length == 0 || pixels.Length == 0) return StereoBlitStatus.Unsupported;
                 foreach (var stage in stereo) info.Programs[stage.ProgramIndex].RequireMetadataModel();
-                if (pixels.All(v => HasArray(v, draw.Source, info, names))) return StereoBlitStatus.PreservedStereoSelectors;
+                if (pixels.All(v => HasArray(v, draw.Source, info, names)))
+                {
+                    readsDepthNormals = allowDepthNormals && ReadsDepthNormals(shader, pass, draw, info, names, vertex, pixels);
+                    return StereoBlitStatus.PreservedStereoSelectors;
+                }
                 if (!draw.BindPackedArrayAliases || vertex.Length != 1 || pixels.Length != 1
                     || !pixels.All(v => HasArray(v, StereoSource, info, names))) return StereoBlitStatus.Unsupported;
                 // A familiar alias name is not proof that a prior writer generated this shader.

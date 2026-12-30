@@ -9,7 +9,6 @@ namespace ShaderConversion.Core
     // The caller has validated declarations, operands and structured control flow.
     internal static class DxbcStereoIndexProof
     {
-        private const int MaximumAcyclicStateWork = 262144;
         private readonly struct EyeValues
         {
             internal readonly uint Zero, One;
@@ -17,7 +16,7 @@ namespace ShaderConversion.Core
         }
 
         internal static void RequireReadable(Shader shader, DxbcStructuredControlFlow control, ProgramRetargetingPlan plan,
-            Dictionary<uint, Tuple<uint, bool>> declarations, List<Tuple<Instruction, Operand, int>> reads)
+            Dictionary<uint, Tuple<uint, bool>> declarations, List<Tuple<Instruction, Operand, int>> reads, bool doubleWide = false)
         {
             if (reads.Count == 0) return;
             Require(plan.StereoInstancing, "A MONO plan cannot request stereo operand edits");
@@ -58,6 +57,13 @@ namespace ShaderConversion.Core
                             index = Read(relative, 0, plan, reaching[instructionIndex]);
                     }
                     Require(index.HasValue, legacyFailure ?? "Relative stereo read requires a proved straight-line eye index");
+                    if (doubleWide && (operand.Words[0] >> 25 & 7) == 2)
+                        Require(row == 0 && mapping.SourceRow == 0 && mapping.TargetRow == 0 && !mapping.IdentityScaleOffset &&
+                            mapping.RowCount == 8 && index.Value.Zero == 0 && index.Value.One == 4,
+                            "Packed relative matrix must start at the current eye");
+                    if (doubleWide && mapping.IdentityScaleOffset)
+                        Require(row == mapping.SourceRow && index.Value.Zero == 0 && index.Value.One == 1,
+                            "Packed viewport must use the current physical eye");
                     var buffer = plan.Buffers.Single(b => b.Register == operand.Indices[0].Immediate);
                     CheckRow(row, index.Value.Zero, mapping, declarations[(uint)buffer.Register].Item1, buffer.ReadableMasks, read.Item3, legacyFailure);
                     CheckRow(row, index.Value.One, mapping, declarations[(uint)buffer.Register].Item1, buffer.ReadableMasks, read.Item3, legacyFailure);
@@ -66,26 +72,21 @@ namespace ShaderConversion.Core
                 var opcode = instruction.Opcode;
                 if (opcode == 31 || opcode == 48 || opcode == Switch)
                 {
-                    // Keep only invariants across every branch and loop iteration.
-                    // Outermost blocks are disjoint, so these scans are linear overall.
-                    if (controlDepth == 0)
+                    // Only loops can revisit an earlier read. Invalidate all lanes
+                    // written by the body before its first read, including nested loops.
+                    // Retain the stricter whole-block rule for shaders with SWITCH.
+                    if (hasSwitch ? controlDepth == 0 : opcode == 48 && control.EnclosingLoops[instructionIndex] < 0)
                         for (var nested = instructionIndex + 1; nested < control.Ends[instructionIndex]; nested++)
-                        {
-                            var body = shader.Instructions[nested];
-                            foreach (var destination in body.Operands.Take(DxbcStructuredControlFlow.DestinationCount(body.Opcode)))
-                                if (IsRegister(destination, Temp))
-                                    for (var lane = 0; lane < 4; lane++)
-                                        if ((destination.Components & (1 << lane)) != 0)
-                                            values.Remove(destination.Indices[0].Immediate * 4UL + (uint)lane);
-                        }
+                            ApplyWrites(shader.Instructions[nested], values, null);
                     controlDepth++;
                 }
                 else if (opcode == 21 || opcode == 22 || opcode == EndSwitch) controlDepth--;
                 else if (opcode == Ret && controlDepth == 0) values.Clear();
-                // Never learn branch-local or iteration-local definitions. A fresh
-                // straight-line definition after the join can establish a new value.
-                if (controlDepth != 0) continue;
-                UpdateValues(instruction, plan, values, produced);
+                // An IF may reuse an incoming lane up to its first possible write.
+                // Forget writes from either arm without learning local definitions.
+                if (controlDepth == 0) UpdateValues(instruction, plan, values, produced);
+                else if (!hasSwitch && control.EnclosingLoops[instructionIndex] < 0)
+                    ApplyWrites(instruction, values, null);
             }
         }
 
@@ -114,7 +115,12 @@ namespace ShaderConversion.Core
                         }
                     }
             }
-            var destinations = DxbcStructuredControlFlow.DestinationCount(opcode);
+            ApplyWrites(instruction, values, produced);
+        }
+
+        private static void ApplyWrites(Instruction instruction, Dictionary<ulong, EyeValues> values, EyeValues?[] produced)
+        {
+            var destinations = DxbcStructuredControlFlow.DestinationCount(instruction.Opcode);
             for (var destinationIndex = 0; destinationIndex < destinations; destinationIndex++)
             {
                 var destination = instruction.Operands[destinationIndex];
@@ -123,7 +129,7 @@ namespace ShaderConversion.Core
                     if ((destination.Components & (1 << lane)) != 0)
                     {
                         var key = destination.Indices[0].Immediate * 4UL + (uint)lane;
-                        if (destinationIndex == 0 && produced[lane].HasValue) values[key] = produced[lane].Value;
+                        if (destinationIndex == 0 && produced != null && produced[lane].HasValue) values[key] = produced[lane].Value;
                         else values.Remove(key);
                     }
             }
@@ -182,7 +188,7 @@ namespace ShaderConversion.Core
             void Charge(int amount)
             {
                 work += amount;
-                RequireLimit(work <= MaximumAcyclicStateWork,
+                RequireLimit(work <= DxbcStructuredControlFlow.MaximumAcyclicStateWork,
                     "Acyclic stereo eye proof exceeds its bounded state/fact work budget");
             }
         }

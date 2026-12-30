@@ -21,6 +21,8 @@ internal static class PortableAssemblyRegressions
         var hostReference = assembly.GetReferencedAssemblies().Select(reference => reference.Name!)
             .FirstOrDefault(reference => reference.StartsWith("Unity", StringComparison.Ordinal)
                 || reference == "ShaderConversion.Unity"
+                || reference == "ShaderConversion.URP"
+                || reference == "Vivify"
                 || reference == "BeatShaderRuntime"
                 || reference == "AssetBundlePreview");
         TestSupport.Check(hostReference == null, $"{name} references host assembly {hostReference}.");

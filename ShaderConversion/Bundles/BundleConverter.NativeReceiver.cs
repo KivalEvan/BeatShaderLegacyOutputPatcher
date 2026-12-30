@@ -43,6 +43,18 @@ namespace ShaderConversion
             {
                 try
                 {
+                    if (candidate.PackedStereo)
+                    {
+                        var packed = ReadStage(candidate, layout, candidate.Pass, PackedKeywords(keys), name, "progFragment", 18);
+                        var source = OriginalSpiSourceLayout.Read(packed.Record, name, 0, true);
+                        foreach (var t in source.Textures)
+                        {
+                            if (t.BindingName != "_ShadowMapTexture" || t.UnityDimension != 2 || t.SamplerRegister < 0) continue;
+                            return D3D11TextureSamplerBindings.ReadPixelTextureSamplers(packed.Program.Dxbc, source.Plan.Textures,
+                                source.Plan.Samplers, t.Register).Contains(t.SamplerRegister);
+                        }
+                        return false;
+                    }
                     var pair = new ForwardStagePair(candidate, layout, keys, name, false, 0, null);
                     var ps = pair.Ps;
                     foreach (var slot in ps.Textures)

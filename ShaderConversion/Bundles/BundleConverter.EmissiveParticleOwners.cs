@@ -214,45 +214,69 @@ namespace ShaderConversion
             internal static AssetTypeValueField ExtendShaderPreload(AssetTypeValueField original, long source,
                 long derived, HashSet<long> materials)
             {
+                var links = new Dictionary<long, (long, long)>(materials.Count);
+                foreach (long id in materials) links.Add(id, (source, derived));
+                return ExtendShaderPreload(original, links);
+            }
+
+            // Include each derived shader in every preload range that owns one of its
+            // materials. Overlapping ranges share insertions at the same original row.
+            internal static AssetTypeValueField ExtendShaderPreload(AssetTypeValueField original,
+                Dictionary<long, (long Source, long Derived)> materials)
+            {
+                var table = Items(original, "m_PreloadTable");
+                var entries = Items(original, "m_Container");
+                var inserts = new Dictionary<int, long>();
+                var seen = new HashSet<long>();
+                var required = new Dictionary<long, long>();
+                for (int i = 0; i <= entries.Count; ++i)
+                {
+                    var entry = i == entries.Count ? Field(original, "m_MainAsset") : Field(entries[i], "second");
+                    long start = Number(entry, "preloadIndex"), size = Number(entry, "preloadSize");
+                    if (start < 0 || size < 0 || start > table.Count || size > table.Count - start) return null;
+                    int end = (int)(start + size);
+                    for (int row = (int)start; row < end; ++row)
+                    {
+                        if (Number(table[row], "m_FileID") != 0) continue;
+                        long id = Number(table[row], "m_PathID");
+                        if (!materials.TryGetValue(id, out var link)) continue;
+                        seen.Add(id);
+                        required[link.Source] = link.Derived;
+                    }
+                    for (int row = (int)start; required.Count != 0 && row < end; ++row)
+                    {
+                        if (Number(table[row], "m_FileID") != 0) continue;
+                        long id = Number(table[row], "m_PathID");
+                        if (!required.TryGetValue(id, out long derived)) continue;
+                        inserts[row] = derived;
+                        required.Remove(id);
+                    }
+                    if (required.Count != 0) return null;
+                }
+                if (seen.Count != materials.Count) return null;
+
                 var result = original.Clone();
                 var data = Array(Field(result, "m_PreloadTable"));
-                var table = data.Children;
-                var entries = Items(result, "m_Container").Select(p => Field(p, "second")).Append(Field(result, "m_MainAsset")).ToArray();
-                var inserts = new SortedSet<int>();
-                var seen = new HashSet<long>();
-                foreach (var entry in entries)
-                {
-                    int start = checked((int)Number(entry, "preloadIndex")), size = checked((int)Number(entry, "preloadSize"));
-                    if (start < 0 || size < 0 || start > table.Count || size > table.Count - start) return null;
-                    var roots = table.Skip(start).Take(size).Where(p => Number(p, "m_FileID") == 0)
-                        .Select(p => Number(p, "m_PathID")).Where(materials.Contains).ToArray();
-                    if (roots.Length == 0) continue;
-                    bool found = false;
-                    for (int row = start; row < start + size; ++row)
-                        if (Number(table[row], "m_FileID") == 0 && Number(table[row], "m_PathID") == source)
-                        {
-                            inserts.Add(row);
-                            seen.UnionWith(roots);
-                            found = true;
-                            break;
-                        }
-                    if (!found) return null;
-                }
-                if (!seen.SetEquals(materials)) return null;
-                foreach (var entry in entries)
-                {
-                    int start = (int)Number(entry, "preloadIndex"), size = (int)Number(entry, "preloadSize");
-                    SetNumber(Field(entry, "preloadIndex"), start + inserts.Count(row => row < start));
-                    SetNumber(Field(entry, "preloadSize"), size + inserts.Count(row => row >= start && row < start + size));
-                }
                 var rewritten = new List<AssetTypeValueField>(table.Count + inserts.Count);
+                var offsets = new int[table.Count + 1];
                 for (int row = 0; row < table.Count; ++row)
                 {
-                    rewritten.Add(table[row]);
-                    if (!inserts.Contains(row)) continue;
-                    var added = table[row].Clone();
-                    SetNumber(Field(added, "m_PathID"), derived);
-                    rewritten.Add(added);
+                    rewritten.Add(data.Children[row]);
+                    if (inserts.TryGetValue(row, out long derived))
+                    {
+                        var added = table[row].Clone();
+                        SetNumber(Field(added, "m_PathID"), derived);
+                        rewritten.Add(added);
+                    }
+                    offsets[row + 1] = rewritten.Count - row - 1;
+                }
+                var containers = Items(result, "m_Container");
+                for (int i = 0; i <= containers.Count; ++i)
+                {
+                    var entry = i == containers.Count ? Field(result, "m_MainAsset") : Field(containers[i], "second");
+                    int start = (int)Number(entry, "preloadIndex"), size = (int)Number(entry, "preloadSize");
+                    SetNumber(Field(entry, "preloadIndex"), start + offsets[start]);
+                    SetNumber(Field(entry, "preloadSize"), size + offsets[start + size] - offsets[start]);
                 }
                 ReplaceArray(data, rewritten);
                 return result;

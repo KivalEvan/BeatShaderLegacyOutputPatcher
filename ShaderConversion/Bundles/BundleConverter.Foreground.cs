@@ -12,38 +12,62 @@ namespace ShaderConversion
         private sealed partial class SceneColorPlan
         {
             internal IReadOnlyCollection<string> ForegroundPrefabs;
-            private Dictionary<long, AssetTypeValueField> foreground;
-            private HashSet<long> foregroundRenderers, ownedForeground;
+            internal IReadOnlyCollection<string> AdditionalForeground;
+            internal bool HasForeground => ForegroundPrefabs?.Count > 0 || AdditionalForeground?.Count > 0;
+
+            private sealed class ForegroundGroup
+            {
+                internal readonly Dictionary<long, AssetTypeValueField> Materials = new();
+                internal readonly HashSet<long> Renderers = new();
+                internal readonly HashSet<long> Owned = new();
+                internal readonly HashSet<long> Other = new();
+
+                internal bool RetainPrivate(bool requireAll)
+                {
+                    foreach (long id in Other)
+                        if (Materials.Remove(id) && requireAll) return false;
+                    Other.Clear();
+                    return Materials.Count != 0 && Renderers.Count != 0;
+                }
+            }
+
+            private ForegroundGroup legacyForeground, opaqueForeground;
             private int firstTransparentOwner = 5001;
 
-            // The caller knows which prefabs stay in front of the scene. Prove the
-            // selected materials are private using both preloads and actual PPtrs.
+            // The fallback still requires every original foreground material to be private.
+            // The opaque draw list can isolate individual slots. Inspect both in one preload walk.
             internal void FindForeground(MemberSnapshot member, AssetTypeValueField archive,
                 Dictionary<string, long> addresses, CancellationToken token)
             {
                 var roots = new HashSet<long>();
-                foreach (string address in ForegroundPrefabs)
-                {
-                    if (string.IsNullOrEmpty(address) || !addresses.TryGetValue(address, out long id) ||
-                        !member.Objects.TryGetValue(id, out var obj) || obj.Type != (int)AssetClassID.GameObject) return;
-                    roots.Add(id);
-                }
+                if (!Resolve(ForegroundPrefabs, roots)) return;
+                var selected = new HashSet<long>();
+                var legacy = roots.Count != 0 ? new ForegroundGroup() : null;
+                HashSet<long> extra = null;
+                ForegroundGroup ordered = null;
+                if (AdditionalForeground != null && Prefix == null && Resolve(AdditionalForeground, extra = new HashSet<long>()))
+                    ordered = new ForegroundGroup();
+                if (legacy == null && ordered == null) return;
+
                 var preload = Items(archive, "m_PreloadTable");
-                var candidates = new Dictionary<long, AssetTypeValueField>();
-                var renderers = new HashSet<long>();
-                var other = new HashSet<long>();
-                var selectedRoots = new HashSet<long>();
                 foreach (var pair in Items(archive, "m_Container"))
                 {
                     token.ThrowIfCancellationRequested();
                     var entry = Field(pair, "second");
                     var root = Field(entry, "asset");
                     long rootId = Number(root, "m_FileID") == 0 ? Number(root, "m_PathID") : 0;
-                    bool selected = roots.Contains(rootId);
-                    if (selected && !selectedRoots.Add(rootId)) return;
-                    // A separately addressable material can be animated independently.
+                    bool original = roots.Contains(rootId);
+                    bool additional = ordered != null && extra.Contains(rootId);
+                    if ((original || additional) && !selected.Add(rootId))
+                    {
+                        if (original) return;
+                        ordered = null;
+                    }
                     if (member.Objects.TryGetValue(rootId, out var asset) && asset.Type == (int)AssetClassID.Material)
-                        other.Add(rootId);
+                    {
+                        legacy?.Other.Add(rootId);
+                        ordered?.Other.Add(rootId);
+                    }
                     long start = Number(entry, "preloadIndex"), length = Number(entry, "preloadSize");
                     if (start < 0 || length < 0 || start > preload.Count - length) return;
                     for (int i = (int)start; i < start + length; ++i)
@@ -54,57 +78,87 @@ namespace ShaderConversion
                         if (!member.Objects.TryGetValue(id, out var obj)) continue;
                         if (obj.Type == (int)AssetClassID.Material)
                         {
-                            if (selected) candidates[id] = null;
-                            else other.Add(id);
+                            if (original) legacy.Materials[id] = null;
+                            else legacy?.Other.Add(id);
+                            if (ordered == null) continue;
+                            if (original || additional) ordered.Materials[id] = null;
+                            else ordered.Other.Add(id);
                         }
-                        else if (selected && obj.Type == (int)AssetClassID.MeshRenderer) renderers.Add(id);
+                        else if (obj.Type == (int)AssetClassID.MeshRenderer)
+                        {
+                            if (original) legacy.Renderers.Add(id);
+                            if (original || additional) ordered?.Renderers.Add(id);
+                        }
                     }
                 }
-                if (candidates.Count == 0 || renderers.Count == 0) return;
-                foreach (long id in candidates.Keys)
-                    if (other.Contains(id)) return;
-                foreground = candidates;
-                foregroundRenderers = renderers;
-                ownedForeground = new HashSet<long>();
+                if (legacy?.RetainPrivate(true) == true) legacyForeground = legacy;
+                if (ordered?.RetainPrivate(false) == true) opaqueForeground = ordered;
+
+                bool Resolve(IReadOnlyCollection<string> names, HashSet<long> ids)
+                {
+                    if (names == null) return true;
+                    foreach (string name in names)
+                    {
+                        if (string.IsNullOrEmpty(name) || !addresses.TryGetValue(name, out long id) ||
+                            !member.Objects.TryGetValue(id, out var obj) || obj.Type != (int)AssetClassID.GameObject) return false;
+                        ids.Add(id);
+                    }
+                    return true;
+                }
             }
 
-            internal bool IsForegroundMaterial(long id) => foreground != null && foreground.ContainsKey(id);
+            internal bool IsForegroundMaterial(long id) =>
+                legacyForeground?.Materials.ContainsKey(id) == true || opaqueForeground?.Materials.ContainsKey(id) == true;
 
             internal void RecordForegroundMaterial(long id, AssetTypeValueField material)
             {
-                if (foreground == null) return;
+                if (legacyForeground == null && opaqueForeground?.Materials.ContainsKey(id) != true) return;
                 var pointer = Field(material, "m_Shader");
                 long shader = Number(pointer, "m_PathID");
                 long custom = Number(material, "m_CustomRenderQueue");
                 int queue = RenderQueue(custom, null);
                 if (custom == -1 && Number(pointer, "m_FileID") == 0 && shader != 0)
-                {
-                    // A shader tag can occupy the proposed queue even when the
-                    // material has no override. Do not overwrite an unknown order.
                     queue = layers != null && layers.TryGetValue(shader, out var layer) ? layer.Queue : -1;
-                }
-                if (queue < 0) { foreground = null; return; }
+                if (queue < 0) legacyForeground = null;
                 if (queue >= FirstTransparent) firstTransparentOwner = Math.Min(queue, firstTransparentOwner);
-                if (!foreground.ContainsKey(id)) return;
-                if (queue >= FirstTransparent) foreground.Remove(id);
-                else foreground[id] = material;
+                Record(legacyForeground, id, material, queue);
+                Record(opaqueForeground, id, material, queue);
+
+                static void Record(ForegroundGroup group, long key, AssetTypeValueField mat, int q)
+                {
+                    if (group?.Materials.ContainsKey(key) != true) return;
+                    if (q < 0 || q >= FirstTransparent) group.Materials.Remove(key);
+                    else group.Materials[key] = mat;
+                }
             }
+
+            private static bool SingleSlot(AssetTypeValueField renderer, string pointer, string path) =>
+                renderer != null && pointer == "Material" && path == "/m_Materials/Array/0" &&
+                Items(renderer, "m_Materials").Count == 1 && Number(renderer, "m_SortingLayerID") == 0 &&
+                Number(renderer, "m_SortingOrder") == 0 &&
+                (renderer["m_RendererPriority"].IsDummy || Number(renderer, "m_RendererPriority") == 0) &&
+                Number(Field(renderer, "m_StaticBatchInfo"), "subMeshCount") == 0;
 
             internal void ObserveForegroundOwner(AssetClassID type, long material, string pointer, string path, long id,
                 AssetTypeValueField renderer)
             {
-                if (type != AssetClassID.MeshRenderer || !foregroundRenderers.Contains(id) ||
-                    pointer != "Material" || path != "/m_Materials/Array/0" || Items(renderer, "m_Materials").Count != 1 ||
-                    Number(renderer, "m_SortingLayerID") != 0 || Number(renderer, "m_SortingOrder") != 0 ||
-                    !renderer["m_RendererPriority"].IsDummy && Number(renderer, "m_RendererPriority") != 0 ||
-                    Number(Field(renderer, "m_StaticBatchInfo"), "subMeshCount") != 0)
-                    foreground = null;
-                else ownedForeground.Add(material);
+                bool single = type == AssetClassID.MeshRenderer && SingleSlot(renderer, pointer, path);
+                if (legacyForeground?.Materials.ContainsKey(material) == true)
+                {
+                    if (single && legacyForeground.Renderers.Contains(id)) legacyForeground.Owned.Add(material);
+                    else legacyForeground = null;
+                }
+                if (opaqueForeground?.Materials.ContainsKey(material) == true)
+                {
+                    if (single && opaqueForeground.Renderers.Contains(id)) opaqueForeground.Owned.Add(material);
+                    else opaqueForeground.Materials.Remove(material);
+                }
             }
 
             private void TryAppendForeground(AssetsManager manager, AssetsFileInstance assets, CancellationToken token)
             {
-                if (ownedForeground.Count != foreground.Count || foreground.Count == 0) return;
+                var foreground = legacyForeground.Materials;
+                if (legacyForeground.Owned.Count != foreground.Count || foreground.Count == 0) return;
                 int last = 0;
                 foreach (int queue in earlyReaders.Keys) last = queue;
                 var extra = new SortedDictionary<int, List<(long, AssetTypeValueField)>>();

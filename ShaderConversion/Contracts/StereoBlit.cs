@@ -59,8 +59,47 @@ namespace ShaderConversion
         public bool BindPackedArrayAliases { get; }
         /// <summary>Opt this draw into a separate caster depth input. Also offer FullscreenOpaqueDepth.</summary>
         public bool UseOpaqueDepth { get; }
+        /// <summary>The host can bind packed stereo depth normals for this material and pass.</summary>
+        public bool UseDepthNormals { get; }
+        /// <summary>This request already has an explicit, independently owned set of color inputs.</summary>
+        public bool HasAdditionalColors => AdditionalColors != null;
         /// <summary>Optional exact shader binding with an independently owned ordered XR history producer.</summary>
         public string PackedHistory { get; }
+        /// <summary>Request detection of a fixed, destination-dependent blend for this sole camera draw.</summary>
+        public StereoBlit WithCameraBlend() => new StereoBlit(this);
+
+        private StereoBlit(StereoBlit draw)
+        {
+            this = draw;
+            CheckCameraBlend = true;
+        }
+
+        internal bool CheckCameraBlend { get; }
+        // A private sorted copy lets repeated submissions agree independently of input order.
+        internal string[] AdditionalColors { get; }
+
+        /// <summary>Declare additional, independently produced full-view color arrays for a legacy fullscreen draw.</summary>
+        /// <remarks>Supply the exact global texture names. Every selected variant must sample all of them.
+        /// For every invocation the caller must prove a unique producer, matching eye order, orientation,
+        /// size, sampler, lifetime and draw order, with no competing writers or material overrides.
+        /// Only supported for typed two-dimensional color reads. Use the ordinary constructor for packed
+        /// histories, depth inputs, and single-source draws.</remarks>
+        public static StereoBlit WithAdditionalColors(string material, int pass, string source, params string[] bindings)
+        {
+            if (bindings == null) throw new ArgumentNullException(nameof(bindings));
+            if (bindings.Length == 0 || bindings.Length >= 128) throw new ArgumentOutOfRangeException(nameof(bindings));
+            var names = (string[])bindings.Clone();
+            Array.Sort(names, StringComparer.Ordinal);
+            for (int i = 0; i < names.Length; i++)
+                if (string.IsNullOrEmpty(names[i]) || names[i].IndexOf('\0') >= 0 || names[i] == source ||
+                    i != 0 && names[i] == names[i - 1])
+                    throw new ArgumentException("Additional color bindings must be distinct and nonempty", nameof(bindings));
+            return new StereoBlit(material, pass, source, names);
+        }
+
+        private StereoBlit(string material, int pass, string source, string[] colors)
+            : this(material, pass, source) => AdditionalColors = colors;
+
         /// <summary>Only use for a material consumed exclusively as a fullscreen blit.</summary>
         public StereoBlit(string material, int pass, string source)
             : this(material, pass, source, false, null) { }
@@ -72,6 +111,11 @@ namespace ShaderConversion
         /// <summary>Declare an exclusive fullscreen draw. Opaque depth and packed aliases are independent.</summary>
         public StereoBlit(string material, int pass, string source, bool bindPackedArrayAliases, string packedHistory,
             bool useOpaqueDepth)
+            : this(material, pass, source, bindPackedArrayAliases, packedHistory, useOpaqueDepth, false) { }
+        /// <summary>Offer per-draw depth inputs together with the corresponding camera capabilities.
+        /// An offer only becomes a requirement after validation of the selected shader pass.</summary>
+        public StereoBlit(string material, int pass, string source, bool bindPackedArrayAliases, string packedHistory,
+            bool useOpaqueDepth, bool useDepthNormals)
         {
             if (string.IsNullOrEmpty(material)) throw new ArgumentException("Missing material address", nameof(material));
             if (pass < 0) throw new ArgumentOutOfRangeException(nameof(pass));
@@ -83,7 +127,10 @@ namespace ShaderConversion
             Source = source;
             BindPackedArrayAliases = bindPackedArrayAliases;
             UseOpaqueDepth = useOpaqueDepth;
+            UseDepthNormals = useDepthNormals;
             PackedHistory = packedHistory;
+            AdditionalColors = null;
+            CheckCameraBlend = false;
         }
     }
 
@@ -114,7 +161,8 @@ namespace ShaderConversion
         /// <summary>Preserved the existing stereo selectors with a declared array source.
         /// This does not certify their eye logic or that Unity will select them.</summary>
         PreservedStereoSelectors,
-        /// <summary>Added a verified stereo pair while retaining every original selector.</summary>
+        /// <summary>Added verified stereo selectors while retaining every original selector.
+        /// A pass that never reads the requested source can gain stereo without a new texture binding.</summary>
         Added,
         /// <summary>The pass declares the requested texture as a property but binds it
         /// in neither its mono nor its stereo programs. Other inputs remain unverified.</summary>
@@ -146,7 +194,7 @@ namespace ShaderConversion
         /// target player has its stock Soft spotlight texture at default resource 10001.
         /// When required, supply projected W for spots as specified by PunctualBuffer.</summary>
         ProjectedSpotCookie = 64,
-        /// <summary>Allow a transparent alpha layer under a sibling refraction shell to be
+        /// <summary>Allow a transparent alpha layer under a refraction shell to be
         /// drawn before the opaque copy. Enqueue OpaqueColorPrefix.LightMode for each XR camera
         /// when DrawBeforeOpaqueCopy is true. Overlapping prefabs and later draws can differ.</summary>
         LayeredSceneColor = 128,
@@ -163,6 +211,16 @@ namespace ShaderConversion
         /// <summary>Publish the directional and per-object light bank for single-view
         /// realtime cubemap faces that see ReflectionLightingLayers.</summary>
         ReflectionLighting = 2048,
+        /// <summary>Submit AfterOpaqueCopyLightMode once with the camera's opaque layer mask,
+        /// depth attachment and opaque sorting after publishing scene color, before transparents.</summary>
+        OpaqueCaptureOrder = 4096,
+        /// <summary>Supply packed view normals and linear depth in a stereo RGBA texture
+        /// for qualified fullscreen draws. URP's world normals alone are insufficient.</summary>
+        FullscreenDepthNormals = 8192,
+        /// <summary>Opt in to approximating a private replacement particle's named
+        /// snapshot at the end of ordinary transparents. Supply both eyes. Distance ties
+        /// within the queue and host transparency can differ from an immediate grab.</summary>
+        TransparentParticleColor = 16384,
     }
 
     /// <summary>Optional changes to authored program behavior. None are implied by live inputs.</summary>
@@ -210,7 +268,8 @@ namespace ShaderConversion
         NativeForwardVariants = 64,
         /// <summary>With UnlitForwardBase and NativeForwardVariants, keep the native
         /// resolution of unexposed user Float32 values and the optional AudioLink
-        /// fragment Texture2D on single, uncaptured draws. The caller accepts Unity
+        /// fragment Texture2D on single, uncaptured draws. An exclusive, untagged
+        /// unlit fullscreen pass can also retain user Float32 fragment globals. The caller accepts Unity
         /// defaults when absent and compatible live global providers when present.
         /// No property is synthesized. Camera, lighting and capture contracts still apply.</summary>
         PreserveUnlitGlobals = 128,
@@ -360,6 +419,9 @@ namespace ShaderConversion
         internal IReadOnlyCollection<string> SkyboxMaterials { get; }
         internal LightRecordCameraFilter LightRecords { get; }
         internal Predicate<string> FeedbackWriter { get; }
+        internal IReadOnlyCollection<string> OpaqueForeground { get; }
+        internal Func<string, string> CaptureBackground { get; }
+        internal Func<string, float, bool> EnclosingSky { get; }
 
         /// <summary>Opt in to remapping a dedicated mono camera group between layers 0 through 31.</summary>
         public StereoSceneCompatibility(int sourceLayer, int destinationLayer)
@@ -387,6 +449,11 @@ namespace ShaderConversion
         /// Use equal layers and null filters when no scene remapping is needed.</summary>
         public StereoSceneCompatibility(int sourceLayer, int destinationLayer, IReadOnlyCollection<string> skyboxMaterials,
             LightRecordCameraFilter lightRecords, Predicate<string> feedbackWriter, bool upgradeSerializedFields)
+            : this(sourceLayer, destinationLayer, skyboxMaterials, lightRecords, feedbackWriter, upgradeSerializedFields, null) { }
+
+        private StereoSceneCompatibility(int sourceLayer, int destinationLayer, IReadOnlyCollection<string> skyboxMaterials,
+            LightRecordCameraFilter lightRecords, Predicate<string> feedbackWriter, bool upgradeSerializedFields,
+            IReadOnlyCollection<string> opaqueForeground, Func<string, string> captureBackground = null, Func<string, float, bool> enclosingSky = null)
         {
             if ((uint)sourceLayer >= 32) throw new ArgumentOutOfRangeException(nameof(sourceLayer));
             if ((uint)destinationLayer >= 32) throw new ArgumentOutOfRangeException(nameof(destinationLayer));
@@ -396,7 +463,38 @@ namespace ShaderConversion
             LightRecords = lightRecords;
             FeedbackWriter = feedbackWriter;
             UpgradeSerializedFields = upgradeSerializedFields;
+            OpaqueForeground = opaqueForeground;
+            CaptureBackground = captureBackground;
+            EnclosingSky = enclosingSky;
         }
+
+        /// <summary>When also offering OpaqueCaptureOrder, supply additional
+        /// foreground-only prefab addresses, or an empty collection to use just
+        /// foregroundPrefabs. Only the latter are eligible for the legacy queue fallback.
+        /// Keep all assignments stable, with no other users of their private materials.
+        /// A stock opaque copy still approximates the first visible named capture.</summary>
+        public StereoSceneCompatibility WithOpaqueForeground(IReadOnlyCollection<string> additionalPrefabs) =>
+            new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
+                UpgradeSerializedFields, additionalPrefabs ?? throw new ArgumentNullException(nameof(additionalPrefabs)), CaptureBackground, EnclosingSky);
+
+        /// <summary>Extend a proven LayeredSceneColor route to an isolated pair of prefabs.
+        /// Given the exact reader address, return its only earlier background address or null.
+        /// Both must have a single instance and retire together, with no other overlapping
+        /// prefabs or independent uses of their materials. Called only during preparation.
+        /// Treat this as an approximation since tied transparent queues can sort by distance.</summary>
+        public StereoSceneCompatibility WithCaptureBackground(Func<string, string> resolveBackground) =>
+            new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
+                UpgradeSerializedFields, OpaqueForeground, resolveBackground ?? throw new ArgumentNullException(nameof(resolveBackground)), EnclosingSky);
+
+        /// <summary>Opt in to an ordering approximation for one nested, inward-facing sky pair.
+        /// The callback receives the prefab address and a conservative inner radius in prefab
+        /// units. Confirm one instance at the origin enclosing all views throughout use, without
+        /// external transform, renderer or material changes. The outer opaque shell may sort ahead of
+        /// other opaque draws. Material queues, passes and the inner shell are preserved.</summary>
+        public StereoSceneCompatibility WithEnclosingSky(Func<string, float, bool> stablePrefab) =>
+            new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
+                UpgradeSerializedFields, OpaqueForeground, CaptureBackground,
+                stablePrefab ?? throw new ArgumentNullException(nameof(stablePrefab)));
     }
 
     /// <summary>Private bundle copy when a pass or serialized type changed and a status per request.</summary>
@@ -419,6 +517,14 @@ namespace ShaderConversion
         /// <summary>Material addresses whose existing stereo fragment programs sample
         /// OpaqueDepthTexture instead of the host's late camera-depth copy.</summary>
         public string[] FullscreenDepthMaterials { get; internal set; } = System.Array.Empty<string>();
+        /// <summary>Exclusive original pass-zero SPI draws with fixed SrcColor/OneMinusSrcColor blending.
+        /// A host may approximate an undefined destination by retaining camera color and sampling an
+        /// identical copy. The host must verify the live camera, views, textures and effect order.</summary>
+        public string[] CameraBlendMaterials { get; internal set; } = System.Array.Empty<string>();
+        /// <summary>Material passes that sample the external _CameraDepthNormalsTexture array.
+        /// Bind only within the requesting camera and draw. The host owns the texture lifetime.</summary>
+        public (string Material, int Pass)[] FullscreenDepthNormalsReaders { get; internal set; } =
+            System.Array.Empty<(string, int)>();
 
         /// <summary>One or more offered private bindings are already owned. Reuse the original plan with
         /// its exact bytes, or prepare from the original source. Do not use this result to render.</summary>
@@ -455,6 +561,9 @@ namespace ShaderConversion
 
         /// <summary>Number of renderer slots prepared to emit records on a qualified native camera.</summary>
         public int OrderedLightRecordEmitters { get; internal set; }
+
+        /// <summary>A nested opaque sky renderer sorts before its depth-writing translucent sibling.</summary>
+        public bool OrderedEnclosingSky { get; internal set; }
         /// <summary>Objects moved together with a dedicated bundled camera mask.</summary>
         public int RemappedLayerObjects { get; internal set; }
 
@@ -472,6 +581,21 @@ namespace ShaderConversion
         public const string FullscreenCameraBuffer = "BSLOP_FullscreenCamera";
         /// <summary>Private prepass texture for shaders that read legacy opaque depth.</summary>
         public const string OpaqueDepthTexture = "BSLOP_OpaqueDepthTexture";
+        /// <summary>Private LightMode for the optional OpaqueCaptureOrder draw list.</summary>
+        public const string AfterOpaqueCopyLightMode = "BSLOPAfterOpaqueCopy";
+        /// <summary>Draw the selected transparent particles once after the camera has published
+        /// the composed scene and before it retires the named color bindings.</summary>
+        public const string AfterTransparentColorLightMode = "BSLOPAfterTransparentColor";
+        /// <summary>Temporary replacement for one existing opaque alias during that draw.
+        /// This approximates the first named capture within the transparent queue.</summary>
+        public string TransparentParticleBinding { get; internal set; }
+        // These inputs belong to Unity or the player even when no converted
+        // material has requested a particular camera service.
+        internal static bool IsPlayerTexture(string name) =>
+            name is OriginalSpiCaptureCameraAliasProof.DepthTexture or PackedStereoBlitRule.DepthNormalsTexture
+                or "_CameraNormalsTexture" or "_CameraMotionVectorsTexture" or "_CameraOpaqueTexture"
+                or "_CameraColorTexture" or "_BloomPrePassTexture" or "_DitherMaskLOD";
+
         /// <summary>Ownership check for stock depth bindings used by the native transparent depth path.</summary>
         public static bool IsNativeTransparentDepthInput(string name) =>
             name == OriginalSpiCaptureCameraAliasProof.DepthTexture || name == OriginalSpiCaptureCameraAliasProof.DepthTexelSize;

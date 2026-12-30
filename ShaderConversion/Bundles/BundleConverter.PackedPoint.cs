@@ -51,7 +51,7 @@ namespace ShaderConversion
                 !light["m_Cookie"].IsDummy && NullPointer(light, "m_Cookie") &&
                 !light["m_Lightmapping"].IsDummy && Number(light, "m_Lightmapping") == 4;
 
-            private static bool NullPointer(AssetTypeValueField parent, string name)
+            internal static bool NullPointer(AssetTypeValueField parent, string name)
                 => Number(Field(parent, name), "m_FileID") == 0 && Number(Field(parent, name), "m_PathID") == 0;
 
             private static bool PackedEngineInput(string name)

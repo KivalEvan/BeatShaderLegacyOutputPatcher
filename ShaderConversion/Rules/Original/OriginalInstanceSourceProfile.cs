@@ -36,8 +36,24 @@ namespace ShaderConversion
             Func<long, string> name, Dictionary<string, AssetTypeValueField> properties, byte[] program)
             => ReadMetadataCore(record, stage, stereo, name, properties, program, false);
 
+        internal static OriginalInstanceSourceProfile ReadCapturedMesh(AssetTypeValueField record, int stage,
+            Func<long, string> name, Dictionary<string, AssetTypeValueField> properties, byte[] program)
+        {
+            if (stage == 0 && !Items(record, "m_ConstantBuffers").Any(g => name(Number(g, "m_NameIndex")) == "UnityDrawCallInfo"))
+            {
+                var fragment = Read(record, stage, false, name, properties, program);
+                Require(fragment.Plan == null && fragment.Arrays.Count == 0, "Unqualified capture instance carrier");
+                return null;
+            }
+            return ReadMetadataLayout(record, stage, false, name, properties, program, false, capture: true);
+        }
+
         private static OriginalInstanceSourceProfile ReadMetadataCore(AssetTypeValueField record, int stage, bool stereo,
             Func<long, string> name, Dictionary<string, AssetTypeValueField> properties, byte[] program, bool staticIndices)
+            => ReadMetadataLayout(record, stage, stereo, name, properties, program, staticIndices, capture: false);
+
+        private static OriginalInstanceSourceProfile ReadMetadataLayout(AssetTypeValueField record, int stage, bool stereo,
+            Func<long, string> name, Dictionary<string, AssetTypeValueField> properties, byte[] program, bool staticIndices, bool capture)
         {
             var groups = Items(record, "m_ConstantBuffers");
             RequireValid(groups.Select(group => name(Number(group, "m_NameIndex"))).Distinct(StringComparer.Ordinal).Count() == groups.Count,
@@ -146,6 +162,12 @@ namespace ShaderConversion
                     }
                     else layouts = D3D11OriginalInstanceMetadataContract.DescribeStaticFragmentArrays(program, metadata, textures);
                 }
+                else if (capture)
+                {
+                    plan = D3D11OriginalInstanceMetadataContract.DescribeMeshEyes(program, stage,
+                        OriginalObjectInstanceMode.OriginalMono, Slot(info), metadata, textures);
+                    layouts = plan.Arrays;
+                }
                 else
                 {
                     plan = D3D11OriginalInstanceMetadataContract.Describe(program, stage,
@@ -153,6 +175,7 @@ namespace ShaderConversion
                     layouts = plan.Arrays;
                 }
             }
+            catch (UnsupportedProgramException error) { throw new UnsupportedShaderException("Capture instance metadata: " + error.Message); }
             catch (ArgumentException error) { throw new UnsupportedShaderException("Original instance metadata program: " + error.Message); }
             var result = new OriginalInstanceSourceProfile { Plan = plan };
             for (int index = 0; index < owners.Count; index++)

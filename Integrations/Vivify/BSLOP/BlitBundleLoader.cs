@@ -4,7 +4,10 @@ using System.IO;
 using CustomJSONData.CustomBeatmap;
 using Heck;
 using ShaderConversion;
+using ShaderConversion.URP;
 using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 using UnityEngine.XR;
 using System.Security.Cryptography;
 using Vivify.PostProcessing;
@@ -77,8 +80,10 @@ internal static class BlitBundleLoader
     }
 
     // A chart and the transparent pass cannot both own the same shader global. Check once per load.
-    private static void CheckOwnership(CustomBeatmapData data, string[] textures, string[] sizes, StereoBlitResult plan)
+    // Binding conflicts are fatal. Return whether the chart also preserves receiver layers.
+    private static bool CheckOwnership(CustomBeatmapData data, string[] textures, string[] sizes, StereoBlitResult plan)
     {
+        bool stableLayers = true;
         void Check(object? id)
         {
             if (id is string name && (Array.IndexOf(textures, name) >= 0 || Array.IndexOf(sizes, name) >= 0 ||
@@ -89,6 +94,12 @@ internal static class BlitBundleLoader
         foreach (CustomEventData evt in data.customEventDatas)
         {
             var custom = evt.customData;
+            // Vivify temporarily moves tracked renderers to its culling layer.
+            // A private bank fixed at preload can no longer follow such a receiver.
+            if (stableLayers && plan.DirectionalLighting is { LayeredDirectionalMask: not 0 } &&
+                evt.eventType is DECLARE_CULLING_TEXTURE or SET_CAMERA_PROPERTY &&
+                custom.Get<object>(PROPERTIES) is CustomData camera && camera.ContainsKey(CULLING))
+                stableLayers = false;
             switch (evt.eventType)
             {
                 case DECLARE_TEXTURE:
@@ -105,6 +116,7 @@ internal static class BlitBundleLoader
                     break;
             }
         }
+        return stableLayers;
     }
 
     private static AssetBundle? LoadChecked(string path, uint crc, CustomBeatmapData data, out LegacySceneInputs? inputs,
@@ -118,8 +130,10 @@ internal static class BlitBundleLoader
             return AssetBundle.LoadFromFile(path, crc);
         var draws = new List<StereoBlit>();
         var known = new HashSet<(string, int)>();
+        var requested = StereoRenderingInputs.None;
         foreach (CustomEventData evt in data.customEventDatas)
         {
+            requested |= CameraRequest(evt);
             if (evt.eventType != APPLY_POST_PROCESSING) continue;
             var material = evt.customData.Get<string?>(ASSET);
             if (string.IsNullOrEmpty(material)) continue;
@@ -129,8 +143,22 @@ internal static class BlitBundleLoader
         byte[] source = ReadSource(path);
         var target = Target.Value;
         bool stockUrp = target != null && Application.version == "1.47.0_38915";
-        var converted = PrepareChart(data, draws, source, crc, PackedFullscreen.Supported, target!, stockUrp,
-            stockUrp ? AvailableRepairs() : StereoProgramRepairs.None, out bool automaticLighting);
+        string captureHost = "unused";
+        int particleLayers = 0;
+        bool checkParticles = stockUrp && LegacySceneInputs.SupportsParticleColor;
+        var opaqueCapture = stockUrp && (requested != StereoRenderingInputs.None || checkParticles)
+            ? FindCaptureMasks(out captureHost, out particleLayers) : null;
+        if (!opaqueCapture.HasValue) requested = StereoRenderingInputs.None;
+        else if (checkParticles && particleLayers != 0) requested |= StereoRenderingInputs.TransparentParticleColor;
+        Shader? normalsShader = null;
+        if ((requested & StereoRenderingInputs.FullscreenDepthNormals) != 0)
+        {
+            normalsShader = Shader.Find(StereoSceneInputs.DepthNormalsShader);
+            if (normalsShader == null || !normalsShader.isSupported || normalsShader.passCount != 1)
+                requested &= ~StereoRenderingInputs.FullscreenDepthNormals;
+        }
+        var converted = PrepareChartCore(data, draws, source, crc, PackedFullscreen.Supported, target!, stockUrp,
+            stockUrp ? AvailableRepairs() : StereoProgramRepairs.None, requested, out bool automaticLighting);
         if (converted.InputBlocker != null)
             throw new InvalidDataException(converted.InputBlocker);
         if (converted.SceneColorBlocker != null)
@@ -139,10 +167,10 @@ internal static class BlitBundleLoader
             return null;
         }
         var names = converted.OpaqueColorBindings;
-        if (names.Length != 0 || (converted.RequiredInputs & ~StereoRenderingInputs.NativeBloomFog) != StereoRenderingInputs.None)
+        if (names.Length != 0 || converted.CameraBlendMaterials.Length != 0 || (converted.RequiredInputs & ~StereoRenderingInputs.NativeBloomFog) != StereoRenderingInputs.None)
         {
-            CheckOwnership(data, names, converted.OpaqueTexelSizeBindings, converted);
-            inputs = new LegacySceneInputs(converted, automaticLighting);
+            bool stableLayers = CheckOwnership(data, names, converted.OpaqueTexelSizeBindings, converted);
+            inputs = new LegacySceneInputs(converted, automaticLighting, opaqueCapture, particleLayers, stableLayers, normalsShader);
         }
         for (int i = 0; i < draws.Count; ++i)
         {
@@ -167,12 +195,22 @@ internal static class BlitBundleLoader
             Debug.Log("[BSLOP] Vivify degraded: anonymous sprite background uses destination blending.");
         if (loaded != null && converted.FullscreenDepthMaterials.Length != 0)
             Debug.Log($"[BSLOP] Vivify degraded: {converted.FullscreenDepthMaterials.Length} fullscreen materials use opaque caster depth.");
+        if (loaded != null && converted.FullscreenDepthNormalsReaders.Length != 0)
+            Debug.Log($"[BSLOP] Vivify degraded: {converted.FullscreenDepthNormalsReaders.Length} fullscreen passes use packed opaque depth normals.");
+        if (loaded != null && converted.CameraBlendMaterials.Length != 0)
+            Debug.Log("[BSLOP] Vivify degraded: isolated fullscreen blends can use current camera color as their background.");
+        if (loaded != null && converted.OrderedEnclosingSky)
+            Debug.Log("[BSLOP] Vivify degraded: one opaque sky shell sorts before its fading sibling.");
         if (loaded != null && converted.DirectionalLighting?.UnshadowedMeshShaders > 0)
             Debug.Log($"[BSLOP] Vivify degraded: {converted.DirectionalLighting.UnshadowedMeshShaders} mesh shaders use their unshadowed variant.");
         if (loaded != null && converted.DirectionalLighting?.PerObjectLightShaders > 0)
             Debug.Log("[BSLOP] Vivify degraded: local lighting uses Unity's first four per-object slots. Directional lights can consume slots.");
+        if (loaded != null && converted.TransparentParticleBinding != null)
+            Debug.Log($"[BSLOP] Vivify degraded: particles sample {converted.TransparentParticleBinding} after ordinary transparents. In-queue order may differ.");
         if (loaded != null && converted.DrawBeforeOpaqueCopy)
             Debug.Log("[BSLOP] Vivify degraded: refraction includes a transparent background at opaque-copy resolution. Overlapping and later draws may differ.");
+        if (loaded != null && (converted.RequiredInputs & StereoRenderingInputs.OpaqueCaptureOrder) != 0)
+            Debug.Log("[BSLOP] Vivify degraded: glass and foreground draw after the opaque copy. Later readers share that earlier image.");
         if (loaded != null && converted.DeferredForegroundMaterials != 0)
             Debug.Log($"[BSLOP] Foreground materials moved after deferred scene color: {converted.DeferredForegroundMaterials}.");
         if (loaded != null && converted.BoundedTrailMaterials != 0)
@@ -185,8 +223,82 @@ internal static class BlitBundleLoader
             Debug.Log($"[BSLOP] Vivify dedicated layer remap objects={converted.RemappedLayerObjects}");
         if (loaded != null) Debug.Log($"[BSLOP] Vivify source={crc} load={(converted.BundleBytes == null ? "original" : "converted")} bytes={input.Length} inputs={(int)converted.RequiredInputs} captures={names.Length}" +
             $" eyes={converted.RepairedEyeShaders} layers={converted.LayerParityPrograms} bounds={converted.BoundedCameraPrograms} topology={converted.PointTopologyPrograms} physical={converted.PhysicalEyeCameraPrograms} implicitGlobals={converted.PreservedGlobalPasses} text={converted.RetargetedTextShaders}" +
-            $" indexed={converted.DirectionalLighting?.PerObjectLightShaders ?? 0} indexedBillboards={converted.DirectionalLighting?.PerObjectBillboardLightShaders ?? 0}");
+            $" indexed={converted.DirectionalLighting?.PerObjectLightShaders ?? 0} indexedBillboards={converted.DirectionalLighting?.PerObjectBillboardLightShaders ?? 0} opaqueCaptureHost=[{captureHost}]");
         return loaded!;
+    }
+
+    private static StereoRenderingInputs CameraRequest(CustomEventData evt)
+    {
+        if (evt.eventType == ASSIGN_OBJECT_PREFAB) return StereoRenderingInputs.OpaqueCaptureOrder;
+        if (evt.eventType == SET_CAMERA_PROPERTY &&
+            (evt.customData.Get<object>(ID_FIELD) ?? CAMERA_TARGET) as string == CAMERA_TARGET &&
+            evt.customData.Get<object>(PROPERTIES) is CustomData values &&
+            values.Get<object>(CAMERA_DEPTH_TEXTURE_MODE) is List<object> flags &&
+            flags.Contains(nameof(DepthTextureMode.DepthNormals))) return StereoRenderingInputs.FullscreenDepthNormals;
+        return StereoRenderingInputs.None;
+    }
+
+    private static int? FindCaptureMasks(out string status, out int particleLayers)
+    {
+        particleLayers = 0;
+        status = "no active URP asset";
+        if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset urp) return null;
+        UniversalRenderer? renderer = null;
+        int cullingLayers = 0, cameraCount = 0;
+        foreach (var active in Camera.allCameras)
+        {
+            if (active.cullingMask == 0) continue;
+            if (active.cameraType != CameraType.Game || !active.stereoEnabled || active.targetTexture != null ||
+                !active.TryGetComponent<MainEffectController>(out _) ||
+                !active.TryGetComponent<UniversalAdditionalCameraData>(out var cameraData) ||
+                cameraData.renderType != CameraRenderType.Base || !cameraData.allowXRRendering ||
+                cameraData.scriptableRenderer is not UniversalRenderer cameraRenderer || cameraData.cameraStack is not { Count: 0 })
+            {
+                status = $"unsupported camera configuration ({active.name})";
+                return null;
+            }
+            if (renderer != null && !ReferenceEquals(renderer, cameraRenderer))
+            {
+                status = "active cameras use different renderers";
+                return null;
+            }
+            renderer = cameraRenderer;
+            cullingLayers |= active.cullingMask;
+            ++cameraCount;
+        }
+        status = "no active gameplay camera";
+        if (renderer == null) return null;
+
+        // Match the effective camera renderer to its data, including camera renderer overrides.
+        status = "unsupported camera renderer";
+        var renderers = urp.renderers;
+        var rendererData = urp.rendererDataList;
+        if (renderers.Length != rendererData.Length) return null;
+        for (int i = 0; i < renderers.Length; ++i)
+        {
+            if (!ReferenceEquals(renderers[i], renderer)) continue;
+            if (rendererData[i] is not UniversalRendererData data || data == null ||
+                data.renderingMode is not (RenderingMode.Forward or RenderingMode.ForwardPlus) ||
+                data.defaultStencilState is not { overrideStencilState: false }) return null;
+            int layers = data.opaqueLayerMask;
+            if ((layers & cullingLayers) == 0) return null;
+            // Realtime probes use separate views outside the stereo alias interval.
+            foreach (var probe in UnityEngine.Object.FindObjectsByType<ReflectionProbe>(FindObjectsSortMode.None))
+                if (probe.mode == ReflectionProbeMode.Realtime && (probe.cullingMask & layers) != 0)
+                {
+                    status = $"realtime reflection probe {probe.name}";
+                    return null;
+                }
+            foreach (var feature in data.rendererFeatures)
+                if (feature is MainEffectRendererFeature && feature.isActive)
+                {
+                    particleLayers = data.transparentLayerMask;
+                    status = $"{cameraCount} cameras sharing opaque layers 0x{layers:X8}";
+                    return layers;
+                }
+            return null;
+        }
+        return null;
     }
 
     // The verified player and Vivify have no external light-volume service. Reject
@@ -227,9 +339,10 @@ internal static class BlitBundleLoader
 
     // Scan every event, including future changes to individual materials and
     // shared state. A conflicting writer removes only the affected optional path.
-    private static (bool StockBloom, StereoRenderingInputs Optional, StereoProgramRepairs Repairs, bool AutomaticLighting, List<string>? Skyboxes)
+    private static (bool StockBloom, StereoRenderingInputs Optional, StereoProgramRepairs Repairs, bool AutomaticLighting,
+        List<string>? Skyboxes)
         ChartInputs(CustomBeatmapData data, bool stockUrp, StereoProgramRepairs repairs, string[]? spriteControls = null,
-            HashSet<string>? foreground = null, bool collectSkyboxes = false)
+            HashSet<string>? foreground = null, bool collectSkyboxes = false, StereoRenderingInputs cameras = StereoRenderingInputs.None)
     {
         List<string>? skyboxes = null;
         bool stockBloom = true;
@@ -237,7 +350,7 @@ internal static class BlitBundleLoader
         float depthFrom = float.PositiveInfinity, firstBlit = float.PositiveInfinity;
         bool otherDepthMode = false;
         const StereoRenderingInputs depthInputs = StereoRenderingInputs.NativeTransparentDepth | StereoRenderingInputs.OpaqueDepthPrepass;
-        var optional = stockUrp ? depthInputs | StereoRenderingInputs.ProjectedSpotCookie |
+        var optional = stockUrp ? cameras | depthInputs | StereoRenderingInputs.ProjectedSpotCookie |
             StereoRenderingInputs.LayeredSceneColor | StereoRenderingInputs.OffscreenLighting |
             StereoRenderingInputs.OffscreenSelfSampling | StereoRenderingInputs.ReflectionLighting : StereoRenderingInputs.None;
         if (!stockUrp) repairs = StereoProgramRepairs.None;
@@ -258,6 +371,8 @@ internal static class BlitBundleLoader
             }
             if (stockBloom && checkBloom && (name == "ENABLE_BLOOM_FOG" || StereoBlitResult.IsBloomFogInput(name))) stockBloom = false;
             if (StereoBlitResult.IsNativeTransparentDepthInput(name)) optional &= ~depthInputs;
+            if (name is StereoSceneInputs.DepthNormalsBinding or StereoSceneInputs.DepthNormalsTexelSize)
+                optional &= ~StereoRenderingInputs.FullscreenDepthNormals;
             if (StereoDirectionalLightingRequirement.IsProjectedSpotInput(name)) optional &= ~StereoRenderingInputs.ProjectedSpotCookie;
             if (name == StereoBlitResult.OpaqueDepthTexture || name == StereoBlitResult.OpaqueDepthTexture + "_TexelSize")
                 optional &= ~StereoRenderingInputs.OpaqueDepthPrepass;
@@ -273,7 +388,8 @@ internal static class BlitBundleLoader
 
         foreach (CustomEventData evt in data.customEventDatas)
         {
-            if (!automaticLighting && !stockBloom && optional == StereoRenderingInputs.None && repairs == StereoProgramRepairs.None)
+            if (!automaticLighting && !stockBloom &&
+                optional == StereoRenderingInputs.None && repairs == StereoProgramRepairs.None)
             {
                 if (!collectSkyboxes) break;
                 if (evt.eventType != SET_RENDERING_SETTINGS) continue;
@@ -289,6 +405,9 @@ internal static class BlitBundleLoader
                     break;
                 case SET_CAMERA_PROPERTY:
                     optional &= ~StereoRenderingInputs.LayeredSceneColor;
+                    if ((custom.Get<object>(ID_FIELD) ?? CAMERA_TARGET) as string != CAMERA_TARGET ||
+                        custom.Get<object>(PROPERTIES) is not CustomData captureCamera || captureCamera.ContainsKey(CULLING))
+                        optional &= ~StereoRenderingInputs.OpaqueCaptureOrder;
                     if ((custom.Get<object>(ID_FIELD) ?? CAMERA_TARGET) is string id && id == CAMERA_TARGET &&
                         custom.Get<object>(PROPERTIES) is CustomData props && props.ContainsKey(CAMERA_DEPTH_TEXTURE_MODE))
                     {
@@ -319,6 +438,8 @@ internal static class BlitBundleLoader
                             repairs &= ~StereoProgramRepairs.PerObjectFragmentLights;
                         if (settings == null || settings.Get<object>(nameof(QualitySettings.softParticles)) != null)
                             repairs &= ~StereoProgramRepairs.InactiveSoftParticles;
+                        if (settings == null || settings.ContainsKey(nameof(QualitySettings.realtimeReflectionProbes)))
+                            optional &= ~StereoRenderingInputs.OpaqueCaptureOrder;
                     }
                     break;
                 case DECLARE_TEXTURE:
@@ -326,6 +447,7 @@ internal static class BlitBundleLoader
                     Check(custom.Get<object>(ID_FIELD));
                     break;
                 case DECLARE_CULLING_TEXTURE:
+                    optional &= ~StereoRenderingInputs.OpaqueCaptureOrder;
                     // CreateCamera can write through the same property manager as SetCameraProperty.
                     if (custom.Get<object>(ID_FIELD) as string == CAMERA_TARGET) otherDepthMode = true;
                     optional &= ~StereoRenderingInputs.LayeredSceneColor;
@@ -338,7 +460,15 @@ internal static class BlitBundleLoader
                 case APPLY_POST_PROCESSING:
                     // Blit can animate shared materials. Its property list is optional.
                     bool blit = evt.eventType == APPLY_POST_PROCESSING;
-                    if (blit) firstBlit = Math.Min(firstBlit, evt.time);
+                    if (blit)
+                    {
+                        firstBlit = Math.Min(firstBlit, evt.time);
+                        // A chart effect between opaque draws and the color copy can observe the split.
+                        if ((optional & StereoRenderingInputs.OpaqueCaptureOrder) != 0 &&
+                            custom.GetStringToEnum<PostProcessingOrder?>(ORDER) is PostProcessingOrder.AfterOpaque
+                                or PostProcessingOrder.BeforeSkybox or PostProcessingOrder.AfterSkybox or PostProcessingOrder.BeforeAlpha)
+                            optional &= ~StereoRenderingInputs.OpaqueCaptureOrder;
+                    }
                     // Only the stock bloom path owns alpha for this approximation.
                     // Dynamic material state and intermediate targets can use opacity.
                     if (!blit || custom.ContainsKey(SOURCE) || custom.ContainsKey(DESTINATION) || custom.ContainsKey(ORDER))
@@ -389,6 +519,56 @@ internal static class BlitBundleLoader
         }
     }
 
+    // Ordered opaque draws may include note prefabs that the legacy queue fallback cannot move.
+    private static HashSet<string>? AdditionalOpaqueForeground(CustomBeatmapData data)
+    {
+        var foreground = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var otherUses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (CustomEventData evt in data.customEventDatas)
+        {
+            if (evt.eventType == INSTANTIATE_PREFAB)
+            {
+                if (evt.customData.Get<object>(ASSET) is not string address || address.Length == 0) return null;
+                otherUses.Add(address);
+                continue;
+            }
+            if (evt.eventType != ASSIGN_OBJECT_PREFAB) continue;
+            foreach (var pair in evt.customData)
+            {
+                if (pair.Key == ASSIGN_PREFAB_LOAD_MODE) continue;
+                if (pair.Value is not CustomData role) return null;
+                switch (pair.Key)
+                {
+                    case NOTE_PREFAB:
+                        AddAddress(foreground, role, ASSET);
+                        AddAddress(foreground, role, DEBRIS_ASSET);
+                        AddAddress(foreground, role, ANY_ASSET);
+                        break;
+                    case CHAIN_PREFAB:
+                    case CHAIN_ELEMENT_PREFAB:
+                        AddAddress(foreground, role, ASSET);
+                        AddAddress(foreground, role, DEBRIS_ASSET);
+                        break;
+                    case BOMB_PREFAB:
+                        AddAddress(foreground, role, ASSET);
+                        break;
+                    default:
+                        AddAddress(otherUses, role, ASSET);
+                        AddAddress(otherUses, role, DEBRIS_ASSET);
+                        AddAddress(otherUses, role, ANY_ASSET);
+                        break;
+                }
+            }
+        }
+        foreground.ExceptWith(otherUses);
+        return foreground;
+    }
+
+    private static void AddAddress(HashSet<string> addresses, CustomData role, string field)
+    {
+        if (role.Get<object>(field) is string address && address.Length != 0) addresses.Add(address);
+    }
+
     private static bool MayPool(CustomData custom, string prefab)
     {
         foreach (var pair in custom)
@@ -399,6 +579,41 @@ internal static class BlitBundleLoader
                 role.Get<object>(SABER_TRAIL_ASSET) as string == prefab) return true;
         }
         return false;
+    }
+
+    // Only the chart can exclude another instance, a pooled owner or a track
+    // driving the entire enclosure. The two shell materials are private to the bundle.
+    private static bool StableSkyPrefab(CustomBeatmapData data, string prefab, float radius)
+    {
+        // Stock gameplay views near the unmodified stage origin only. Leave
+        // small enclosures, authored cameras and moving rigs in their authored order.
+        const float StageRadius = 16f;
+        if (!(radius > StageRadius)) return false;
+        bool found = false;
+        foreach (CustomEventData evt in data.customEventDatas)
+        {
+            var custom = evt.customData;
+            switch (evt.eventType)
+            {
+                case INSTANTIATE_PREFAB when custom.Get<object>(ASSET) as string == prefab:
+                    if (found || evt.time != 0 || custom.Get<object>(ID_FIELD) is not string { Length: > 0 } ||
+                        custom.Get<object>(HeckController.TRACK) is not (null or string)) return false;
+                    foreach (var field in custom)
+                        if (field.Key is not (ASSET or ID_FIELD or HeckController.TRACK)) return false;
+                    found = true;
+                    break;
+                case ASSIGN_OBJECT_PREFAB when MayPool(custom, prefab):
+                case DECLARE_CULLING_TEXTURE:
+                case SET_CAMERA_PROPERTY:
+                case SET_ANIMATOR_PROPERTY:
+                case DESTROY_PREFAB:
+                case "AnimateTrack":
+                case "AssignTrackParent":
+                case "AssignPlayerToTrack":
+                    return false;
+            }
+        }
+        return found;
     }
 
     private static bool SingleFeedbackWriter(CustomBeatmapData data, string prefab)
@@ -495,13 +710,25 @@ internal static class BlitBundleLoader
         return true;
     }
 
+    // Offline proof entry point: exercise the chart policy with the pinned host capability.
     private static StereoBlitResult PrepareChart(CustomBeatmapData data, List<StereoBlit> draws, byte[] source,
         uint crc, bool supportsPacked, MissingAuxiliaryShadowProfile target, bool stockUrp, StereoProgramRepairs availableRepairs,
         out bool automaticLighting)
     {
+        var requested = stockUrp ? StereoRenderingInputs.TransparentParticleColor : StereoRenderingInputs.None;
+        foreach (CustomEventData evt in data.customEventDatas) requested |= CameraRequest(evt);
+        return PrepareChartCore(data, draws, source, crc, supportsPacked, target, stockUrp,
+            availableRepairs, requested, out automaticLighting);
+    }
+
+    private static StereoBlitResult PrepareChartCore(CustomBeatmapData data, List<StereoBlit> draws, byte[] source,
+        uint crc, bool supportsPacked, MissingAuxiliaryShadowProfile target, bool stockUrp, StereoProgramRepairs availableRepairs,
+        StereoRenderingInputs cameras, out bool automaticLighting)
+    {
         var inputs = StereoRenderingInputs.FullscreenCamera | StereoRenderingInputs.DirectionalLighting | StereoRenderingInputs.PunctualLighting;
         var foreground = stockUrp ? new HashSet<string>(StringComparer.Ordinal) : null;
-        var policy = ChartInputs(data, stockUrp, availableRepairs, foreground: foreground, collectSkyboxes: stockUrp);
+        var policy = ChartInputs(data, stockUrp, availableRepairs, foreground: foreground, collectSkyboxes: stockUrp,
+            cameras: cameras);
         automaticLighting = policy.AutomaticLighting;
         if (policy.StockBloom) inputs |= StereoRenderingInputs.NativeBloomFog;
         inputs |= policy.Optional;
@@ -519,6 +746,16 @@ internal static class BlitBundleLoader
         var sceneCompatibility = stockUrp ? new StereoSceneCompatibility(17, 1, policy.Skyboxes,
             (prefab, layer, mesh) => OwnsLightRecordCamera(data, prefab, layer, mesh),
             prefab => SingleFeedbackWriter(data, prefab), upgradeSerializedFields: true) : default;
+        if (stockUrp && supportsPacked && (repairs & StereoProgramRepairs.DirectionalVertexLighting) != 0)
+            sceneCompatibility = sceneCompatibility.WithEnclosingSky((prefab, radius) => StableSkyPrefab(data, prefab, radius));
+        if ((inputs & StereoRenderingInputs.LayeredSceneColor) != 0)
+            sceneCompatibility = sceneCompatibility.WithCaptureBackground(reader => PrefabBackground.Resolve(data, reader)!);
+        if ((inputs & StereoRenderingInputs.OpaqueCaptureOrder) != 0)
+        {
+            if (AdditionalOpaqueForeground(data) is { } additionalForeground)
+                sceneCompatibility = sceneCompatibility.WithOpaqueForeground(additionalForeground);
+            else inputs &= ~StereoRenderingInputs.OpaqueCaptureOrder;
+        }
         // Retries only change the draw policy. The source is private to this load.
         uint? pendingCrc = crc;
         StereoBlitResult Convert(string[]? approved)
@@ -544,15 +781,25 @@ internal static class BlitBundleLoader
         }
 
         bool useDepth = (inputs & StereoRenderingInputs.FullscreenOpaqueDepth) != 0;
-        if ((!supportsPacked && !useDepth) || draws.Count == 0 || !PackedFullscreen.TryChart(data, out var chart, out var histories))
+        var cameraDraws = (inputs & StereoRenderingInputs.FullscreenDepthNormals) != 0
+            ? new HashSet<(string Material, int Pass)>() : null;
+        if (draws.Count == 0 || (!supportsPacked && !useDepth && cameraDraws == null) ||
+            !PackedFullscreen.TryChart(data, out var chart, out var histories, cameraDraws))
             return Prepare(null);
 
         for (int i = 0; i < draws.Count; ++i)
         {
             var draw = draws[i];
-            if (draw.Pass == 0 && PackedFullscreen.CanOwnMaterial(chart, draw.Material))
-                draws[i] = new StereoBlit(draw.Material, draw.Pass, draw.Source, supportsPacked,
-                    packedHistory: null, useOpaqueDepth: useDepth);
+            // Additional colors are a complete caller-owned contract. Rebuilding that request
+            // for packed aliases would discard its independently proven source bindings.
+            if (draw.HasAdditionalColors) continue;
+            bool own = draw.Pass == 0 && PackedFullscreen.CanOwnMaterial(chart, draw.Material);
+            bool normals = cameraDraws?.Contains((draw.Material, draw.Pass)) == true;
+            if (own || normals)
+                draws[i] = new StereoBlit(draw.Material, draw.Pass, draw.Source, supportsPacked && own,
+                    packedHistory: null, useOpaqueDepth: useDepth && own, useDepthNormals: normals);
+            if (stockUrp && supportsPacked && own && PackedFullscreen.CanBlendCamera(chart, draw.Material))
+                draws[i] = draws[i].WithCameraBlend();
         }
 
         if (!supportsPacked) return Prepare(null);

@@ -1667,9 +1667,10 @@ namespace ShaderConversion
                     requirements.Add(new ShaderRuntimeRequirement(LegacyPanoramicMaterialProfile.RequirementKind, bufferName,
                         LegacyPanoramicMaterialProfile.Detail, pass.SubShaderIndex, pass.PassIndex, nativeBuffer: profile));
                 }
-                else if (bufferName == "UnityFog" && LegacyFogLayoutProfile.IsCandidate(buffer, pass.SourceVersion, pass.Name, properties))
+                else if (bufferName == "UnityFog" && pass.SourceVersion == "2018.1.6f1"
+                    && LegacyFogLayoutProfile.Readable(buffer, pass.Name, properties) != null)
                 {
-                    var retained = LegacyFogLayoutProfile.Read(buffer, pass.SourceVersion, pass.Name, properties);
+                    var retained = OriginalUnadmittedNativeBuffer.Read(buffer, pass.Name);
                     buffers[buffers.Count - 1] = new ConstantBufferSlot(slot, size / 16, retained.ReadableMasks);
                     requirements.Add(new ShaderRuntimeRequirement("LegacyFogDrawProducer", bufferName,
                         "UNFULFILLED exact original Unity 2018.1.6f1 fog draw group. Preserve the complete32-byte group, "
@@ -1759,7 +1760,7 @@ namespace ShaderConversion
                         // infer values from similarly named serialized properties.
                         if (!material && originalProps == null && bufferName == LegacyOriginalPropsValueProfile.BufferName
                             && semantic?.StartsWith("_", StringComparison.Ordinal) == true)
-                            value = OriginalUnknownFloatValue(pass, record, buffer, parameter, properties, requirements);
+                            value = OriginalUnknownNumericValue(pass, record, buffer, parameter, properties, requirements);
                         if (!material && value == null)
                         {
                             Require(bufferName == "$Globals" || originalProps != null && bufferName == LegacyOriginalPropsValueProfile.BufferName
@@ -1786,7 +1787,7 @@ namespace ShaderConversion
                                     ?? (saturationValue = OriginalStarNestSaturationValue(pass, properties, field, size))
                                     ?? (pass.SinglePassBloomFog ? LegacySinglePassBloomFogProfile.Value(field) : null)
                                     ?? OriginalUserUniformValue(pass, record, buffer, parameter, properties, userUniforms)
-                                    ?? OriginalUnknownFloatValue(pass, record, buffer, parameter, properties, requirements)
+                                    ?? OriginalUnknownNumericValue(pass, record, buffer, parameter, properties, requirements)
                                     ?? NativeBindingRequirements.GameValue(semantic, field.ComponentCount, (int)field.NumericType, field.ArrayCount,
                                         pass.UnadmittedGraph, pass.SubShaderIndex, pass.PassIndex, requirements);
                             if (semantic == LegacyCubemapHdrProfile.Semantic)
@@ -2153,7 +2154,7 @@ namespace ShaderConversion
 
         // This fallback supplies no semantic or value. Specialized classifiers run first;
         // their exceptions are not caught or turned into unknown-input descriptors.
-        private static bool IsOriginalUnknownFloat(Pass pass, AssetTypeValueField record, AssetTypeValueField group,
+        private static bool IsOriginalUnknownNumeric(Pass pass, AssetTypeValueField record, AssetTypeValueField group,
             AssetTypeValueField parameter, Dictionary<string, AssetTypeValueField> properties)
         {
             var schema = pass.SourceSchema;
@@ -2164,14 +2165,18 @@ namespace ShaderConversion
                 || pass.Name(Number(group, "m_NameIndex")) != "$Globals"
                     && pass.Name(Number(group, "m_NameIndex")) != LegacyOriginalPropsValueProfile.BufferName) return false;
             string semantic = pass.Name(Number(parameter, "m_NameIndex"));
+            long type = Number(parameter, "m_Type"), width = Number(parameter, "m_Dim");
             return !string.IsNullOrEmpty(semantic) && !IsProperty(semantic, properties)
                 && !semantic.StartsWith("unity_", StringComparison.Ordinal)
                 && !semantic.StartsWith("Unity", StringComparison.Ordinal)
                 && !semantic.StartsWith("glstate_", StringComparison.Ordinal)
                 && !NativeBindingRequirements.HasGameValue(semantic)
                 && semantic != LegacyForwardLightColorProfile.Semantic
-                && Number(parameter, "m_Type") == 0 && Number(parameter, "m_Dim") >= 1 && Number(parameter, "m_Dim") <= 4
-                && Number(parameter, "m_ArraySize") == 0;
+                && Number(parameter, "m_ArraySize") == 0
+                && (type == (int)UnityShaderNumericType.Float32 && width >= 1 && width <= 4
+                    || type == (int)UnityShaderNumericType.Int32 && width == 1
+                        && pass.Name(Number(group, "m_NameIndex")) == "$Globals"
+                        && BundleConverter.IsPackedMeshUserGlobal(semantic) && !StereoBlitResult.IsLightVolumeInput(semantic));
         }
 
         private static bool HasUnownedTextureTransform(Pass pass, AssetTypeValueField record, int stage,
@@ -2204,15 +2209,15 @@ namespace ShaderConversion
             AssetTypeValueField parameter, Dictionary<string, AssetTypeValueField> properties)
             => pass.Name(Number(group, "m_NameIndex")) == "$Globals"
                 && pass.Name(Number(parameter, "m_NameIndex")).EndsWith("_ST", StringComparison.Ordinal)
-                && Number(parameter, "m_Dim") == 4 && IsOriginalUnknownFloat(pass, record, group, parameter, properties);
+                && Number(parameter, "m_Dim") == 4 && IsOriginalUnknownNumeric(pass, record, group, parameter, properties);
 
-        private static string OriginalUnknownFloatValue(Pass pass, AssetTypeValueField record, AssetTypeValueField group,
+        private static string OriginalUnknownNumericValue(Pass pass, AssetTypeValueField record, AssetTypeValueField group,
             AssetTypeValueField parameter, Dictionary<string, AssetTypeValueField> properties,
             List<ShaderRuntimeRequirement> requirements)
         {
-            if (!IsOriginalUnknownFloat(pass, record, group, parameter, properties)) return null;
-            return NativeBindingRequirements.GameValue(pass.Name(Number(parameter, "m_NameIndex")), (int)Number(parameter, "m_Dim"), 0, 0,
-                true, pass.SubShaderIndex, pass.PassIndex, requirements);
+            if (!IsOriginalUnknownNumeric(pass, record, group, parameter, properties)) return null;
+            return NativeBindingRequirements.GameValue(pass.Name(Number(parameter, "m_NameIndex")), (int)Number(parameter, "m_Dim"),
+                (int)Number(parameter, "m_Type"), 0, true, pass.SubShaderIndex, pass.PassIndex, requirements);
         }
 
         private static string OriginalStarNestSaturationValue(Pass pass, Dictionary<string, AssetTypeValueField> properties,

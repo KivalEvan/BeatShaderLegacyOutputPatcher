@@ -13,12 +13,14 @@ namespace ShaderConversion
     {
         private sealed class TextScalePlan
         {
-            private readonly bool mapping;
+            private readonly bool mapping, projectStereo;
+            internal int StereoShaders { get; private set; }
             private readonly HashSet<long> plain;
             internal int NonEmissiveShaders { get; private set; }
 
-            internal TextScalePlan(StereoProgramRepairs repairs)
+            internal TextScalePlan(StereoProgramRepairs repairs, bool fullEyeViews)
             {
+                projectStereo = fullEyeViews && (repairs & StereoProgramRepairs.NativeForwardVariants) != 0;
                 mapping = (repairs & StereoProgramRepairs.UnpackedTextMapping) != 0;
                 if (mapping && (repairs & StereoProgramRepairs.NonEmissiveText) != 0)
                     plain = new HashSet<long>();
@@ -388,6 +390,27 @@ namespace ShaderConversion
                 return count;
             }
 
+            private static bool UsesMaterialAtlas(AssetTypeValueField form, AssetTypeValueField pass, Func<long, string> name)
+            {
+                foreach (var row in Items(Field(pass, "progVertex"), "m_SubPrograms"))
+                    if (Items(row, "m_TextureParams").Count != 0) return false;
+                var properties = CurrentUrpForwardAdapterProof.IndexOriginalSpiProperties(Items(Field(form, "m_PropInfo"), "m_Props"));
+                foreach (var row in Items(Field(pass, "progFragment"), "m_SubPrograms"))
+                {
+                    bool atlas = false;
+                    foreach (var texture in Items(row, "m_TextureParams"))
+                    {
+                        string key = name(Number(texture, "m_NameIndex"));
+                        if (Number(texture, "m_Dim") != 2 || ShaderSerializationSchema.MultisampledTexture(texture) ||
+                            !properties.TryGetValue(key, out var prop) || Number(prop, "m_Type") != 4 ||
+                            Number(Field(prop, "m_DefTexture"), "m_TexDim") != 2) return false;
+                        if (key == "_MainTex") atlas = true;
+                    }
+                    if (!atlas) return false;
+                }
+                return true;
+            }
+
             private void Retarget(AssetTypeValueField tree, string version, CancellationToken token, bool nonEmissive)
             {
                 Require(ShaderSerializationSchema.TryRead(tree, out var schema), "Unknown text serialization");
@@ -434,6 +457,31 @@ namespace ShaderConversion
                     program.Dxbc = DxbcTextScale.Retarget(program.Dxbc, edit.Value.Slot, edit.Value.Offset, mapping);
                     output[edit.Key] = program.Encode();
                 }
+                // The mesh path excludes font-owned passes. Use the corrected glyph
+                // layout for both eyes, retaining it even if stereo is unsupported.
+                bool addedStereo = false;
+                if (projectStereo && !schema.IsPlayer && schema.HasLocalKeywordArrays && schema.EntrySize != 8 &&
+                    names.ContainsValue("UNITY_SINGLE_PASS_STEREO") && !names.ContainsValue("STEREO_INSTANCING_ON") &&
+                    !names.ContainsValue("SHADOWS_SCREEN") && !names.ContainsValue("VERTEXLIGHT_ON") &&
+                    !Field(pass, "m_HasInstancingVariant").AsBool && !ShaderSerializationSchema.ProceduralInstancing(pass))
+                {
+                    try
+                    {
+                        if (UsesMaterialAtlas(Field(tree, "m_ParsedForm"), pass, Name))
+                        {
+                            var copy = pass.Clone();
+                            var projected = new List<byte[]>(output);
+                            if (StereoBlitRule.Append(copy, null, null, projected, doubleWide: true) == StereoBlitStatus.Added)
+                            {
+                                passes[0] = pass = copy;
+                                output = projected;
+                                addedStereo = true;
+                            }
+                        }
+                    }
+                    catch (UnsupportedShaderException) { }
+                    catch (UnsupportedProgramException e) when (e.Kind == ProgramRejectionKind.Unsupported) { }
+                }
                 table.Write(output);
                 var verified = schema.IsPlayer ? Unity2021ShaderSchema.Inspect(tree, out _, converted: true).Entries :
                     ShaderProgramLayout.Read(tree, schema.EntrySize, version, true).TargetPrograms;
@@ -453,6 +501,7 @@ namespace ShaderConversion
                     AppendPair(Array(Field(tags, "tags")), marker, "1");
                 }
                 if (nonEmissive && SuppressEmission(Field(pass, "m_State"))) ++NonEmissiveShaders;
+                if (addedStereo) ++StereoShaders;
 
                 void Inspect(int index, AssetTypeValueField parameters)
                 {

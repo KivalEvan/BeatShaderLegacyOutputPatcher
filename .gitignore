@@ -14,6 +14,7 @@
 !/ShaderConversion/
 !/ShaderConversion.Core/
 !/ShaderConversion.Unity/
+!/ShaderConversion.URP/
 !/ShaderConversion.UrpPassRouting/
 !/docs/
 !/tools/
@@ -32,6 +33,12 @@
 !/verification/release-cases.md
 !/verification/release-checklist.md
 !/verification/ShaderConversion.RegressionTests/
+!/verification/StandaloneUnity/
+/verification/StandaloneUnity/*
+!/verification/StandaloneUnity/README.md
+!/verification/StandaloneUnity/*.py
+!/verification/StandaloneUnity/Editor/
+!/verification/StandaloneUnity/Runtime/
 /tools/*
 !/tools/expand_preview_report.py
 !/tools/package_library.py

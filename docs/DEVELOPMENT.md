@@ -9,13 +9,14 @@ Run commands from the source root in fish. Replace example paths with your local
 | Goal | Prerequisites |
 | --- | --- |
 | Portable libraries, CLI and managed tests | .NET 10 SDK and runtime, plus access to the project's NuGet packages or a populated cache. |
+| [Shared URP inputs](../ShaderConversion.URP/README.md) | Portable prerequisites and Unity 6.3 / URP 17.3 managed references. You can use the target game's Managed directory. |
 | Unity adapter | The portable prerequisites, the target game's `Beat Saber_Data/Managed` assemblies and the [depth shader setup](../ShaderConversion.Unity/README.md#preview-depth-utility). The project restores the .NET Framework 4.7.2 reference assemblies. |
 | Runtime plugin | The adapter inputs, BSIPA's `IPA.Loader.dll` in Managed and `0Harmony.dll` in `Libs`. |
 | Preview plugin or full solution | The runtime inputs plus the preview's TextMeshPro, `IPA.Injector.dll` and `Newtonsoft.Json.dll` references. See [preview setup](../PreviewMod/README.md#build). |
-| [Vivify for Beat Saber 1.47](../Integrations/Vivify/README.md#build-from-source) | The pinned Vivify fork with the supplied patch, game and mod references, and the matching converter pair. This is a separate `net48` build outside the solution. |
+| [Vivify for Beat Saber 1.47](../Integrations/Vivify/README.md#build-from-source) | The pinned Vivify fork with the supplied patch, game and mod references, the matching converter pair and `ShaderConversion.URP.dll`. This is a separate `net48` build outside the solution. |
 | Optional preview scripts | Python and [requirements.txt](../requirements.txt). Keep this environment separate from the game. |
 
-The portable libraries target `netstandard2.0`. The CLI and regression runner target `net10.0`. The Unity adapter, Beat Shader Runtime and the asset preview plugin target `net472`. A .NET 11 SDK with the .NET 10 targeting packs can also build the source. On a machine with only the .NET 11 runtime, the managed tools have been exercised with `env DOTNET_ROLL_FORWARD=Major dotnet run …`. This override applies only to that command.
+The portable libraries target `netstandard2.0`. The CLI and regression runner target `net10.0`. The URP library, Unity adapter, Beat Shader Runtime and the asset preview plugin target `net472`. A .NET 11 SDK with the .NET 10 targeting packs can also build the source. On a machine with only the .NET 11 runtime, the managed tools have been exercised with `env DOTNET_ROLL_FORWARD=Major dotnet run …`. This override applies only to that command.
 
 ## Convert from the command line
 
@@ -58,7 +59,7 @@ dotnet build ShaderConversion.UrpPassRouting -c Release
 dotnet run --no-build --project verification/ShaderConversion.RegressionTests -c Release
 ```
 
-The solution builds seven projects. The second command builds the separate [pass-routing experiment](../ShaderConversion.UrpPassRouting/README.md). Substitute `Debug` consistently to check that configuration. For a portable-only checkout, run the [managed tests](../verification/README.md#managed-regressions) without building the full solution.
+The [solution](../ShaderConversion.sln) includes the shared URP library. The second command builds the separate [pass-routing experiment](../ShaderConversion.UrpPassRouting/README.md). Substitute `Debug` consistently to check that configuration. For a portable-only checkout, run the [managed tests](../verification/README.md#managed-regressions) without building the full solution.
 
 For a narrower build, run only the applicable command.
 
@@ -71,11 +72,22 @@ dotnet build PreviewMod -c Release -p:BeatSaberDir="$game"
 
 For repeated development builds, the [adapter](../ShaderConversion.Unity/ShaderConversion.Unity.csproj.user.example) and [preview](../PreviewMod/AssetBundlePreview.csproj.user.example) have example property files. Copy one beside its project, remove the `.example` suffix and edit the copy. Keep local paths out of distributed sources. [Release builds](../Directory.Build.targets) map compiler source paths to repository-relative paths unless the caller provides a `PathMap`. Debug builds retain local paths for debugging.
 
+### Shared URP library
+
+Build this project for any mod that consumes a stereo scene plan. It has no plugin dependency or separate shader build. From the repository root in fish, run
+
+```fish
+set game "/absolute/path/to/Beat Saber"
+dotnet build ShaderConversion.URP -c Release "-p:BeatSaberDir=$game"
+```
+
+The project builds the portable library from source by default. To link a prebuilt converter pair, supply its directory via `-p:BSLOPLibs=/absolute/path/to/Libs`. The URP output is `ShaderConversion.URP/bin/Release/net472/ShaderConversion.URP.dll`. Stage [one matching set](../ShaderConversion.URP/README.md#build-and-install) in the player's `Libs` directory. The portable SDK and prefab packages have their own dependency lists.
+
 ### Vivify preview
 
-Follow the [separate build instructions](../Integrations/Vivify/README.md#build-from-source) for `Integrations/Vivify/Vivify.csproj`. Supply the patched checkout through `VivifyDir`, the game through `BeatSaberDir` and, if needed, an alternate mod reference directory through `PluginsDir`. The integration calls the managed converter directly and owns its URP passes. It requires neither `ShaderConversion.Unity.dll` nor `BeatShaderRuntime.dll`.
+Follow the [separate build instructions](../Integrations/Vivify/README.md#build-from-source) for `Integrations/Vivify/Vivify.csproj`. Supply the patched checkout through `VivifyDir`, the game through `BeatSaberDir` and, if needed, an alternate mod reference directory through `PluginsDir`. The integration calls the managed converter and schedules the shared URP inputs alongside its own effects. It requires neither `ShaderConversion.Unity.dll` nor `BeatShaderRuntime.dll`.
 
-Use a single converter pair for all consumers in the same game. See the [Vivify setup check](VIVIFY.md#read-the-setup-log) to confirm which loading path ran.
+Use one matching converter pair and one copy of the URP library across the game. See the [Vivify setup check](VIVIFY.md#read-the-setup-log) to confirm which loading path ran.
 
 ## Optional tooling
 

@@ -28,13 +28,18 @@ namespace ShaderConversion
             private PrefixSlot witness;
             private AssetTypeValueField preparedProducer;
 
-            private static bool HasReservedMode(AssetTypeValueField pass)
+            private static bool HasReservedMode(AssetTypeValueField pass, string mode = OpaqueColorPrefix.LightMode)
             {
-                static bool Reserved(AssetTypeValueField owner) => !owner["m_Tags"].IsDummy &&
-                    Items(Field(owner, "m_Tags"), "tags").Any(tag =>
-                        Text(tag, "first").Equals("LightMode", StringComparison.OrdinalIgnoreCase) &&
-                        Text(tag, "second").Equals(OpaqueColorPrefix.LightMode, StringComparison.OrdinalIgnoreCase));
-                return Reserved(pass) || Reserved(Field(pass, "m_State"));
+                return Reserved(pass, mode) || Reserved(Field(pass, "m_State"), mode);
+
+                static bool Reserved(AssetTypeValueField owner, string expected)
+                {
+                    if (owner["m_Tags"].IsDummy) return false;
+                    foreach (var tag in Items(Field(owner, "m_Tags"), "tags"))
+                        if (Text(tag, "first").Equals("LightMode", StringComparison.OrdinalIgnoreCase) &&
+                            Text(tag, "second").Equals(expected, StringComparison.OrdinalIgnoreCase)) return true;
+                    return false;
+                }
             }
 
             internal void ResolvePrefix(Dictionary<string, long> addresses, IReadOnlyList<StereoBlit> draws)
@@ -56,19 +61,32 @@ namespace ShaderConversion
                     }
                     producers.Add(id, new PrefixSlot());
                 }
+                if (linked != null)
+                    foreach (var pair in linked)
+                        if (pair.Key == reader || producers.ContainsKey(pair.Key)) pair.Value.Rejected = true;
                 foreach (var draw in draws)
-                    if (draw.Material != null && addresses.TryGetValue(draw.Material, out long id) && PrefixOwner(id))
-                    {
-                        Prefix = null;
-                        return;
-                    }
+                {
+                    if (draw.Material == null || !addresses.TryGetValue(draw.Material, out long id)) continue;
+                    if (LinkedGroup(id) is LayerGroup group) group.Rejected = true;
+                    if (id == reader || producers.ContainsKey(id)) { Prefix = null; return; }
+                }
             }
 
-            internal bool PrefixOwner(long id) => id == reader || producers.ContainsKey(id);
+            private LayerGroup LinkedGroup(long id) =>
+                linked != null && linked.TryGetValue(id, out var group) && !group.Rejected ? group : null;
+
+            internal bool PrefixOwner(long id) => id == reader || producers.ContainsKey(id) || LinkedGroup(id) != null;
 
             private void RecordPrefixMaterial(long shader, long id, AssetTypeValueField material)
             {
-                if (!PrefixOwner(id)) return;
+                if (LinkedGroup(id) is LayerGroup group)
+                {
+                    if (Items(material, "disabledShaderPasses").Count != 0 || Items(material, "stringTagMap").Count != 0 ||
+                        Field(material, "m_EnableInstancingVariants").AsBool) group.Rejected = true;
+                    else group.Slots[id].Material = material;
+                    return;
+                }
+                if (id != reader && !producers.ContainsKey(id)) return;
                 if (Items(material, "disabledShaderPasses").Count != 0 || Items(material, "stringTagMap").Count != 0 ||
                     Field(material, "m_EnableInstancingVariants").AsBool ||
                     (id != reader && producerShader != 0 && shader != producerShader))
@@ -82,15 +100,26 @@ namespace ShaderConversion
 
             internal void ObservePrefixOwner(long id, AssetClassID type, string pointer, string path, AssetFileInfo info)
             {
+                bool mesh = type == AssetClassID.MeshRenderer && pointer == "Material" && path == "/m_Materials/Array/0";
+                if (LinkedGroup(id) is LayerGroup group)
+                {
+                    if (!mesh || !group.Owners.Remove((id, info.PathId))) group.Rejected = true;
+                    else AddRenderer(group.Slots[id]);
+                    return;
+                }
+
                 var slot = id == reader ? witness : producers[id];
-                // Only the automatically discovered group can enumerate every
-                // renderer of a repeated material. Explicit requests stay unique.
+                // Explicit requests and the original witness must have a single owner.
                 bool grouped = layerOwners != null && id != reader;
-                if (type != AssetClassID.MeshRenderer || pointer != "Material" || path != "/m_Materials/Array/0" ||
-                    (grouped ? !layerOwners.Remove((id, info.PathId)) : slot.Renderer != null))
+                if (!mesh || (grouped ? !layerOwners.Remove((id, info.PathId)) : slot.Renderer != null))
                     Prefix = null;
-                else if (slot.Renderer == null) slot.Renderer = info;
-                else (slot.AdditionalRenderers ??= new()).Add(info);
+                else AddRenderer(slot);
+
+                void AddRenderer(PrefixSlot target)
+                {
+                    if (target.Renderer == null) target.Renderer = info;
+                    else (target.AdditionalRenderers ??= new()).Add(info);
+                }
             }
 
             internal void RecordPrefixShader(long id, AssetTypeValueField value)
@@ -99,6 +128,38 @@ namespace ShaderConversion
             }
 
             internal bool TryPreparePrefix(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member,
+                StereoBlitResult result, byte[] original, Action<AssetFileInfo, AssetTypeValueField> commit)
+            {
+                int mandatory = producers.Count;
+                if (linked != null)
+                {
+                    foreach (var pair in linked)
+                    {
+                        var group = pair.Value;
+                        if (pair.Key != group.Reader || group.Rejected || group.Owners.Count != 0) continue;
+                        foreach (var slot in group.Slots)
+                        {
+                            var value = slot.Value;
+                            if (value.Material == null || assets.file.GetAssetInfo(slot.Key).Replacer != null ||
+                                value.Renderer == null || value.Renderer.Replacer != null) group.Rejected = true;
+                            if (value.AdditionalRenderers != null)
+                                foreach (var info in value.AdditionalRenderers)
+                                    if (info.Replacer != null) group.Rejected = true;
+                        }
+                        if (!group.Rejected)
+                            foreach (var slot in group.Slots)
+                                if (slot.Key != group.Reader) producers.Add(slot.Key, slot.Value);
+                    }
+                }
+                if (TryCommitPrefix(manager, assets, member, result, original, commit)) return true;
+                if (mandatory == producers.Count) return false;
+                // A failed combined edit has not committed any objects.
+                foreach (var pair in linked)
+                    if (!pair.Value.Rejected) producers.Remove(pair.Key);
+                return TryCommitPrefix(manager, assets, member, result, original, commit);
+            }
+
+            private bool TryCommitPrefix(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member,
                 StereoBlitResult result, byte[] original, Action<AssetFileInfo, AssetTypeValueField> commit)
             {
                 var file = assets.file;
@@ -161,14 +222,23 @@ namespace ShaderConversion
                 {
                     if (renderer == null || renderer.Replacer != null) return false;
                     var tree = manager.GetBaseField(assets, renderer);
-                    return Items(tree, "m_Materials").Count == 1 && Field(tree, "m_Enabled").AsBool &&
-                        Number(Field(tree, "m_StaticBatchInfo"), "subMeshCount") == 0 &&
-                        Number(tree, "m_SortingLayerID") == 0 && Number(tree, "m_SortingOrder") == 0 &&
-                        (tree["m_RendererPriority"].IsDummy || Number(tree, "m_RendererPriority") == 0);
+                    return OrdinaryMesh(tree);
                 }
             }
 
-            private static bool IsLayerProducer(AssetTypeValueField pass)
+            private static bool OrdinaryMesh(AssetTypeValueField tree) =>
+                Items(tree, "m_Materials").Count == 1 && Number(Field(tree, "m_StaticBatchInfo"), "subMeshCount") == 0 &&
+                UnsortedRenderer(tree);
+
+            private static bool UnsortedRenderer(AssetTypeValueField tree) =>
+                Field(tree, "m_Enabled").AsBool &&
+                Number(tree, "m_SortingLayerID") == 0 && Number(tree, "m_SortingOrder") == 0 &&
+                (tree["m_RendererPriority"].IsDummy || Number(tree, "m_RendererPriority") == 0);
+
+            private static bool IsLayerProducer(AssetTypeValueField pass) =>
+                HasLayerBlend(pass, 10) && HasIndependentColorInputs(pass);
+
+            private static bool HasLayerBlend(AssetTypeValueField pass, int destination)
             {
                 if (Number(pass, "m_Type") != 0 || Number(pass, "m_ProgramMask") != 6 ||
                     ShaderSerializationSchema.ProceduralInstancing(pass) ||
@@ -176,12 +246,16 @@ namespace ShaderConversion
                 var state = Field(pass, "m_State");
                 var blend = Field(state, "rtBlend0");
                 if (!Fixed(state, "zWrite", 0) || !Fixed(state, "alphaToMask", 0) || !Fixed(state, "zTest", 4) ||
-                    Field(state, "rtSeparateBlend").AsBool || !Fixed(blend, "srcBlend", 5) || !Fixed(blend, "destBlend", 10) ||
-                    !Fixed(blend, "blendOp", 0) || !Fixed(blend, "colMask", 15) ||
+                    Field(state, "rtSeparateBlend").AsBool || !Fixed(blend, "srcBlend", 5) || !Fixed(blend, "destBlend", destination) ||
+                    !Fixed(blend, "blendOp", 0) ||
                     !DirectionalLightingPlan.KeepsStencil(Field(state, "stencilOp")) ||
                     !DirectionalLightingPlan.KeepsStencil(Field(state, "stencilOpFront")) ||
                     !DirectionalLightingPlan.KeepsStencil(Field(state, "stencilOpBack"))) return false;
-                return HasIndependentColorInputs(pass);
+                // Producers replace a complete RGBA layer. A retained additive
+                // companion may mask channels, but must also add its alpha.
+                return destination == 1
+                    ? Fixed(blend, "srcBlendAlpha", 5) && Fixed(blend, "destBlendAlpha", 1) && Fixed(blend, "blendOpAlpha", 0)
+                    : Fixed(blend, "colMask", 15);
             }
 
             private static bool HasIndependentColorInputs(AssetTypeValueField pass)

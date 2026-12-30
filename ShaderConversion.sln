@@ -8,6 +8,8 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion", "ShaderC
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.Unity", "ShaderConversion.Unity\ShaderConversion.Unity.csproj", "{35BC4364-C573-50AF-9534-EE00055DC759}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.URP", "ShaderConversion.URP\ShaderConversion.URP.csproj", "{4FE7B79B-314F-4E89-9376-B43020CE994C}"
+EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ConversionCli", "ConversionCli\ConversionCli.csproj", "{A323FD49-FA9C-5983-B255-3FF303852832}"
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "AssetBundlePreview", "PreviewMod\AssetBundlePreview.csproj", "{087C2EFE-1419-5484-8E4F-675969CCC072}"
@@ -35,9 +37,13 @@ Global
 		{A6CB236A-1EF7-522D-9255-3FD9ACD78235}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{A6CB236A-1EF7-522D-9255-3FD9ACD78235}.Release|Any CPU.Build.0 = Release|Any CPU
 		{35BC4364-C573-50AF-9534-EE00055DC759}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4FE7B79B-314F-4E89-9376-B43020CE994C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{35BC4364-C573-50AF-9534-EE00055DC759}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4FE7B79B-314F-4E89-9376-B43020CE994C}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{35BC4364-C573-50AF-9534-EE00055DC759}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4FE7B79B-314F-4E89-9376-B43020CE994C}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{35BC4364-C573-50AF-9534-EE00055DC759}.Release|Any CPU.Build.0 = Release|Any CPU
+		{4FE7B79B-314F-4E89-9376-B43020CE994C}.Release|Any CPU.Build.0 = Release|Any CPU
 		{A323FD49-FA9C-5983-B255-3FF303852832}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{A323FD49-FA9C-5983-B255-3FF303852832}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A323FD49-FA9C-5983-B255-3FF303852832}.Release|Any CPU.ActiveCfg = Release|Any CPU

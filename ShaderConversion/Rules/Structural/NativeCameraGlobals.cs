@@ -14,7 +14,7 @@ namespace ShaderConversion
     internal static class NativeCameraGlobals
     {
         private const string Globals = "$Globals";
-        internal static bool IsSource(string name) => name == "UnityPerCamera" || name == "UnityPerFrame";
+        internal static bool IsSource(string name) => name == "UnityPerCamera" || name == "UnityPerFrame" || name == "UnityFog";
 
         // Keep the actual target names so a private draw can reject a property
         // block shadowing an engine input without reparsing the Shader.
@@ -37,6 +37,12 @@ namespace ShaderConversion
         internal static int[] Readable(AssetTypeValueField buffer, Func<long, string> name, bool stereo,
             Dictionary<string, AssetTypeValueField> properties)
         {
+            if (name(Number(buffer, "m_NameIndex")) == "UnityFog")
+            {
+                var fog = LegacyFogLayoutProfile.Readable(buffer, name, properties);
+                Require(fog != null, "Unqualified native camera fog fields");
+                return fog;
+            }
             int[] masks = new int[checked((int)Number(buffer, "m_Size") / 16)];
             foreach (var parameter in Items(buffer, "m_VectorParams"))
             {
@@ -84,11 +90,11 @@ namespace ShaderConversion
         // Work on the destination clone only. UnityBindings still checks the full
         // untouched source envelope before replacing these groups in one edit.
         internal static NativeGlobalLayout Merge(AssetTypeValueField record, Func<long, string> name,
-            Func<string, long> index, List<BufferBindingEdit> edits, int version, bool includeQualifiedFog = false)
+            Func<string, long> index, List<BufferBindingEdit> edits, int version)
         {
             var groups = Items(record, "m_ConstantBuffers");
             string Name(AssetTypeValueField field) => name(Number(field, "m_NameIndex"));
-            bool Moves(AssetTypeValueField field) => IsSource(Name(field)) || includeQualifiedFog && Name(field) == "UnityFog";
+            bool Moves(AssetTypeValueField field) => IsSource(Name(field));
             var sources = groups.Where(Moves).ToList();
             if (sources.Count == 0) return null;
 

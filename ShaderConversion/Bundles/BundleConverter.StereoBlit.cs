@@ -140,7 +140,9 @@ namespace ShaderConversion
                 StereoRenderingInputs.NativeTransparentDepth | StereoRenderingInputs.OpaqueDepthPrepass |
                 StereoRenderingInputs.ProjectedSpotCookie | StereoRenderingInputs.LayeredSceneColor |
                 StereoRenderingInputs.OffscreenLighting | StereoRenderingInputs.OffscreenSelfSampling |
-                StereoRenderingInputs.FullscreenOpaqueDepth | StereoRenderingInputs.ReflectionLighting;
+                StereoRenderingInputs.FullscreenOpaqueDepth | StereoRenderingInputs.ReflectionLighting |
+                StereoRenderingInputs.OpaqueCaptureOrder | StereoRenderingInputs.FullscreenDepthNormals |
+                StereoRenderingInputs.TransparentParticleColor;
             if ((availableInputs & (StereoRenderingInputs.PunctualLighting | StereoRenderingInputs.DirectionalLighting))
                 == StereoRenderingInputs.PunctualLighting)
                 throw new ArgumentException("Punctual passes require the directional base path", nameof(availableInputs));
@@ -207,15 +209,22 @@ namespace ShaderConversion
                 using var addressFacts = directional?.NativeVariants == true ? Core.DxbcAddressRequestScope.Begin() : null;
                 var captures = prepareSceneColor ? new SceneColorPlan(repairStaticEyes, sharedViewport)
                     { Prefix = prefix, ShadowProfile = shadowProfile, Directional = directional, ForegroundPrefabs = foregroundPrefabs,
+                      AdditionalForeground = prefix == null && sharedViewport && deferOpaqueReaders && !member.Endianness &&
+                          (availableInputs & StereoRenderingInputs.OpaqueCaptureOrder) != 0
+                          ? sceneCompatibility.OpaqueForeground ?? System.Array.Empty<string>() : null,
                       CheckTrailQueue = directional?.NativeVariants == true && unlit &&
                           (programRepairs & StereoProgramRepairs.NativeParticlePasses) != 0,
+                      LateParticles = sharedViewport && repairStaticEyes && (availableInputs & StereoRenderingInputs.TransparentParticleColor) != 0,
                       AllowBlitDepth = sharedViewport && draws.Count != 0 && (availableInputs & StereoRenderingInputs.FullscreenOpaqueDepth) != 0,
                       DiscoverLayers = prefix == null && sharedViewport && (availableInputs & StereoRenderingInputs.LayeredSceneColor) != 0,
-                      TextScale = (programRepairs & StereoProgramRepairs.LegacyTextScale) != 0 ? new TextScalePlan(programRepairs) : null,
+                      TextScale = (programRepairs & StereoProgramRepairs.LegacyTextScale) != 0 ? new TextScalePlan(programRepairs, sharedViewport && repairStaticEyes) : null,
                       Repairs = programRepairs &
                         (StereoProgramRepairs.LayerParity | StereoProgramRepairs.CameraArrayBounds |
                          StereoProgramRepairs.PreferPhysicalCameraEye | StereoProgramRepairs.PointTopology) } : null;
                 SortedDictionary<long, SortedDictionary<int, List<int>>> groups;
+                HashSet<long> blendOwners;
+                var normalsOverrides = sharedViewport && draws.Count != 0 &&
+                    (availableInputs & StereoRenderingInputs.FullscreenDepthNormals) != 0 ? new HashSet<long>() : null;
                 var records = (programRepairs & StereoProgramRepairs.OrderedLightRecordCamera) != 0
                     ? OrderedLightRecords.TryFind(manager, assets, member, token) : null;
                 try
@@ -227,7 +236,7 @@ namespace ShaderConversion
                         return result;
                     }
                     groups = BlitOwners(manager, assets, member, draws, result.Status, captures, records,
-                        sceneCompatibility, availableInputs, token);
+                        sceneCompatibility, availableInputs, normalsOverrides, token, out blendOwners);
                     captures?.Apply(manager, assets, member, result, deferOpaqueReaders, token);
                 }
                 catch (UnsupportedShaderException e) when (prepareSceneColor)
@@ -250,6 +259,9 @@ namespace ShaderConversion
                 directional?.ValidatePackedUnshadowedScene(manager, assets, token);
                 result.DirectionalLighting = directional?.Apply(file, member, CommitObject, token);
                 directional?.PublishFeedbackTargets(result);
+                if (captures?.SkyArchive != null && directional?.EnclosingRenderer is long outer && outer != 0)
+                    result.OrderedEnclosingSky = captures.OrderEnclosingSky(manager, assets, member, outer,
+                        sceneCompatibility.EnclosingSky, CommitObject, token);
                 result.RepairedEyeShaders += directional?.RepairedEyeShaders ?? 0;
                 result.UnlitForwardPasses = directional?.UnlitPasses ?? 0;
                 result.PreservedGlobalPasses = directional?.NativeGlobalPasses ?? 0;
@@ -270,6 +282,8 @@ namespace ShaderConversion
                         result.RequiredInputs |= StereoRenderingInputs.ProjectedSpotCookie;
                 }
                 SortedSet<string> depthMaterials = null;
+                List<int> normalsReaders = null;
+                List<string> blends = null;
                 foreach (var group in groups)
                 {
                     token.ThrowIfCancellationRequested();
@@ -299,17 +313,19 @@ namespace ShaderConversion
                             {
                                 token.ThrowIfCancellationRequested();
                                 var entry = draws[draw.Value[0]];
-                                if ((uint)entry.Pass >= (uint)passes.Count) continue;
+                                if (entry.AdditionalColors != null || (uint)entry.Pass >= (uint)passes.Count) continue;
                                 try
                                 {
                                     var outcome = PackedStereoBlitRule.Prepare(shader, passes[entry.Pass], member.UnityVersion,
                                         entry, inspection, member.Endianness, approvedPackedHistories,
-                                        out var preparedShader, out var aliases);
+                                        entry.UseDepthNormals && normalsOverrides != null && !normalsOverrides.Contains(group.Key),
+                                        out var preparedShader, out var aliases, out bool readsDepthNormals);
                                     if (preparedShader != null) replacement = preparedShader;
                                     foreach (int request in draw.Value)
                                     {
                                         result.Status[request] = outcome;
                                         result.PackedArrays[request] = aliases;
+                                        if (readsDepthNormals) (normalsReaders ??= new List<int>()).Add(request);
                                     }
                                 }
                                 catch (UnsupportedShaderException) { }
@@ -329,16 +345,22 @@ namespace ShaderConversion
                         var programs = new List<byte[]>(layout.TargetPrograms);
                         int initial = programs.Count;
                         int aligned = 0;
+                        bool retainedGlobal = false;
                         var required = StereoRenderingInputs.None;
                         foreach (var draw in group.Value)
                         {
                             token.ThrowIfCancellationRequested();
                             var entry = draws[draw.Value[0]];
                             if ((uint)entry.Pass >= (uint)passes.Count) continue;
+                            if (entry.AdditionalColors != null && entry.AdditionalColors.Any(color =>
+                                !DirectionalLightingPlan.IsUserGlobal(color) || StereoBlitResult.IsLightVolumeInput(color) ||
+                                NativeBindingRequirements.Texture(color, 2) != null || properties.ContainsKey(color) ||
+                                ShaderSerializationSchema.NonModifiableTextures(shader).Any(t => Text(t, "first") == color))) continue;
                             int mark = programs.Count;
                             var pass = passes[entry.Pass];
                             var copy = pass.Clone();
                             StereoBlitStatus outcome;
+                            bool blendsCamera = false;
                             bool depth = entry.UseOpaqueDepth && captures?.BlitDepthReaders?.Contains(group.Key) == true &&
                                 passes.Count == 1 && !properties.Keys.Any(StereoBlitResult.IsNativeTransparentDepthInput) &&
                                 !ShaderSerializationSchema.NonModifiableTextures(shader).Any(t => StereoBlitResult.IsNativeTransparentDepthInput(Text(t, "first")));
@@ -352,7 +374,29 @@ namespace ShaderConversion
                                 // An otherwise shared shader has permission for this private alias only.
                                 if (result.Status[draw.Value[0]] == StereoBlitStatus.Shared) continue;
                                 if (depth) copy = pass.Clone();
-                                try { outcome = StereoBlitRule.Append(copy, entry.Source, properties, programs, repairStaticEyes: repairStaticEyes); }
+                                // Keep the authored name and type, without inferring an alias or a value.
+                                bool HasLightMode(AssetTypeValueField field) => !field["m_Tags"].IsDummy &&
+                                    Items(Field(field, "m_Tags"), "tags").Any(t => Text(t, "first").Equals("LightMode", StringComparison.OrdinalIgnoreCase));
+                                var state = Field(pass, "m_State");
+                                bool keep = directional?.NativeVariants == true && unlit && passes.Count == 1 &&
+                                    (programRepairs & StereoProgramRepairs.PreserveUnlitGlobals) != 0 &&
+                                    !Field(state, "lighting").AsBool && !HasLightMode(pass) && !HasLightMode(state);
+                                bool RetainUniform(string name)
+                                {
+                                    if (!DirectionalLightingPlan.IsUserGlobal(name) || StereoBlitResult.IsLightVolumeInput(name)) return false;
+                                    retainedGlobal = true;
+                                    return true;
+                                }
+                                try
+                                {
+                                    const int CullBack = 2, SrcColor = 3, OneMinusSrcColor = 6;
+                                    bool checkBlend = entry.CheckCameraBlend && blendOwners?.Contains(group.Key) == true &&
+                                        passes.Count == 1 && draw.Value.Count == 1 && group.Value.Count == 1 && !entry.HasAdditionalColors &&
+                                        DirectionalLightingPlan.HasFixedBlendState(state, CullBack, 0, SrcColor, OneMinusSrcColor) &&
+                                        !ShaderSerializationSchema.NonModifiableTextures(shader).Any(t => Text(t, "first") == entry.Source);
+                                    outcome = StereoBlitRule.Append(copy, entry.Source, properties, programs, checkBlend, out blendsCamera,
+                                        repairStaticEyes: repairStaticEyes, retainUniform: keep ? RetainUniform : null, additionalColors: entry.AdditionalColors);
+                                }
                                 catch (UnsupportedShaderException)
                                 {
                                     programs.RemoveRange(mark, programs.Count - mark);
@@ -372,6 +416,8 @@ namespace ShaderConversion
                                 passes[entry.Pass] = copy;
                                 required |= StereoRenderingInputs.FullscreenCamera;
                             }
+                            if (blendsCamera && mark == programs.Count)
+                                (blends ??= new()).Add(entry.Material);
                             foreach (int request in draw.Value) result.Status[request] = outcome;
                         }
                         if (initial == programs.Count) continue;
@@ -382,6 +428,7 @@ namespace ShaderConversion
                             RequirePreserved(programs[i].SequenceEqual(reread[i]), "Fullscreen program replay mismatch");
                         CommitObject(info, shader);
                         result.AlignedFullscreenLayers += aligned;
+                        if (retainedGlobal) result.PreservedGlobalPasses++;
                         result.RequiredInputs |= required;
                         if ((required & StereoRenderingInputs.FullscreenOpaqueDepth) != 0)
                             foreach (int request in group.Value[0])
@@ -393,13 +440,28 @@ namespace ShaderConversion
                             foreach (int request in draw.Value) result.Status[request] = StereoBlitStatus.Unsupported;
                     }
                 }
+                if (blends != null) result.CameraBlendMaterials = blends.ToArray();
                 if (depthMaterials != null) result.FullscreenDepthMaterials = depthMaterials.ToArray();
+                if (normalsReaders != null)
+                {
+                    var readers = new List<(string, int)>(normalsReaders.Count);
+                    foreach (int request in normalsReaders)
+                        if (result.Status[request] == StereoBlitStatus.PreservedStereoSelectors)
+                            readers.Add((draws[request].Material, draws[request].Pass));
+                    if (readers.Count != 0)
+                    {
+                        result.FullscreenDepthNormalsReaders = readers.ToArray();
+                        result.RequiredInputs |= StereoRenderingInputs.FullscreenDepthNormals;
+                    }
+                }
                 if (records != null) result.OrderedLightRecordEmitters = records.TryApply(source, CommitObject, sceneCompatibility.LightRecords);
                 if (captures?.TextScale != null)
                 {
                     result.RetargetedTextShaders = captures.TextScale.Apply(manager, assets, member, CommitObject, token);
                     result.NonEmissiveTextShaders = captures.TextScale.NonEmissiveShaders;
+                    result.RepairedEyeShaders += captures.TextScale.StereoShaders;
                 }
+                captures?.FinishOpaqueOrder(manager, assets, member, result, source, CommitObject, token);
                 if (captures?.Prefix != null)
                     result.DrawBeforeOpaqueCopy = captures.TryPreparePrefix(manager, assets, member, result, source, CommitObject);
                 if (result.DrawBeforeOpaqueCopy && captures.DiscoverLayers)
@@ -438,8 +500,10 @@ namespace ShaderConversion
         private static SortedDictionary<long, SortedDictionary<int, List<int>>> BlitOwners(AssetsManager manager,
             AssetsFileInstance assets, MemberSnapshot member, IReadOnlyList<StereoBlit> draws,
             StereoBlitStatus[] status, SceneColorPlan captures, OrderedLightRecords records,
-            StereoSceneCompatibility scene, StereoRenderingInputs inputs, CancellationToken token)
+            StereoSceneCompatibility scene, StereoRenderingInputs inputs, HashSet<long> normalsOverrides, CancellationToken token,
+            out HashSet<long> blendOwners)
         {
+            blendOwners = null;
             var addresses = new Dictionary<string, long>(StringComparer.Ordinal);
             var file = assets.file;
             var roots = file.GetAssetsOfType(AssetClassID.AssetBundle);
@@ -457,9 +521,11 @@ namespace ShaderConversion
                         Number(pointer, "m_PathID") : 0;
                 }
             }
+            if (scene.EnclosingSky != null && roots.Count == 1 && captures?.Directional != null)
+                captures.SkyArchive = archive;
             if (captures?.DiscoverLayers == true && roots.Count == 1)
-                captures.FindLayers(manager, assets, member, archive, addresses, token);
-            if (captures?.ForegroundPrefabs?.Count > 0 && !captures.Empty && roots.Count == 1)
+                captures.FindLayers(manager, assets, member, archive, addresses, scene.CaptureBackground, token);
+            if (captures?.HasForeground == true && !captures.Empty && roots.Count == 1)
                 captures.FindForeground(member, archive, addresses, token);
             captures?.ResolvePrefix(addresses, draws);
             var directional = captures?.Directional;
@@ -475,14 +541,41 @@ namespace ShaderConversion
             var shared = new HashSet<long>();
             var ownerCounts = new Dictionary<long, int>();
             var requestedOwners = new Dictionary<long, HashSet<long>>();
+            Dictionary<long, HashSet<string>> extraColors = null;
+            Dictionary<long, string> blendMaterials = null;
+            for (int i = 0; i < draws.Count; ++i)
+            {
+                var draw = draws[i];
+                if (draw.CheckCameraBlend && draw.Pass == 0 && roots.Count == 1 &&
+                    addresses.TryGetValue(draw.Material, out long mat) && mat != 0)
+                    (blendMaterials ??= new())[mat] = draw.Material;
+                if (draw.AdditionalColors == null || !addresses.TryGetValue(draw.Material, out long owner) || owner == 0) continue;
+                extraColors ??= new Dictionary<long, HashSet<string>>();
+                if (!extraColors.TryGetValue(owner, out var globals))
+                    extraColors.Add(owner, globals = new HashSet<string>(StringComparer.Ordinal));
+                globals.UnionWith(draw.AdditionalColors);
+            }
+            captures?.CheckParticleOrder(file);
+            // The host has classified uses by address. A second key bypasses that proof.
+            if (blendMaterials != null)
+                foreach (var pair in Items(archive, "m_Container"))
+                {
+                    var ptr = Field(Field(pair, "second"), "asset");
+                    long mat = Number(ptr, "m_PathID");
+                    if (Number(ptr, "m_FileID") == 0 && blendMaterials.TryGetValue(mat, out var name) && Text(pair, "first") != name)
+                        blendMaterials.Remove(mat);
+                }
             foreach (var info in file.GetAssetsOfType(AssetClassID.Material))
             {
                 token.ThrowIfCancellationRequested();
                 var material = manager.GetBaseField(assets, info);
+                directional?.ObserveLayeredMaterialTag(material);
                 captures?.Directional?.ObserveMonoMeshMaterial(material);
                 captures?.RecordForegroundMaterial(info.PathId, material);
                 var shader = Field(material, "m_Shader");
                 long id = Number(shader, "m_PathID");
+                if (captures?.LateParticles == true)
+                    captures.ObserveParticleOrder(Number(shader, "m_FileID") == 0 ? id : 0, info.PathId, material);
                 if (captures?.CheckTrailQueue == true)
                 {
                     captures.ObserveTrailMaterial(Number(shader, "m_FileID") == 0 ? id : 0, info.PathId, material);
@@ -494,10 +587,26 @@ namespace ShaderConversion
                 ownerCounts.TryGetValue(id, out int ownerCount);
                 ownerCounts[id] = ownerCount + 1;
                 materials.Add(info.PathId, id);
+                if (blendMaterials?.ContainsKey(info.PathId) == true && !Field(material, "m_EnableInstancingVariants").AsBool &&
+                    Items(material, "disabledShaderPasses").Count == 0 && Items(material, "stringTagMap").Count == 0)
+                    (blendOwners ??= new()).Add(id);
+                HashSet<string> globals = null;
+                if (extraColors?.TryGetValue(info.PathId, out globals) == true || normalsOverrides != null)
+                    foreach (var map in Field(material, "m_SavedProperties").Children)
+                        if (map.FieldName is "m_TexEnvs" or "m_Floats" or "m_Colors" or "m_Ints")
+                            foreach (var pair in ShaderFields.Array(map).Children)
+                            {
+                                string name = Text(pair, "first");
+                                if (globals?.Contains(name) == true) shared.Add(id);
+                                if (PackedStereoBlitRule.IsDepthNormalsInput(name))
+                                    normalsOverrides?.Add(id);
+                            }
                 if (captures?.BlitDepthReaders?.Contains(id) == true &&
                     (skyboxMaterials?.Contains(info.PathId) == true || !DirectionalLightingPlan.IsOpaqueDepthMaterial(material)))
                     captures.BlitDepthReaders.Remove(id);
                 captures?.RecordOwner(id, info.PathId, material, skyboxMaterials?.Contains(info.PathId) == true);
+                if (captures?.TracksParticleColor(id) == true && (roots.Count != 1 || addresses.ContainsValue(info.PathId)))
+                    captures.ExcludeParticleColor(id);
                 directional?.RecordEmissiveMaterial(info, material, id);
             }
             var groups = new SortedDictionary<long, SortedDictionary<int, List<int>>>();
@@ -517,7 +626,8 @@ namespace ShaderConversion
                 {
                     var first = draws[list[0]];
                     if (first.Source != draw.Source || first.BindPackedArrayAliases != draw.BindPackedArrayAliases
-                        || first.PackedHistory != draw.PackedHistory || first.UseOpaqueDepth != draw.UseOpaqueDepth) shared.Add(shader);
+                        || first.PackedHistory != draw.PackedHistory || first.UseOpaqueDepth != draw.UseOpaqueDepth ||
+                        !(first.AdditionalColors ?? System.Array.Empty<string>()).SequenceEqual(draw.AdditionalColors ?? System.Array.Empty<string>())) shared.Add(shader);
                 }
                 list.Add(i);
                 if (ownerCounts[shader] > 1)
@@ -589,6 +699,11 @@ namespace ShaderConversion
                     {
                         if (collect)
                             textScale.ObserveLink(member, type, info.PathId, field, external, id);
+                        if (id != 0 && captures?.LateParticles == true && pointerType == "Material" &&
+                            IsArrayEntry(field, "/m_Materials/Array/"))
+                            captures.CheckParticleSlot(id, external == 0 && materials.ContainsKey(id) &&
+                                (type is AssetClassID.MeshRenderer or AssetClassID.SkinnedMeshRenderer || IsNativeStreamRenderer(type))
+                                    ? rendererData ??= manager.GetBaseField(assets, info) : null);
                         if (external != 0 || id == 0) return;
                         if (directional?.TracksEmissiveMaterial(id) == true)
                         {
@@ -617,6 +732,10 @@ namespace ShaderConversion
                             if (captures?.IsForegroundMaterial(id) == true)
                                 captures.ObserveForegroundOwner(type, id, pointerType, field, info.PathId,
                                     type == AssetClassID.MeshRenderer ? rendererData ??= manager.GetBaseField(assets, info) : null);
+                            if (captures?.TracksOpaqueReader(shader) == true)
+                                captures.ObserveOpaqueOwner(id, pointerType, field,
+                                    type is AssetClassID.MeshRenderer or AssetClassID.ParticleSystemRenderer
+                                        ? rendererData ??= manager.GetBaseField(assets, info) : null);
                             if (captures?.Prefix != null && captures.PrefixOwner(id))
                                 captures.ObservePrefixOwner(id, type, pointerType, field, info);
                             if (captures?.TracksTrail(id) == true)
@@ -624,6 +743,10 @@ namespace ShaderConversion
                                     field == "/m_Materials/Array/1" && (eligibleOwner ??= HasMaterialArray(template))
                                         ? rendererData ??= manager.GetBaseField(assets, info) : null);
                             captures?.RecordMaterialReference(shader);
+                            if (captures?.TracksParticleColor(shader) == true)
+                                captures.ObserveParticleColor(shader, id, type == AssetClassID.ParticleSystemRenderer &&
+                                    pointerType == "Material" && field == "/m_Materials/Array/0"
+                                        ? rendererData ??= manager.GetBaseField(assets, info) : null);
                             if (directional != null)
                             {
                                 bool slot = pointerType == "Material" && IsArrayEntry(field, "/m_Materials/Array/");
@@ -636,7 +759,12 @@ namespace ShaderConversion
                                 {
                                     if (slot && type is AssetClassID.MeshRenderer or AssetClassID.SkinnedMeshRenderer or AssetClassID.ParticleSystemRenderer &&
                                         (eligibleOwner ??= HasMaterialArray(template)))
-                                        directional.RecordUnbakedMeshOwner(shader, type, rendererData ??= manager.GetBaseField(assets, info), field);
+                                    {
+                                        rendererData ??= manager.GetBaseField(assets, info);
+                                        if (directional.NeedsLayeredMeshOwner(shader))
+                                            directional.RecordLayeredRenderer(shader, type, info.PathId, rendererData);
+                                        directional.RecordUnbakedMeshOwner(shader, type, rendererData, field, info.PathId);
+                                    }
                                     else if (type == AssetClassID.AnimationClip && pointerType == "Object" &&
                                         IsArrayEntry(field, "/m_ClipBindingConstant/pptrCurveMapping/Array/") &&
                                         (eligibleOwner ??= HasOnlyRendererMaterialCurves(manager.GetBaseField(assets, info), materials,
@@ -672,6 +800,9 @@ namespace ShaderConversion
                                     {
                                         if (directional.NeedsMeshLayers || directional.HasFeedback(shader))
                                             meshLayer ??= DirectionalLightingPlan.MeshLayer(manager, assets,
+                                                rendererData ??= manager.GetBaseField(assets, info));
+                                        if (directional.NeedsLayeredMeshOwner(shader))
+                                            directional.RecordLayeredRenderer(shader, type, info.PathId,
                                                 rendererData ??= manager.GetBaseField(assets, info));
                                         directional.RecordRenderer(shader, type, meshLayer ?? uint.MaxValue, id);
                                     }

@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <Version>0.1.0</Version>
+    <NoStdLib>true</NoStdLib>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <Managed Condition="'$(GameManagedDir)' != ''">$(GameManagedDir)</Managed>
+    <Managed Condition="'$(Managed)' == ''">$(BeatSaberDir)/Beat Saber_Data/Managed</Managed>
+    <FrameworkPathOverride>$(Managed)</FrameworkPathOverride>
+    <DebugType>none</DebugType>
+    <Deterministic>true</Deterministic>
+    <BSLOPLibs Condition="'$(BSLOPLibs)' == ''">$(ShaderConversionReferenceDir)</BSLOPLibs>
+  </PropertyGroup>
+  <Target Name="CheckInputs" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(Managed)/Unity.RenderPipelines.Universal.Runtime.dll')" Text="Set BeatSaberDir or GameManagedDir to supply Unity 6.3 / URP 17.3 managed assemblies." />
+    <Error Condition="'$(BSLOPLibs)' != '' And (!Exists('$(BSLOPLibs)/ShaderConversion.dll') Or !Exists('$(BSLOPLibs)/ShaderConversion.Core.dll'))" Text="Supply both matching portable binaries in BSLOPLibs." />
+  </Target>
+  <ItemDefinitionGroup>
+    <Reference Private="false" />
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ShaderConversion/ShaderConversion.csproj" Condition="'$(BSLOPLibs)' == ''" Private="false" />
+    <Reference Include="$(BSLOPLibs)/ShaderConversion.dll;$(BSLOPLibs)/ShaderConversion.Core.dll" Condition="'$(BSLOPLibs)' != ''" />
+    <Reference Include="mscorlib" HintPath="$(Managed)/mscorlib.dll" />
+    <Reference Include="$(Managed)/netstandard.dll;$(Managed)/System.dll;$(Managed)/System.Core.dll;$(Managed)/System.Runtime.dll;$(Managed)/System.Memory.dll" />
+    <Reference Include="$(Managed)/UnityEngine.CoreModule.dll;$(Managed)/UnityEngine.VRModule.dll;$(Managed)/UnityEngine.XRModule.dll" />
+    <Reference Include="$(Managed)/Unity.RenderPipelines.Core.Runtime.dll;$(Managed)/Unity.RenderPipelines.Universal.Runtime.dll" />
+  </ItemGroup>
+</Project>
