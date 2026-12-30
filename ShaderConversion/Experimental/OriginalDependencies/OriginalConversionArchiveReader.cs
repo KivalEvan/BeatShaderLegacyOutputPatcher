@@ -357,6 +357,11 @@ namespace ShaderConversion.Experimental.OriginalDependencies
             uint? dictionarySize = null)
         {
             // The bundled 3.0.5 SevenZip API consumes five properties followed by a raw stream, not the .lzma size header.
+            if (!dictionarySize.HasValue && NativeLzma.Available)
+            {
+                using var block = new MemoryStream(input, at, packed, false);
+                if (NativeLzma.TryDecode(block, packed, output, size, token)) return;
+            }
             var decoder = new SevenZip.Compression.LZMA.Decoder();
             var properties = PreparedSerializedFile.Slice(input, at, 5);
             if (dictionarySize.HasValue) PreparedSerializedFile.Put(properties, 1, dictionarySize.Value, 4, false);

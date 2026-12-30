@@ -41,6 +41,8 @@ The diagram follows the general converter. It requires at least one accepted Sha
 
 [BundleConverter](../ShaderConversion/Bundles/BundleConverter.cs) snapshots the options and input array. `ConvertAsync` performs this copy before it returns the task, then queues the conversion on a worker. Do not mutate the array during the snapshot. The default limits are 256 MiB of source data and 512 MiB of decompressed bundle data. They must be positive. Oversized input is rejected before a second large array is allocated. These limits do not cap total process memory.
 
+On 64-bit hosts, [NativeLzma](../ShaderConversion/Bundles/NativeLzma.cs) can stream a single LZMA data block through liblzma 5. The dependency reader also uses it for eligible individual blocks. The host can supply a native library resolvable as `liblzma` (for example, `liblzma.dll` or `liblzma.so`). The managed decoder remains available when the library is missing or the block uses unsupported properties. Set `AppContext.SetSwitch("BSLOP.DisableNativeLzma", true)` before first use to force managed decoding. A malformed block rejected during native decoding fails the conversion. The measurement counter `decompression.lzma.native-blocks` counts completed native decodes.
+
 If the asset declares a Unity checksum, [check the original bytes](../ShaderConversion/README.md#bundles-with-a-declared-unity-checksum) before making any changes. The converter verifies rewritten objects and preserved data separately. Never pass the source CRC to Unity when loading the converted bytes.
 
 By default [BundleUpdater](../ShaderConversion/Bundles/BundleUpdater.cs) retains scripts. With `StripScripts` it removes MonoScript and MonoBehaviour objects and repairs supported references first. This loses script-driven effects. A later rejection withholds the intermediate output. Preservation checks start from the input after any requested stripping.
@@ -159,6 +161,8 @@ The [program reader](../ShaderConversion/Programs/) maps stage records to byteco
 A report ties the decision back to the serialized object. Stage occurrences distinguish a shared program from the passes that use it. A rejected Shader records ordered `RuleAttempts` where the dispatcher tried multiple alternatives.
 
 For an eligible expanded preparation, up to two shader tables can be compressed concurrently. The writer applies the results in archive order and copies unchanged object payloads directly. Complete standalone preparation can keep a verified expanded image for later stages. A partial preparation uses a verified packed predecessor to identify the exact objects it must hold.
+
+The standalone archive writer uses fast LZ4 for 128 KiB data blocks. It retains high compression when the configured output limit might require it. Shader tables and the archive directory still use high compression. Fast compression can increase the packed size.
 
 ### 5. Reopen and verify
 

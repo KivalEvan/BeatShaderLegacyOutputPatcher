@@ -589,13 +589,59 @@ namespace ShaderConversion
                     using (var stream = new LimitedStream(limit + MaximumDirectoryMetadataSizeBytes + AdditionalArchiveAllowanceBytes, context))
                     using (var writer = new AssetsFileWriter(stream))
                     {
-                        bundle.Unpack(writer);
+                        if (!TryUnpackLzma(bundle, writer, token)) bundle.Unpack(writer);
                         return stream.OpenRead();
                     }
                 }
                 finally { bundle.DataReader = original; }
             }
         }
+
+        // Keep AssetsTools.NET's mixed-block reader. For a single streamed LZMA block
+        // publish the same unpacked wrapper directly into our bounded, chunked store.
+        private static bool TryUnpackLzma(AssetBundleFile bundle, AssetsFileWriter writer, CancellationToken token)
+        {
+            var blocks = bundle.BlockAndDirInfo.BlockInfos;
+            if (blocks.Length != 1 || blocks[0].GetCompressionType() != 1 || !NativeLzma.Available) return false;
+            var block = blocks[0];
+            var original = bundle.Header;
+            var storage = new AssetBundleFSHeader
+            {
+                Flags = AssetBundleFSHeaderFlags.HasDirectoryInfo |
+                    (original.FileStreamHeader.Flags & AssetBundleFSHeaderFlags.BlockInfoNeedPaddingAtStart),
+                CompressedSize = original.FileStreamHeader.DecompressedSize,
+                DecompressedSize = original.FileStreamHeader.DecompressedSize
+            };
+            var header = new AssetBundleHeader
+            {
+                Signature = original.Signature, Version = original.Version,
+                GenerationVersion = original.GenerationVersion, EngineVersion = original.EngineVersion,
+                FileStreamHeader = storage
+            };
+            long dataAt = header.GetFileDataOffset();
+            storage.TotalFileSize = dataAt + block.DecompressedSize;
+            var directory = new AssetBundleBlockAndDirInfo
+            {
+                BlockInfos = new[] { new AssetBundleBlockInfo
+                {
+                    CompressedSize = block.DecompressedSize, DecompressedSize = block.DecompressedSize,
+                    Flags = (ushort)(block.Flags & ~63)
+                } },
+                DirectoryInfos = bundle.BlockAndDirInfo.DirectoryInfos
+            };
+            writer.BigEndian = true;
+            header.Write(writer);
+            if (header.Version >= 7) writer.Align16();
+            directory.Write(writer);
+            if ((storage.Flags & AssetBundleFSHeaderFlags.BlockInfoNeedPaddingAtStart) != 0) writer.Align16();
+            bundle.DataReader.Position = 0;
+            if (writer.Position == dataAt && NativeLzma.TryDecode(bundle.DataReader.BaseStream,
+                block.CompressedSize, writer.BaseStream, block.DecompressedSize, token)) return true;
+            writer.BaseStream.SetLength(0);
+            writer.Position = 0;
+            return false;
+        }
+
         internal static byte[] WriteBundle(AssetBundleFile bundle, long limit, CancellationToken token, string context = null)
             => WriteBundleCore(bundle, limit + MaximumDirectoryMetadataSizeBytes + AdditionalArchiveAllowanceBytes, limit + MaximumDirectoryMetadataSizeBytes + AdditionalArchiveAllowanceBytes,
                 token, context == null ? null : context + " write", context == null ? null : context + " pack", normalizeHeader: true);
@@ -636,8 +682,8 @@ namespace ShaderConversion
             return stream.OpenRead();
         }
 
-        // Preserve the existing independent 128KiB LZ4-HC archive convention, using the
-        // already referenced codec and reusable buffers without per-block managed HC tables.
+        // Preserve independent 128KiB LZ4 blocks, using the
+        // existing codec and reusable buffers.
         private static byte[] PackLz4(AssetBundleFile raw, long maximum, CancellationToken token)
             => PackLz4Core(raw, maximum, token, null);
         internal static byte[] PackExpandedBundle(AssetBundleFile raw, long maximum, CancellationToken token)
@@ -668,7 +714,10 @@ namespace ShaderConversion
                 // Keep only payload in scratch; assemble the header/directory at exact final
                 // positions without reserving unused space or invoking the legacy file-backed packer.
                 scratch.SetLength(0); scratch.Position = 0;
-                WriteArchiveBlocks(source, scratch, blocks, blockBytes, token);
+                // A tight producer limit may require the previous HC ratio. Incompressible
+                // blocks are stored raw, so the expanded payload bounds the fast path.
+                bool tightLimit = dataBytes + headerBytes + LZ4Codec.MaximumOutputSize(MaximumDirectoryMetadataSizeBytes) > maximum;
+                WriteArchiveBlocks(source, scratch, blocks, blockBytes, token, tightLimit);
                 var info = DirectoryBytes(); var encoded = new byte[LZ4Codec.MaximumOutputSize(info.Length)];
                 int infoSize = LZ4Codec.Encode(info, 0, info.Length, encoded, 0, encoded.Length, LZ4Level.L09_HC);
                 Require(infoSize > 0, "LZ4 archive directory encoding failed.");
@@ -686,8 +735,9 @@ namespace ShaderConversion
         }
 
         private static void WriteArchiveBlocks(Stream source, Stream target, AssetBundleBlockInfo[] blocks,
-            int blockBytes, CancellationToken token)
+            int blockBytes, CancellationToken token, bool highCompression)
         {
+            var level = highCompression ? LZ4Level.L09_HC : LZ4Level.L00_FAST;
             const int maximumWorkers = 4;
             const int blocksPerWorker = 4;
             const int parallelBlockThreshold = 32;
@@ -708,7 +758,7 @@ namespace ShaderConversion
                     token.ThrowIfCancellationRequested();
                     var block = batch[i];
                     block.PackedSize = LZ4Codec.Encode(block.Input, 0, block.Size, block.Output, 0,
-                        block.Output.Length, LZ4Level.L09_HC);
+                        block.Output.Length, level);
                 }
             }
 

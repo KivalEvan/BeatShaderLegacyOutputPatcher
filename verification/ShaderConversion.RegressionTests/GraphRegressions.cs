@@ -34,18 +34,21 @@ internal static class GraphRegressions
         });
         run("UnityFS stores an equal-size LZ4 block as raw bytes for the player", () =>
         {
-            // This literal run and 13-byte zero tail compress to exactly their input size with LZ4HC.
-            byte[] data = new byte[540 + 13];
-            for (int i = 0; i < 270; i++)
-                BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(i * 2), (ushort)i);
-            using var input = new MemoryStream(data);
-            using var output = new MemoryStream();
-            var blocks = new AssetsTools.NET.AssetBundleBlockInfo[1];
-            Invoke(typeof(BundleScriptStripper).GetMethod("WriteArchiveBlocks", All)!, null,
-                input, output, blocks, 128 * 1024, CancellationToken.None);
-            Check(blocks[0].Flags == 0 && blocks[0].CompressedSize == data.Length &&
-                blocks[0].DecompressedSize == data.Length && output.ToArray().SequenceEqual(data),
-                "Unity treats equal-size storage as raw even if the directory declares compression.");
+            // Each literal run and zero tail encodes to exactly its input length with the selected codec.
+            foreach (var (words, tail, highCompression) in new[] { (769, 15, false), (270, 13, true) })
+            {
+                byte[] data = new byte[words * 2 + tail];
+                for (int i = 0; i < words; i++)
+                    BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(i * 2), (ushort)i);
+                using var input = new MemoryStream(data);
+                using var output = new MemoryStream();
+                var blocks = new AssetsTools.NET.AssetBundleBlockInfo[1];
+                Invoke(typeof(BundleScriptStripper).GetMethod("WriteArchiveBlocks", All)!, null,
+                    input, output, blocks, 128 * 1024, CancellationToken.None, highCompression);
+                Check(blocks[0].Flags == 0 && blocks[0].CompressedSize == data.Length &&
+                    blocks[0].DecompressedSize == data.Length && output.ToArray().SequenceEqual(data),
+                    "Unity treats equal-size storage as raw even if the directory declares compression.");
+            }
         });
         run("UnityFS content CRC follows physical member ranges across block boundaries", () =>
         {
