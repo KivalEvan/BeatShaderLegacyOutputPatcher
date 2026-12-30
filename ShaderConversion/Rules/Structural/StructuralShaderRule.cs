@@ -13,11 +13,23 @@ namespace ShaderConversion
         private enum StereoMode { Mono, Sps, Spi, Multiview }
         private sealed class Variant
         {
-            internal AssetTypeValueField Record;
-            internal long[] Global, Local;
-            internal long HardwareTier;
-            internal StereoMode Mode;
-            internal bool ObjectInstanced;
+            internal readonly AssetTypeValueField Record;
+            internal readonly int SourceIndex;
+            internal readonly long[] Global, Local;
+            internal readonly long HardwareTier;
+            internal readonly StereoMode Mode;
+            internal readonly bool ObjectInstanced;
+
+            internal Variant(AssetTypeValueField record, int sourceIndex, long[] global, long[] local,
+                long hardwareTier, StereoMode mode, bool objectInstanced)
+            {
+                Record = record; SourceIndex = sourceIndex; Global = global; Local = local;
+                HardwareTier = hardwareTier; Mode = mode; ObjectInstanced = objectInstanced;
+            }
+
+            internal bool IsAtSourceIndex(Stage stage)
+                => SourceIndex < stage.Array.Children.Count && ReferenceEquals(stage.Array.Children[SourceIndex], Record);
+
             internal bool Stereo => Mode == StereoMode.Sps;
             internal string Family(long eye) => ShaderHardwareTierPairing.Family(HardwareTier, Global.Where(i => i != eye), Local);
         }
@@ -77,6 +89,34 @@ namespace ShaderConversion
                 var index = checked(highest + 1); RequireLimit(index <= int.MaxValue, "Shader name index overflow");
                 NameMap.Add(index, value); AppendPair(Names, value, (int)index); return index;
             }
+        }
+
+        // Each attempt owns its writable metadata, including every name map and
+        // stage array. Original rows stay in authored order and are never edited.
+        // Only a newly derived row gets a deep copy in PatchCore.
+        internal static AssetTypeValueField CopyCandidate(AssetTypeValueField tree)
+        {
+            static AssetTypeValueField CopyArray(AssetTypeValueField field,
+                Func<AssetTypeValueField, AssetTypeValueField> copyItem)
+                => field.TemplateField.IsArray ? CopyBranch(field, copyItem)
+                    : CopyBranch(field, child => child.TemplateField.IsArray
+                        ? CopyBranch(child, copyItem) : child.Clone());
+
+            static AssetTypeValueField CopyStageField(AssetTypeValueField field)
+                => field.FieldName == "m_SubPrograms" ? CopyArray(field, static row => row) : field.Clone();
+
+            static AssetTypeValueField CopyPassField(AssetTypeValueField field)
+                => field.FieldName == "progVertex" || field.FieldName == "progFragment" || field.FieldName == "progGeometry"
+                    ? CopyBranch(field, CopyStageField) : field.Clone();
+
+            static AssetTypeValueField CopySubShaderField(AssetTypeValueField field)
+                => field.FieldName == "m_Passes" ? CopyArray(field, static pass => CopyBranch(pass, CopyPassField)) : field.Clone();
+
+            static AssetTypeValueField CopyFormField(AssetTypeValueField field)
+                => field.FieldName == "m_SubShaders" ? CopyArray(field, static sub => CopyBranch(sub, CopySubShaderField)) : field.Clone();
+
+            return CopyBranch(tree, static field => field.FieldName == "m_ParsedForm"
+                ? CopyBranch(field, CopyFormField) : field.Clone());
         }
 
         internal static ShaderRewrite Patch(AssetTypeValueField tree, string version, bool addTags, bool deferProgramTable = false)
@@ -212,8 +252,8 @@ namespace ShaderConversion
             var subshaders = Items(form, "m_SubShaders");
             // Known malformed input cannot hide behind a missing material field,
             // selector, or other feature rejection in this exact source schema.
-            bool knownLayoutValidated = version == "2018.1.6f1" || version == "2019.3.15f1";
-            if (knownLayoutValidated || retainObjectInstancing) ShaderInputValidation.ValidateKnownLayout(tree, version, replayLayout);
+            bool knownLayoutValidated = retainObjectInstancing || version == "2018.1.6f1" || version == "2019.3.15f1";
+            if (knownLayoutValidated) ShaderInputValidation.ValidateKnownLayout(tree, version, replayLayout);
             bool singlePassBloomFog = LegacySinglePassBloomFogProfile.IsCandidate(tree, version);
             bool bloomFog = !singlePassBloomFog && LegacyBloomFogProfile.IsCandidate(tree, version);
             bool particleFamily = LegacyProceduralParticleProfile.IsOwnerShape(tree, version);
@@ -227,15 +267,18 @@ namespace ShaderConversion
             bool packedCaptureSibling = LegacyPackedCaptureProfile.IsVersionSiblingCandidate(tree, version);
             if (packedCaptureSibling) LegacyPackedCaptureProfile.RequireVersionSiblingOwner(tree, version);
             var layout = replayLayout;
+            UnityProgram[] envelopes = null;
             bool hasCubemap = entrySize == 8 && HasCubemapVariant(subshaders, keywordField);
             if (hasCubemap)
             {
                 // Known buffer errors must not hide behind an unsupported keyword,
                 // dependency, or camera profile in this newly admitted family.
                 layout = layout ?? ShaderProgramLayout.Read(tree, entrySize, version);
-                foreach (var bytes in layout.TargetPrograms)
+                envelopes = new UnityProgram[layout.TargetPrograms.Count];
+                for (int index = 0; index < envelopes.Length; index++)
                 {
-                    var validation = D3D11ProgramRetargeter.ValidateConstantBufferAccesses(UnityProgram.Parse(bytes).Dxbc);
+                    envelopes[index] = UnityProgram.Parse(layout.TargetPrograms[index]);
+                    var validation = D3D11ProgramRetargeter.ValidateConstantBufferAccesses(envelopes[index].Dxbc);
                     if (validation.RejectionKind != ProgramRejectionKind.Unsupported)
                         RequireProgram(validation.RejectionKind, "Cubemap DXBC: " + string.Join("; ", validation.Diagnostics));
                 }
@@ -387,7 +430,7 @@ namespace ShaderConversion
             Require(!retainObjectInstancing || passes.Any(pass => pass.RetainedObjectInstancing),
                 "Retained object-instancing selection needs an authored INSTANCING_ON cohort");
             var original = layout.TargetPrograms;
-            var envelopes = original.Select(UnityProgram.Parse).ToArray();
+            envelopes ??= original.Select(UnityProgram.Parse).ToArray();
             for (var index = 0; index < original.Count; index++)
             {
                 RequireValid(LegacyUnlitRule.HasCompatibleEnvelope(schema, envelopes[index].Version), "Subprogram envelope cannot round-trip in the declared Unity schema");
@@ -507,7 +550,8 @@ namespace ShaderConversion
                     foreach (var variant in stage.Variants.Where(v => !v.Stereo).Concat(stage.Stereo))
                     {
                         if (cubeIndex >= 0 && variant.Global.Contains(cubeIndex)) continue;
-                        var source = variant.Record; var record = source.Clone(); var envelope = envelopes[(int)Number(source, "m_BlobIndex")].Clone();
+                        var source = variant.Record;
+                        var envelope = envelopes[(int)Number(source, "m_BlobIndex")];
                         var edits = new List<BufferBindingEdit>(); var arrays = new HashSet<string>(StringComparer.Ordinal);
                         RequireLimit(variant.Global.Length + variant.Local.Length < 256, "Compatibility keyword would exceed the variant keyword limit");
                         var cubemap = variant.Global.Concat(variant.Local).Any(k => pass.Name(k) == CubemapKeyword);
@@ -519,11 +563,12 @@ namespace ShaderConversion
                         var stageBuffers = runtimeBuffers.CreateScope();
                         var plan = Plan(source, stage.Kind, variant.Stereo, cubemap, pass, properties, edits, arrays, stageBuffers, requirements, envelope.Dxbc, out bool surfaceMetaValidated);
                         stageBuffers.RequireCompatibleBindings();
+                        var record = source.Clone();
                         var globals = native ? NativeCameraGlobals.Merge(record, pass.Name, pass.Index, edits, envelope.Version) : null;
                         if (native)
                             NativeCameraGlobals.CollectInputs(record, pass.Name, properties, nativeBuffers, nativeFields);
                         if (globals != null) nativeBanks += edits.Count(e => e.ReplacementGroup != null && NativeCameraGlobals.IsSource(e.SourceName));
-                        envelope.Bindings = UnityBindings.Rewrite(envelope, source, pass.Name, edits, arrays, plan.ProceduralParticle);
+                        var bindings = UnityBindings.Rewrite(envelope, source, pass.Name, edits, arrays, plan.ProceduralParticle);
                         var converted = globals == null ? D3D11ProgramRetargeter.Convert(envelope.Dxbc, plan)
                             : D3D11ProgramRetargeter.ConvertWithNativeGlobals(envelope.Dxbc, plan, globals);
                         RequireProgram(converted.RejectionKind, (stage.Kind == 1 ? "Vertex" : stage.Kind == 0 ? "Fragment" : "Geometry") + " DXBC: " + string.Join("; ", converted.Diagnostics));
@@ -544,7 +589,6 @@ namespace ShaderConversion
                                 "Unfulfilled depth-target and scheduling obligation: preserve this original pass's depth convention, depth/stencil attachment (including the correct SPI eye slice), viewport depth range, comparison/write state, draw conditions and timing. The original scalar depth writes, arithmetic and discard/control paths are retained; do not replace them with interpolated position depth or a color-only draw. No native depth-target service or runtime admission is supplied.",
                                 pass.SubShaderIndex, pass.PassIndex));
                         converted.Report.AssociatePrograms((int)Number(source, "m_BlobIndex"), envelope.Dxbc, converted.Program);
-                        envelope.Dxbc = converted.Program;
                         var keywords = new string[envelope.Keywords.Length + (native ? 0 : 1)];
                         for (int index = 0; index < envelope.Keywords.Length; index++)
                         {
@@ -552,7 +596,7 @@ namespace ShaderConversion
                             keywords[index] = keyword == Sps ? Spi : keyword;
                         }
                         if (!native) keywords[keywords.Length - 1] = Compatibility;
-                        envelope.Keywords = keywords;
+                        var target = envelope.WithVariant(converted.Program, bindings, keywords);
                         foreach (var edit in edits) if (edit.ReplacementGroup == null) ApplyBufferEdit(record, pass, edit);
                         foreach (var texture in Items(record, "m_TextureParams").Where(t => arrays.Contains(pass.Name(Number(t, "m_NameIndex"))))) SetNumber(Field(texture, "m_Dim"), 5);
                         foreach (var keyword in Items(record, keywordField)) if (Number(keyword) == pass.StereoIndex) SetNumber(keyword, pass.SpiIndex);
@@ -564,8 +608,8 @@ namespace ShaderConversion
                             Require(!OriginalSourceInlineSamplers.HasOpaqueDescriptor(source) && stageBuffers.Snapshot().Count == 0
                                 && (requirements.Count == 0 && arrays.Count == 0 || depthInputs),
                                 "Native camera stage needs additional producers");
-                            UnityBindings.Validate(envelope, record, pass.Name);
-                            var bounds = D3D11ProgramRetargeter.ValidateConstantBufferAccesses(envelope.Dxbc);
+                            UnityBindings.Validate(target, record, pass.Name);
+                            var bounds = D3D11ProgramRetargeter.ValidateConstantBufferAccesses(target.Dxbc);
                             RequireProgram(bounds.RejectionKind, "Native camera binding: " + string.Join("; ", bounds.Diagnostics));
                         }
                         else
@@ -580,14 +624,13 @@ namespace ShaderConversion
                             | (1L << 11) | (stage.Kind == 1 ? 1L << 21 : 0) | (arrays.Count > 0 ? 1L << 10 : 0));
                         if (native)
                         {
-                            records.Add(record); output.Add(envelope.Encode()); conversions.Add(converted.Report);
+                            records.Add(record); output.Add(target.Encode()); conversions.Add(converted.Report);
                             continue;
                         }
-                        int sourceRecordIndex = stage.Array.Children.IndexOf(source);
-                        RequireValid(sourceRecordIndex >= 0, "Structural source occurrence is absent from its authored stage");
+                        RequireValid(variant.IsAtSourceIndex(stage), "Structural source occurrence is absent from its authored stage");
                         var occurrence = new StructuralShaderStageOccurrence(pass.SubShaderIndex, pass.PassIndex,
                             converted.Report.Stage, variant.Stereo, checked((int)Number(source, "m_BlobIndex")), output.Count,
-                            sourceRecordIndex, records.Count, source.WriteToByteArray(false), record.WriteToByteArray(false), stageBuffers.Snapshot());
+                            variant.SourceIndex, records.Count, source.WriteToByteArray(false), record.WriteToByteArray(false), stageBuffers.Snapshot());
                         occurrences.Add(occurrence);
                         if (OriginalSourceInlineSamplers.HasOpaqueDescriptor(source))
                             requirements.Add(new ShaderRuntimeRequirement("OriginalStructuralInlineSampler",
@@ -595,7 +638,7 @@ namespace ShaderConversion
                                 "UNFULFILLED exact original encoded inline-sampler state for this source/added occurrence. Preserve every signed descriptor bit, ordered serialized entry, slot, compiled sampler declaration, unchanged Unity-envelope binding and native state/ownership/lifetime. Descriptor zero is retained source data, not permission to substitute a default sampler. No filter/address/comparison interpretation, replacement, generic provider, state precedence, native producer or runtime admission is supplied.",
                                 pass.SubShaderIndex, pass.PassIndex)
                                 { StructuralInlineSampler = new OriginalStructuralInlineSamplerData(occurrence, OriginalSourceInlineSamplers.Read(source)) });
-                        records.Add(record); output.Add(envelope.Encode()); conversions.Add(converted.Report);
+                        records.Add(record); output.Add(target.Encode()); conversions.Add(converted.Report);
                     }
                     ReplaceArray(stage.Array, records);
                 }
@@ -653,8 +696,8 @@ namespace ShaderConversion
                             stage.Original.Where(variant => variant.ObjectInstanced).Select(variant =>
                             {
                                 int index = checked((int)Number(variant.Record, "m_BlobIndex"));
-                                int record = stage.Array.Children.IndexOf(variant.Record);
-                                RequirePreserved(record >= 0 && !occurrences.Any(occurrence => occurrence.SubShaderIndex == pass.SubShaderIndex
+                                int record = variant.SourceIndex;
+                                RequirePreserved(variant.IsAtSourceIndex(stage) && !occurrences.Any(occurrence => occurrence.SubShaderIndex == pass.SubShaderIndex
                                     && occurrence.PassIndex == pass.PassIndex && occurrence.Stage == (stage.Kind == 1 ? "Vertex" : "Fragment")
                                     && occurrence.OriginalRecordIndex == record),
                                     "A retained object-instanced record became a compatibility conversion source");
@@ -676,12 +719,12 @@ namespace ShaderConversion
                         {
                             string kind = stage.Kind == 1 ? "Vertex" : stage.Kind == 0 ? "Fragment" : "Geometry";
                             int originalIndex = checked((int)Number(variant.Record, "m_BlobIndex"));
-                            int recordIndex = stage.Array.Children.IndexOf(variant.Record);
+                            int recordIndex = variant.SourceIndex;
                             var compatibility = occurrences.SingleOrDefault(occurrence => occurrence.SubShaderIndex == pass.SubShaderIndex
                                 && occurrence.PassIndex == pass.PassIndex && occurrence.Stage == kind
                                 && occurrence.OriginalRecordIndex == recordIndex);
                             bool source = !variant.ObjectInstanced && (variant.Mode == StereoMode.Mono || variant.Mode == StereoMode.Sps);
-                            RequirePreserved(recordIndex >= 0 && (compatibility != null) == source,
+                            RequirePreserved(variant.IsAtSourceIndex(stage) && (compatibility != null) == source,
                                 "Original stereo-mode record has no exact compatibility occurrence association");
                             return new OriginalStereoModeStageData(pass.SubShaderIndex, pass.PassIndex, kind,
                                 OriginalMode(variant.Mode),
@@ -759,8 +802,10 @@ namespace ShaderConversion
                 if (!array.Children.Any(layout.IsTarget)) { Require(descriptor.Item2 == 2, "Missing vertex or fragment programs"); continue; }
                 RequireLimit(array.Children.Count <= 1024, "Stage variant limit exceeded");
                 var variants = new List<Variant>();
-                foreach (var record in array.Children.Where(layout.IsTarget))
+                for (int sourceIndex = 0; sourceIndex < array.Children.Count; sourceIndex++)
                 {
+                    var record = array.Children[sourceIndex];
+                    if (!layout.IsTarget(record)) continue;
                     var global = Items(record, keywordField).Select(Number).ToArray(); var local = entrySize == 8 ? new long[0] : Items(record, "m_LocalKeywordIndices").Select(Number).ToArray();
                     var all = global.Concat(local).Select(pass.Name).ToArray();
                     RequireLimit(all.Length <= 256, "Invalid variant keywords");
@@ -806,8 +851,8 @@ namespace ShaderConversion
                         Require(modes.Length <= 1, "Simultaneous original stereo-mode keywords are unsupported");
                         mode = modes.Length == 0 ? StereoMode.Mono : modes[0] == Sps ? StereoMode.Sps : modes[0] == Spi ? StereoMode.Spi : StereoMode.Multiview;
                     }
-                    variants.Add(new Variant { Record = record, Global = global, Local = local, HardwareTier = tier, Mode = mode,
-                        ObjectInstanced = global.Any(index => pass.Name(index) == "INSTANCING_ON") });
+                    variants.Add(new Variant(record, sourceIndex, global, local, tier, mode,
+                        global.Any(index => pass.Name(index) == "INSTANCING_ON")));
                 }
                 var original = variants;
                 // Prove camera coverage with the object selector still present. Only

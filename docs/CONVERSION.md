@@ -61,6 +61,10 @@ A member containing Shaders needs the supported serialized type tree. The [depen
 
 The [standalone dispatcher](../ShaderConversion/Rules/Legacy/LegacyUnlitRule.cs) reads the storage schema, engine version, keyword tables, stage records and compiled programs. A failed attempt cannot leave edits in the tree used by the next rule.
 
+Each [structural attempt](../ShaderConversion/Rules/Structural/StructuralShaderRule.cs) owns its name maps, pass metadata and stage arrays. It reads the original vertex, fragment and geometry records in place and clones a record before editing it. The recorded source position includes foreign and repeated entries, even when conversion selects only some variants. The authored-primary retry can clear dependencies and the fallback name on private branches before dispatch. Player and tessellation retries keep independent trees.
+
+For a standalone Shader, reading and rewriting share a bounded DXBC parsing scope. The converter releases it before walking local dependencies. Reusing structural validation for identical bytes still requires independent checks of buffer accesses, Unity bindings, stage links and the current conversion plan.
+
 During rule selection, the converter can reuse a completed [layout check](../ShaderConversion/Serialization/ShaderInputValidation.cs) for a copy of the current Shader. The Unity version, templates, ordered children and field values must still match the original. Changed candidates, preservation-only checks and checks with a separately decoded layout run independently. The measurement counter `conversion.shader-layout.validation-hits` records reuse. Each rule still checks its own eligibility and stage links.
 
 | Observed layout | Selection |

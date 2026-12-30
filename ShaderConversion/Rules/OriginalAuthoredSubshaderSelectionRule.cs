@@ -144,7 +144,13 @@ namespace ShaderConversion
                 fallbackBytes = fallbackField.WriteToByteArray(bigEndian);
 
             // Clear only the analysis copy so existing ABI/program rules can qualify every complete own pass.
-            var candidate = original.Clone();
+            // Legacy dispatch creates a private rewrite before editing any passes.
+            // Only the declarations cleared below need independent storage here.
+            var candidate = schema.IsPlayer || tessellatedSource ? original.Clone()
+                : CopyBranch(original, field => field == rootField ? field.Clone()
+                    : field == form ? CopyBranch(form, child =>
+                        child == parsedField || child == fallbackField ? child.Clone() : child)
+                    : field);
             if (!tessellatedSource)
             {
                 ReplaceArray(Array(Field(candidate, "m_Dependencies")), new List<AssetTypeValueField>());

@@ -15,7 +15,7 @@ namespace ShaderConversion
             // Preserve the complete source-map/channel prefix and fixed envelope header across the pair.
             // Each original code prologue is retained independently; no meaning is inferred for differing opaque prologue words.
             int channels = BitConverter.ToInt32(mono.Bindings, 4), other = BitConverter.ToInt32(stereo.Bindings, 4);
-            return channels == other && mono.Version == stereo.Version && mono.Header.SequenceEqual(stereo.Header)
+            return channels == other && mono.Version == stereo.Version && mono.HasSameHeader(stereo)
                 && mono.Bindings.Take(checked(8 + channels * 8)).SequenceEqual(stereo.Bindings.Take(checked(8 + other * 8)));
         }
 

@@ -146,7 +146,7 @@ namespace ShaderConversion
             {
                 // Preserve an existing direct success. Only replace a runtime-dependent
                 // conversion when all selected stages can consume native URP globals.
-                candidate = tree.Clone();
+                candidate = StructuralShaderRule.CopyCandidate(tree);
                 if (preferNativeUrp && StructuralShaderRule.CanTryNativeCamera(tree))
                 {
                     try
@@ -156,7 +156,7 @@ namespace ShaderConversion
                         tree.Value = candidate.Value;
                         return rewrite;
                     }
-                    catch (UnsupportedShaderException) { candidate = tree.Clone(); }
+                    catch (UnsupportedShaderException) { candidate = StructuralShaderRule.CopyCandidate(tree); }
                 }
                 try { rewrite = StructuralShaderRule.Patch(candidate, version, addTags, deferProgramTable); }
                 catch (UnsupportedShaderException originalRejection)
@@ -172,7 +172,7 @@ namespace ShaderConversion
                                 new ShaderRuleAttempt("Legacy", legacyRejection),
                                 new ShaderRuleAttempt("Structural", originalRejection),
                                 new ShaderRuleAttempt("MONO", monoRejection));
-                        candidate = tree.Clone();
+                        candidate = StructuralShaderRule.CopyCandidate(tree);
                         try { rewrite = StructuralShaderRule.PatchRetainingObjectInstancing(candidate, version, addTags, deferProgramTable); }
                         catch (UnsupportedShaderException instanceSelectionRejection)
                         {

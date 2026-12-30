@@ -12,6 +12,17 @@ namespace ShaderConversion
             => new AssetTypeValueField { TemplateField = source.TemplateField, IsDummy = source.IsDummy,
                 Children = source.Children, Value = source.Value };
 
+        // The branch owns its value and child list. Any children returned unchanged
+        // by copyChild must remain read-only for the lifetime of both trees.
+        internal static AssetTypeValueField CopyBranch(AssetTypeValueField source,
+            Func<AssetTypeValueField, AssetTypeValueField> copyChild)
+        {
+            var children = new List<AssetTypeValueField>(source.Children.Count);
+            foreach (var child in source.Children) children.Add(copyChild(child));
+            return new AssetTypeValueField { TemplateField = source.TemplateField, IsDummy = source.IsDummy,
+                Children = children, Value = source.Value?.Clone() };
+        }
+
         internal static bool SameProgramField(AssetTypeValueField a, AssetTypeValueField b, bool ignoreTier = false)
         {
             if (a.TemplateField != b.TemplateField || a.Children.Count != b.Children.Count) return false;

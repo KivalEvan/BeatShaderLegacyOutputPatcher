@@ -36,6 +36,7 @@ namespace ShaderConversion
 
             private static bool SameTree(AssetTypeValueField a, AssetTypeValueField b)
             {
+                if (ReferenceEquals(a, b)) return true;
                 if (a.TemplateField != b.TemplateField || a.IsDummy != b.IsDummy
                     || a.Children.Count != b.Children.Count || a.Value?.ValueType != b.Value?.ValueType) return false;
                 if (a.Value?.AsObject is byte[] bytes)

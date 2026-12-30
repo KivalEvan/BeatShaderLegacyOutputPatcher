@@ -83,7 +83,12 @@ namespace ShaderConversion
         {
             if (prepared.TryGetValue(owner, out var existing)) return existing;
             var stack = new Stack<long>();
+            // Reading the owner can already validate its DXBC. Keep those exact-byte
+            // facts for its rewrite, but never carry them into a dependency walk.
+            using var ownerParsing = ShaderConversion.Core.DxbcParsingScope.Begin();
             Enter(owner);
+            bool standalone = prepared[owner].Roots.Length == 0;
+            if (!standalone) ownerParsing.Dispose();
             while (stack.Count != 0)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -99,7 +104,7 @@ namespace ShaderConversion
                 }
                 if (node.Rejection == null)
                 {
-                    using var parsing = ShaderConversion.Core.DxbcParsingScope.Begin();
+                    using var parsing = standalone ? null : ShaderConversion.Core.DxbcParsingScope.Begin();
                     using var validated = node.LayoutValidated ? new ShaderInputValidation.ValidatedSource(node.Tree, version) : null;
                     try
                     {

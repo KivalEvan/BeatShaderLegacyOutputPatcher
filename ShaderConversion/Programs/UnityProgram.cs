@@ -44,12 +44,12 @@ namespace ShaderConversion
 
         internal readonly int Version;
         internal uint ProgramType;
-        internal byte[] Header;
-        internal byte[] CodeHeader;
+        private readonly byte[] Header;
+        private readonly byte[] CodeHeader;
         internal byte[] Dxbc;
         internal byte[] Bindings;
         internal string[] Keywords;
-        internal string[] LocalKeywords;
+        internal readonly string[] LocalKeywords;
 
         private UnityProgram(
             int version,
@@ -250,10 +250,15 @@ namespace ShaderConversion
             return bytes;
         }
 
-        // The caller supplies the replaced program and selectors. Borrow the
-        // unchanged envelope fields only for the duration of encoding.
+        internal bool HasSameHeader(UnityProgram other) => Header.AsSpan().SequenceEqual(other.Header);
+
+        // Variants own their replacement fields. The header and local selectors
+        // are immutable throughout validation and encoding.
+        internal UnityProgram WithVariant(byte[] dxbc, byte[] bindings, string[] keywords)
+            => new UnityProgram(Version, ProgramType, Header, CodeHeader, dxbc, bindings, keywords, LocalKeywords);
+
         internal byte[] EncodeVariant(byte[] dxbc, string[] keywords)
-            => new UnityProgram(Version, ProgramType, Header, CodeHeader, dxbc, Bindings, keywords, LocalKeywords).Encode();
+            => WithVariant(dxbc, Bindings, keywords).Encode();
 
         internal UnityProgram Clone()
         {
