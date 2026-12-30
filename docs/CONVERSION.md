@@ -53,11 +53,15 @@ By default [BundleUpdater](../ShaderConversion/Bundles/BundleUpdater.cs) retains
 
 The reader records member order, serialized metadata, object identities and payload spans. A Shader is class ID 48. Its address is the serialized member plus the object's PathID. Keep the source digest with this address when comparing multiple bundles. Names alone can collide.
 
+For serialized file format 16 and later, the shader and Animator readers can reuse a type template within one member by its type index. Each object still gets its own values. Script types, replacement objects and older formats use the original lookup path. Verification reads the output with a fresh set of templates.
+
 A member containing Shaders needs the supported serialized type tree. The [dependency scope](../ShaderConversion/Bundles/OriginalShaderDependencyClosure.cs) follows local Shader references inside that member. It rejects cycles, missing roots and roots that cannot convert. It limits the number of direct roots and the pending traversal depth to 4,096 each. A qualified dependency group uses the structural closure rule and keeps its original reference identities. A foreign reference never causes a directory search or a guess by shader name. For a caller-supplied graph, see [original dependency packaging](../ShaderConversion/README.md#experimental-offline-original-dependency-packaging).
 
 ### 3. Choose a rule from the serialized evidence
 
 The [standalone dispatcher](../ShaderConversion/Rules/Legacy/LegacyUnlitRule.cs) reads the storage schema, engine version, keyword tables, stage records and compiled programs. A failed attempt cannot leave edits in the tree used by the next rule.
+
+During rule selection, the converter can reuse a completed [layout check](../ShaderConversion/Serialization/ShaderInputValidation.cs) for a copy of the current Shader. The Unity version, templates, ordered children and field values must still match the original. Changed candidates, preservation-only checks and checks with a separately decoded layout run independently. The measurement counter `conversion.shader-layout.validation-hits` records reuse. Each rule still checks its own eligibility and stage links.
 
 | Observed layout | Selection |
 | --- | --- |

@@ -64,73 +64,70 @@ namespace ShaderConversion.Core
         /// <param name="plan">Closed original stage/native/eye contract; cross-stage validation is independently mandatory.</param>
         /// <returns>Converted bytes and preservation report, or a typed rejection without bytes.</returns>
         public static StageConversionResult Convert(byte[] program, OriginalTessellationStagePlan plan)
+            => QualifiedStageLink.Convert(program, plan, false, out _);
+
+        private static StageConversionResult ConvertQualified(byte[] program, OriginalTessellationStagePlan plan, Program source)
         {
-            if (program == null || plan == null) throw new ArgumentNullException();
-            try
+            if (!plan.Native.StereoInstancing) return Identity(program, source, plan);
+            if (plan.Stage == 0) return D3D11OriginalSpsSource.Convert(program, plan.Native);
+            var sections = source.Sections.Select(s => new Section(s.Tag, (byte[])s.Data.Clone())).ToArray();
+            var changes = new List<int>(); var output = new List<Instruction>(); int reads = 0, inserted = 0;
+            int carrier = plan.EyeControlPointRegister;
+            int layer = plan.Stage == 4 ? checked((int)source.Outputs.Select(s => s.Register).DefaultIfEmpty(0u).Max() + 1) : -1;
+            RequireLimit(layer < 32, "No free Domain layer output register");
+            int instance = plan.Stage == 1 ? checked((int)source.Inputs.Select(s => s.Register).DefaultIfEmpty(0u).Max() + 1) : -1;
+            RequireLimit(instance < 16, "No free tessellation Vertex instance input");
+            void Insert(Instruction i) { output.Add(i); inserted++; }
+            bool insertedDeclarations = false;
+            foreach (var instruction in source.Shader.Instructions)
             {
-                var source = Qualify(program, plan);
-                if (!plan.Native.StereoInstancing) return Identity(program, source, plan);
-                if (plan.Stage == 0) return D3D11OriginalSpsSource.Convert(program, plan.Native);
-                var sections = source.Sections.Select(s => new Section(s.Tag, (byte[])s.Data.Clone())).ToArray();
-                var changes = new List<int>(); var output = new List<Instruction>(); int reads = 0, inserted = 0;
-                int carrier = plan.EyeControlPointRegister;
-                int layer = plan.Stage == 4 ? checked((int)source.Outputs.Select(s => s.Register).DefaultIfEmpty(0u).Max() + 1) : -1;
-                RequireLimit(layer < 32, "No free Domain layer output register");
-                int instance = plan.Stage == 1 ? checked((int)source.Inputs.Select(s => s.Register).DefaultIfEmpty(0u).Max() + 1) : -1;
-                RequireLimit(instance < 16, "No free tessellation Vertex instance input");
-                void Insert(Instruction i) { output.Add(i); inserted++; }
-                bool insertedDeclarations = false;
-                foreach (var instruction in source.Shader.Instructions)
+                if (plan.Stage == 1 && !insertedDeclarations && !DxbcFormat.IsDeclaration(instruction.Opcode))
                 {
-                    if (plan.Stage == 1 && !insertedDeclarations && !DxbcFormat.IsDeclaration(instruction.Opcode))
-                    {
-                        Insert(NewInstruction(DclInputSgv, new[] { Register(Input, (uint)instance, true) }, new[] { InstanceId }));
-                        Insert(NewInstruction(DclOutput, new[] { Register(Output, (uint)carrier, true) }));
-                        insertedDeclarations = true;
-                    }
-                    if (plan.Stage == 4 && !insertedDeclarations && !DxbcTessellationFormat.IsDeclaration(instruction.Opcode))
-                    {
+                    Insert(NewInstruction(DclInputSgv, new[] { Register(Input, (uint)instance, true) }, new[] { InstanceId }));
+                    Insert(NewInstruction(DclOutput, new[] { Register(Output, (uint)carrier, true) }));
+                    insertedDeclarations = true;
+                }
+                if (plan.Stage == 4 && !insertedDeclarations && !DxbcTessellationFormat.IsDeclaration(instruction.Opcode))
+                {
+                    Insert(Create(DclInput, new[] { Cp((uint)carrier, true, 3) }));
+                    Insert(Create(DclOutputSiv, new[] { Register(Output, (uint)layer, true) }, new[] { RenderTargetArrayIndex }));
+                    insertedDeclarations = true;
+                }
+                if (plan.Stage == 3 && (instruction.Opcode == 115 || instruction.Opcode == 116))
+                {
+                    output.Add(instruction);
+                    var phase = source.Phases.Single(p => p.Marker == instruction);
+                    if (phase.Instructions.Any(i => i.Operands.Any(o => Eye(o, plan.Native))))
                         Insert(Create(DclInput, new[] { Cp((uint)carrier, true, 3) }));
-                        Insert(Create(DclOutputSiv, new[] { Register(Output, (uint)layer, true) }, new[] { RenderTargetArrayIndex }));
-                        insertedDeclarations = true;
-                    }
-                    if (plan.Stage == 3 && (instruction.Opcode == 115 || instruction.Opcode == 116))
-                    {
-                        output.Add(instruction);
-                        var phase = source.Phases.Single(p => p.Marker == instruction);
-                        if (phase.Instructions.Any(i => i.Operands.Any(o => Eye(o, plan.Native))))
-                            Insert(Create(DclInput, new[] { Cp((uint)carrier, true, 3) }));
-                        continue;
-                    }
-                    if (instruction.Opcode == Ret && plan.Stage == 1)
-                        Insert(NewInstruction(And, new[] { Register(Output, (uint)carrier, true), Register(Input, (uint)instance, false), new uint[] { 0x4001, 1 } }));
-                    if (instruction.Opcode == Ret && plan.Stage == 4)
-                        Insert(Create(Mov, new[] { Register(Output, (uint)layer, true), Cp((uint)carrier, false, 0) }));
-                    var operands = instruction.Operands.Select(o => Eye(o, plan.Native) && !DxbcTessellationFormat.IsDeclaration(instruction.Opcode)
-                        ? Cp((uint)carrier, false, 0, o) : o.Words).ToArray();
-                    int changed = instruction.Operands.Count(o => Eye(o, plan.Native) && !DxbcTessellationFormat.IsDeclaration(instruction.Opcode));
-                    if (changed == 0) output.Add(instruction);
-                    else
-                    {
-                        Require(plan.Stage == 3 || plan.Stage == 4, "Tessellation Vertex cannot consume original eye");
-                        output.Add(Create(instruction.Opcode, operands, instruction.Suffix, instruction.Words[0] & 0x00fff800u));
-                        changes.Add(instruction.Offset); reads += changed;
-                    }
+                    continue;
                 }
-                foreach (var section in sections)
+                if (instruction.Opcode == Ret && plan.Stage == 1)
+                    Insert(NewInstruction(And, new[] { Register(Output, (uint)carrier, true), Register(Input, (uint)instance, false), new uint[] { 0x4001, 1 } }));
+                if (instruction.Opcode == Ret && plan.Stage == 4)
+                    Insert(Create(Mov, new[] { Register(Output, (uint)layer, true), Cp((uint)carrier, false, 0) }));
+                var operands = instruction.Operands.Select(o => Eye(o, plan.Native) && !DxbcTessellationFormat.IsDeclaration(instruction.Opcode)
+                    ? Cp((uint)carrier, false, 0, o) : o.Words).ToArray();
+                int changed = instruction.Operands.Count(o => Eye(o, plan.Native) && !DxbcTessellationFormat.IsDeclaration(instruction.Opcode));
+                if (changed == 0) output.Add(instruction);
+                else
                 {
-                    if (section.Tag == "SHEX") section.Data = plan.Stage == 1 ? EncodeShader(source.Shader.Version, output) : Encode(source.Shader.Version, output);
-                    if (section.Tag == "ISGN" && plan.Stage == 1) section.Data = AppendSignature(section.Data, "SV_InstanceID", InstanceId, instance, 1);
-                    if ((section.Tag == "OSGN" && (plan.Stage == 1 || plan.Stage == 3)) || (section.Tag == "ISGN" && (plan.Stage == 3 || plan.Stage == 4)))
-                        section.Data = AppendSignature(section.Data, Carrier, 0, carrier, section.Tag == "ISGN" ? 1 : 0);
-                    if (section.Tag == "OSGN" && plan.Stage == 4) section.Data = AppendSignature(section.Data, "SV_RenderTargetArrayIndex", RenderTargetArrayIndex, layer, 0);
+                    Require(plan.Stage == 3 || plan.Stage == 4, "Tessellation Vertex cannot consume original eye");
+                    output.Add(Create(instruction.Opcode, operands, instruction.Suffix, instruction.Words[0] & 0x00fff800u));
+                    changes.Add(instruction.Offset); reads += changed;
                 }
-                var bytes = SerializeContainer(sections);
-                VerifyPreservation(source, bytes, plan, output, changes, inserted);
-                return new StageConversionResult(bytes, Report(source, plan, changes, inserted, reads,
-                    plan.Stage == 1 ? instance : carrier, plan.Stage == 1 || plan.Stage == 3 ? carrier : layer), new string[0]);
             }
-            catch (UnsupportedProgramException e) { return new StageConversionResult(null, null, new[] { e.Message }, e.Kind); }
+            foreach (var section in sections)
+            {
+                if (section.Tag == "SHEX") section.Data = plan.Stage == 1 ? EncodeShader(source.Shader.Version, output) : Encode(source.Shader.Version, output);
+                if (section.Tag == "ISGN" && plan.Stage == 1) section.Data = AppendSignature(section.Data, "SV_InstanceID", InstanceId, instance, 1);
+                if ((section.Tag == "OSGN" && (plan.Stage == 1 || plan.Stage == 3)) || (section.Tag == "ISGN" && (plan.Stage == 3 || plan.Stage == 4)))
+                    section.Data = AppendSignature(section.Data, Carrier, 0, carrier, section.Tag == "ISGN" ? 1 : 0);
+                if (section.Tag == "OSGN" && plan.Stage == 4) section.Data = AppendSignature(section.Data, "SV_RenderTargetArrayIndex", RenderTargetArrayIndex, layer, 0);
+            }
+            var bytes = SerializeContainer(sections);
+            VerifyPreservation(source, bytes, plan, output, changes, inserted);
+            return new StageConversionResult(bytes, Report(source, plan, changes, inserted, reads,
+                plan.Stage == 1 ? instance : carrier, plan.Stage == 1 || plan.Stage == 3 ? carrier : layer), new string[0]);
         }
 
         /// <summary>Proves the complete original VS→HS→DS→PS chain, all implicit control-point and patch-constant links.</summary>
@@ -139,26 +136,93 @@ namespace ShaderConversion.Core
         public static ProgramValidationResult ValidateLink(byte[] vertex, OriginalTessellationStagePlan vertexPlan,
             byte[] hull, OriginalTessellationStagePlan hullPlan, byte[] domain, OriginalTessellationStagePlan domainPlan,
             byte[] pixel, OriginalTessellationStagePlan pixelPlan)
+            => QualifiedStageLink.Validate(vertex, vertexPlan, hull, hullPlan, domain, domainPlan, pixel, pixelPlan);
+
+        // Keep only the completed source proof needed to check each authored tuple. The decoded
+        // instructions and byte arrays are local to conversion and never enter the link evidence.
+        internal sealed class QualifiedStageLink
         {
-            if (vertex == null || hull == null || domain == null || pixel == null || vertexPlan == null || hullPlan == null || domainPlan == null || pixelPlan == null) throw new ArgumentNullException();
-            try
+            private readonly OriginalTessellationStagePlan plan;
+            private readonly SignatureElement[] inputs, outputs, patch;
+            private readonly Dictionary<uint, int> written, consumedInputs;
+            private readonly StageInput[] inputFacts;
+
+            private QualifiedStageLink(Program source, OriginalTessellationStagePlan plan)
             {
-                var plans = new[] { vertexPlan, hullPlan, domainPlan, pixelPlan };
-                Require(plans.Select(p => p.Stage).SequenceEqual(new[] { 1, 3, 4, 0 })
-                    && plans.All(p => p.Native.StereoInstancing == vertexPlan.Native.StereoInstancing && p.EyeControlPointRegister == vertexPlan.EyeControlPointRegister),
+                this.plan = plan;
+                inputs = source.Inputs;
+                outputs = source.Outputs;
+                patch = source.Patch;
+                written = source.Written;
+                consumedInputs = source.ConsumedInputs;
+                inputFacts = source.InputFacts;
+            }
+
+            internal static StageConversionResult Convert(byte[] program, OriginalTessellationStagePlan plan, out QualifiedStageLink link)
+                => Convert(program, plan, true, out link);
+
+            internal static StageConversionResult Convert(byte[] program, OriginalTessellationStagePlan plan, bool keepLink, out QualifiedStageLink link)
+            {
+                if (program == null || plan == null) throw new ArgumentNullException();
+                link = null;
+                try
+                {
+                    var source = Qualify(program, plan);
+                    var result = ConvertQualified(program, plan, source);
+                    if (keepLink && result.Success) link = new QualifiedStageLink(source, plan);
+                    return result;
+                }
+                catch (UnsupportedProgramException e) { return new StageConversionResult(null, null, new[] { e.Message }, e.Kind); }
+            }
+
+            internal static ProgramValidationResult Validate(byte[] vertex, OriginalTessellationStagePlan vertexPlan,
+                byte[] hull, OriginalTessellationStagePlan hullPlan, byte[] domain, OriginalTessellationStagePlan domainPlan,
+                byte[] pixel, OriginalTessellationStagePlan pixelPlan)
+            {
+                if (vertex == null || hull == null || domain == null || pixel == null || vertexPlan == null || hullPlan == null || domainPlan == null || pixelPlan == null) throw new ArgumentNullException();
+                try
+                {
+                    RequireMatchingPlans(vertexPlan, hullPlan, domainPlan, pixelPlan);
+                    return ValidateQualified(new QualifiedStageLink(Qualify(vertex, vertexPlan), vertexPlan),
+                        new QualifiedStageLink(Qualify(hull, hullPlan), hullPlan), new QualifiedStageLink(Qualify(domain, domainPlan), domainPlan),
+                        new QualifiedStageLink(Qualify(pixel, pixelPlan), pixelPlan));
+                }
+                catch (UnsupportedProgramException e) { return new ProgramValidationResult(e.Kind, new[] { e.Message }); }
+            }
+
+            internal static ProgramValidationResult Validate(QualifiedStageLink vertex, QualifiedStageLink hull, QualifiedStageLink domain, QualifiedStageLink pixel)
+            {
+                if (vertex == null || hull == null || domain == null || pixel == null) throw new ArgumentNullException();
+                try
+                {
+                    RequireMatchingPlans(vertex.plan, hull.plan, domain.plan, pixel.plan);
+                    return ValidateQualified(vertex, hull, domain, pixel);
+                }
+                catch (UnsupportedProgramException e) { return new ProgramValidationResult(e.Kind, new[] { e.Message }); }
+            }
+
+            private static void RequireMatchingPlans(OriginalTessellationStagePlan vertex, OriginalTessellationStagePlan hull,
+                OriginalTessellationStagePlan domain, OriginalTessellationStagePlan pixel)
+            {
+                bool Matches(OriginalTessellationStagePlan other) => other.Native.StereoInstancing == vertex.Native.StereoInstancing
+                    && other.EyeControlPointRegister == vertex.EyeControlPointRegister;
+                Require(vertex.Stage == 1 && hull.Stage == 3 && domain.Stage == 4 && pixel.Stage == 0
+                    && Matches(hull) && Matches(domain) && Matches(pixel),
                     "Original tessellation link requires matching four-stage eye dispatch");
-                var v = Qualify(vertex, vertexPlan); var h = Qualify(hull, hullPlan); var d = Qualify(domain, domainPlan); var p = Qualify(pixel, pixelPlan);
-                Link(v.Outputs, h.Inputs, v.Written, false, h.Inputs.GroupBy(s => s.Register).ToDictionary(g => g.Key, g => g.Aggregate(0, (m, s) => m | s.Mask)));
-                Require(SignaturesMatch(h.Inputs, h.Outputs), "Original Hull implicit passthrough changes control-point signature");
-                Link(h.Outputs, d.Inputs, v.Written, false, d.ConsumedInputs);
-                Require(SignaturesMatch(h.Patch, d.Patch), "Original Hull/Domain patch-constant signatures differ");
-                foreach (var field in h.Patch)
-                    Require(h.Written.TryGetValue(field.Register, out int mask) && (field.Mask & ~mask) == 0,
+            }
+
+            private static ProgramValidationResult ValidateQualified(QualifiedStageLink v, QualifiedStageLink h, QualifiedStageLink d, QualifiedStageLink p)
+            {
+                Link(v.outputs, h.inputs, v.written, false, h.inputs.GroupBy(s => s.Register).ToDictionary(g => g.Key, g => g.Aggregate(0, (m, s) => m | s.Mask)));
+                Require(SignaturesMatch(h.inputs, h.outputs), "Original Hull implicit passthrough changes control-point signature");
+                Link(h.outputs, d.inputs, v.written, false, d.consumedInputs);
+                Require(SignaturesMatch(h.patch, d.patch), "Original Hull/Domain patch-constant signatures differ");
+                foreach (var field in h.patch)
+                    Require(h.written.TryGetValue(field.Register, out int mask) && (field.Mask & ~mask) == 0,
                         "Original Hull patch constant lacks an unconditional phase write");
-                Link(d.Outputs, p.Inputs, d.Written, true, p.InputFacts.GroupBy(s => s.Register).ToDictionary(g => g.Key, g => g.Aggregate(0, (m, s) => m | s.ConsumedMask)));
+                Link(d.outputs, p.inputs, d.written, true, p.inputFacts.GroupBy(s => s.Register).ToDictionary(g => g.Key, g => g.Aggregate(0, (m, s) => m | s.ConsumedMask)));
                 return new ProgramValidationResult(ProgramRejectionKind.None, new string[0]);
             }
-            catch (UnsupportedProgramException e) { return new ProgramValidationResult(e.Kind, new[] { e.Message }); }
         }
 
         private static Program Qualify(byte[] bytes, OriginalTessellationStagePlan plan)

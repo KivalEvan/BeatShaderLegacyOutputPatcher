@@ -18,7 +18,8 @@ namespace ShaderConversion
             internal int Stage, Index;
             internal long[] Global, Local;
             internal bool Stereo;
-            internal ProgramRetargetingPlan Plan; internal OriginalTessellationStagePlan TessellationPlan;
+            internal ProgramRetargetingPlan Plan;
+            internal D3D11OriginalTessellationSource.QualifiedStageLink TessellationLink;
             internal StageConversionResult Conversion;
             internal List<OriginalSpsSourceBuffer> Buffers;
             internal List<OriginalSpsSourceTexture> Textures;
@@ -110,8 +111,8 @@ namespace ShaderConversion
                             v.Plan = Plan(v, Name, version, pass, properties, envelope.Dxbc);
                             if (tessellation)
                             {
-                                v.TessellationPlan = new OriginalTessellationStagePlan(v.Stage, v.Plan, 31);
-                                v.Conversion = D3D11OriginalTessellationSource.Convert(envelope.Dxbc, v.TessellationPlan);
+                                var tessellationPlan = new OriginalTessellationStagePlan(v.Stage, v.Plan, 31);
+                                v.Conversion = D3D11OriginalTessellationSource.QualifiedStageLink.Convert(envelope.Dxbc, tessellationPlan, out v.TessellationLink);
                             }
                             else v.Conversion = v.Stereo ? D3D11OriginalSpsSource.Convert(envelope.Dxbc, v.Plan) : D3D11ProgramRetargeter.Convert(envelope.Dxbc, v.Plan);
                             RequireProgram(v.Conversion.RejectionKind, "Original tessellation source DXBC: " + string.Join("; ", v.Conversion.Diagnostics));
@@ -144,24 +145,27 @@ namespace ShaderConversion
                     // Exact repeated records share qualification only; every authored occurrence is appended below.
                     var representatives = selectors.Select(g => g.First()).ToArray();
                     var vertices = representatives.Where(v => v.Stage == 1).ToArray(); var fragments = representatives.Where(v => v.Stage == 0).ToArray();
-                    Func<Variant, Variant, bool> Adjacent(int first, int second)
+                    IEnumerable<Variant> Stage(int stage) => representatives.Where(v => v.Stage == stage);
+                    Func<Variant, IEnumerable<Variant>> Adjacent(Variant[] left, Variant[] right)
                     {
-                        var left = representatives.Where(v => v.Stage == first).ToArray(); var right = representatives.Where(v => v.Stage == second).ToArray();
                         var globals = new HashSet<long>(left.SelectMany(v => v.Global)); globals.IntersectWith(right.SelectMany(v => v.Global));
                         var locals = new HashSet<long>(left.SelectMany(v => v.Local)); locals.IntersectWith(right.SelectMany(v => v.Local));
                         string Key(Variant v) => (Version(v) & 0xffffu) + ":" + Number(v.Record, "m_ShaderHardwareTier") + ":" + string.Join(",", v.Global.Where(globals.Contains).OrderBy(i => i)) + "|" + string.Join(",", v.Local.Where(locals.Contains).OrderBy(i => i));
-                        return (leftVariant, rightVariant) => Key(leftVariant) == Key(rightVariant);
+                        var leftKeys = left.ToDictionary(v => v, Key);
+                        var rightByKey = right.ToLookup(Key, StringComparer.Ordinal);
+                        return variant => rightByKey[leftKeys[variant]];
                     }
                     if (tessellation)
                     {
-                        var vh = Adjacent(1, 3); var hd = Adjacent(3, 4); var dp = Adjacent(4, 0);
+                        var hulls = Stage(3).ToArray(); var domains = Stage(4).ToArray();
+                        var vh = Adjacent(vertices, hulls); var hd = Adjacent(hulls, domains); var dp = Adjacent(domains, fragments);
                         foreach (var vertex in vertices)
-                        foreach (var hull in representatives.Where(v => v.Stage == 3 && vh(vertex, v)))
-                        foreach (var domain in representatives.Where(v => v.Stage == 4 && hd(hull, v)))
-                        foreach (var fragment in fragments.Where(v => dp(domain, v)))
+                        foreach (var hull in vh(vertex))
+                        foreach (var domain in hd(hull))
+                        foreach (var fragment in dp(domain))
                         {
-                            var link = D3D11OriginalTessellationSource.ValidateLink(envelopes[vertex.Index].Dxbc, vertex.TessellationPlan,
-                                envelopes[hull.Index].Dxbc, hull.TessellationPlan, envelopes[domain.Index].Dxbc, domain.TessellationPlan, envelopes[fragment.Index].Dxbc, fragment.TessellationPlan);
+                            var link = D3D11OriginalTessellationSource.QualifiedStageLink.Validate(vertex.TessellationLink,
+                                hull.TessellationLink, domain.TessellationLink, fragment.TessellationLink);
                             RequireProgram(link.RejectionKind, "Original tessellation full stage/patch link: " + string.Join("; ", link.Diagnostics));
                             var tuple = new[] { vertex, hull, domain, fragment };
                             foreach (var stage in tuple) stage.Links.AddRange(tuple.Where(v => v != stage).Select(v => v.Index));
@@ -169,9 +173,9 @@ namespace ShaderConversion
                     }
                     else
                     {
-                        var vp = Adjacent(1, 0);
+                        var pv = Adjacent(fragments, vertices);
                         foreach (var fragment in fragments)
-                        foreach (var vertex in vertices.Where(v => vp(v, fragment)))
+                        foreach (var vertex in pv(fragment))
                         {
                             var link = D3D11ProgramRetargeter.ValidateOriginalStaticLink(envelopes[vertex.Index].Dxbc, vertex.Plan, envelopes[fragment.Index].Dxbc, fragment.Plan);
                             RequireProgram(link.RejectionKind, "Original tessellation ordinary VS/PS link: " + string.Join("; ", link.Diagnostics));
@@ -188,14 +192,24 @@ namespace ShaderConversion
                     foreach (var v in variants)
                     {
                         RequireLimit(v.Global.Length + v.Local.Length < 256, "Original tessellation source compatibility selector limit");
-                        var record = v.Record.Clone(); var envelope = envelopes[v.Index].Clone();
-                        envelope.Dxbc = v.Conversion.Program; envelope.Keywords = envelope.Keywords.Select(k => k == Sps ? Spi : k).Concat(new[] { Compatibility }).ToArray();
+                        var record = v.Record.Clone(); var envelope = envelopes[v.Index];
+                        var selectorsOut = new string[envelope.Keywords.Length + 1];
+                        for (int k = 0; k < envelope.Keywords.Length; k++)
+                            selectorsOut[k] = envelope.Keywords[k] == Sps ? Spi : envelope.Keywords[k];
+                        selectorsOut[selectorsOut.Length - 1] = Compatibility;
                         var keywords = Array(Field(record, keywordField));
                         foreach (var item in keywords.Children) if (Number(item) == spsIndex) SetNumber(item, spiIndex);
                         var marker = Array(Field(variants.First(x => x.Stereo).Record, keywordField)).Children.First().Clone(); SetNumber(marker, markerIndex);
-                        ReplaceArray(keywords, keywords.Children.Concat(new[] { marker }).ToList()); SetNumber(Field(record, "m_BlobIndex"), output.Count);
+                        keywords.Children.Add(marker);
+                        keywords.AsArray = new AssetTypeArrayInfo(keywords.Children.Count);
+                        SetNumber(Field(record, "m_BlobIndex"), output.Count);
                         if (v.Stereo) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | (1L << 11) | (v.Stage == (tessellation ? 4 : 1) ? 1L << 21 : 0));
-                        ReplaceArray(v.Array, v.Array.Children.Concat(new[] { record }).ToList()); output.Add(envelope.Encode()); reports.Add(v.Conversion.Report);
+                        // Variants were captured before rewriting. Append directly to
+                        // this private stage instead of copying the growing list.
+                        v.Array.Children.Add(record);
+                        v.Array.AsArray = new AssetTypeArrayInfo(v.Array.Children.Count);
+                        output.Add(envelope.EncodeVariant(v.Conversion.Program, selectorsOut));
+                        reports.Add(v.Conversion.Report);
                         requirements.Add(new ShaderRuntimeRequirement("UnadmittedOriginalTessellationSourceData", "OriginalProgram" + v.Index,
                             "UNFULFILLED exact original whole native buffer bits, padding, resource views, samplers, producers and timing. Paired source draws must have identical non-eye native inputs; the sole adapted exclusive Int32 eye word is excepted. Retain all original source arithmetic,1088-byte stereo banks, relative addresses, packed coordinates, captures and noncamera semantics. Both SPI layers need the original per-eye pixel extent, derivatives and depth convention. No generic native provider, host defaults or runtime admission.", si, pi)
                             { OriginalTessellationSource = new OriginalTessellationSourceData(v.Index, v.Stage, v.Stereo, tessellation,

@@ -49,6 +49,7 @@ namespace ShaderConversion
             internal IReadOnlyList<ShaderRuleAttempt> RuleAttempts = System.Array.Empty<ShaderRuleAttempt>();
             internal OriginalShaderDependencyReference[] Roots;
             internal bool Active;
+            internal bool LayoutValidated;
             internal int NextRoot;
         }
         internal sealed class Context
@@ -63,13 +64,13 @@ namespace ShaderConversion
         private readonly string source, member, version;
         private readonly bool addTags;
         private readonly IReadOnlyDictionary<long, int> classes;
-        private readonly Func<long, AssetTypeValueField> read;
+        private readonly Func<long, Prepared> read;
         private readonly Dictionary<long, Prepared> prepared = new Dictionary<long, Prepared>();
         private readonly CancellationToken cancellation;
         private readonly Func<long, AssetTypeValueField, ShaderRewrite> conditionalOwnPrimary;
         private readonly bool deferProgramTable, preferOriginalPlayerCamera, directLoadOnly, localRecovery, preferNativeUrp, allowNativeUrpCameraDepth;
         internal OriginalShaderDependencyScope(string source, string member, string version, bool addTags,
-            IReadOnlyDictionary<long, int> classes, Func<long, AssetTypeValueField> read, CancellationToken cancellation,
+            IReadOnlyDictionary<long, int> classes, Func<long, Prepared> read, CancellationToken cancellation,
             Func<long, AssetTypeValueField, ShaderRewrite> conditionalOwnPrimary = null, bool deferProgramTable = false,
             bool preferOriginalPlayerCamera = false, bool directLoadOnly = false, bool localRecovery = false, bool preferNativeUrp = false,
             bool allowNativeUrpCameraDepth = false)
@@ -99,11 +100,13 @@ namespace ShaderConversion
                 if (node.Rejection == null)
                 {
                     using var parsing = ShaderConversion.Core.DxbcParsingScope.Begin();
+                    using var validated = node.LayoutValidated ? new ShaderInputValidation.ValidatedSource(node.Tree, version) : null;
                     try
                     {
-                        var candidate = node.Tree.Clone();
+                        AssetTypeValueField candidate;
                         if (directLoadOnly)
                         {
+                            candidate = node.Tree.Clone();
                             try { node.Rewrite = LegacyUnlitRule.PatchDirectStandalone(candidate, version, addTags); }
                             catch (UnsupportedShaderException) when (preferNativeUrp && StructuralShaderRule.CanTryNativeCamera(node.Tree))
                             {
@@ -112,9 +115,10 @@ namespace ShaderConversion
                             }
                         }
                         else if (node.Roots.Length == 0)
-                            node.Rewrite = PrepareStandalone(id, node.Tree, ref candidate);
+                            node.Rewrite = PrepareStandalone(id, node.Tree, out candidate);
                         else
                         {
+                            candidate = node.Tree.Clone();
                             var descriptor = new OriginalShaderDependencyClosure(source, member, version, id, System.Array.AsReadOnly(node.Roots));
                             node.Rewrite = StructuralShaderRule.PatchInClosure(candidate, version, addTags, new Context(candidate, descriptor));
                         }
@@ -132,7 +136,10 @@ namespace ShaderConversion
             {
                 // Bound pending depth without imposing a new count limit on unrelated standalone Shaders.
                 RequireLimit(stack.Count < MaximumPendingDependencyDepth, "Original Shader dependency scope exceeds the 4096-level limit");
-                var tree = read(id);var node = new Prepared { Tree = tree, Active = true, Roots = System.Array.Empty<OriginalShaderDependencyReference>() };
+                var node = read(id);
+                var tree = node.Tree;
+                node.Active = true;
+                node.Roots = System.Array.Empty<OriginalShaderDependencyReference>();
                 prepared.Add(id, node);stack.Push(id);
                 if (directLoadOnly) return;
                 try
@@ -143,7 +150,8 @@ namespace ShaderConversion
                     if (roots.Count == 0 || Items(form, "m_Dependencies").Count != 0)
                         return;
                     LegacyUnlitRule.EntrySize(tree);
-                    ShaderInputValidation.ValidateKnownLayout(tree, version);
+                    if (!node.LayoutValidated) ShaderInputValidation.ValidateKnownLayout(tree, version);
+                    node.LayoutValidated = true;
                     RequireLimit(roots.Count <= MaximumDependencyRootCount, "Original Shader dependency roots exceed the 4096-reference limit");
                     var references = new List<OriginalShaderDependencyReference>(roots.Count);bool external = false;
                     foreach (var pointer in roots)
@@ -163,8 +171,12 @@ namespace ShaderConversion
             }
         }
 
-        private ShaderRewrite PrepareStandalone(long id, AssetTypeValueField original, ref AssetTypeValueField candidate)
+        private ShaderRewrite PrepareStandalone(long id, AssetTypeValueField original, out AssetTypeValueField candidate)
         {
+            // Both dispatchers below edit private candidates and publish by
+            // replacing the root's children only on success. Native repair edits
+            // in place and still needs an independent deep copy.
+            candidate = PublicationRoot(original);
             try { return LegacyUnlitRule.Patch(candidate, version, addTags, deferProgramTable, preferOriginalPlayerCamera,
                 preferNativeUrp, allowNativeUrpCameraDepth); }
             catch (UnsupportedShaderException ordinary)
@@ -184,7 +196,7 @@ namespace ShaderConversion
                     throw ShaderRuleDiagnostics.Rejected(new ShaderRuleAttempt("ordinary conversion", ordinary),
                         new ShaderRuleAttempt("native stock stereo repair", native));
                 }
-                candidate = original.Clone();
+                candidate = PublicationRoot(original);
                 try { return conditionalOwnPrimary(id, candidate); }
                 catch (UnsupportedShaderException conditional)
                 {

@@ -127,13 +127,19 @@ namespace ShaderConversion
                 }
             }
             // A rejected rule must not leave metadata edits for the next rule or caller.
-            var candidate = tree.Clone();
+            AssetTypeValueField candidate;
             ShaderRewrite rewrite;
             if (IsLate2019MonoLayout(version))
+            {
+                candidate = PublicationRoot(tree);
                 rewrite = MonoToSpiShaderRule.Patch(candidate, version, addTags);
+            }
             else try
             {
-                rewrite = PatchLegacy(candidate, version, addTags);
+                // Check the original shape before allocating an editable pass tree.
+                RequireLegacyShape(tree, version);
+                candidate = tree.Clone();
+                rewrite = PatchLegacyPass(candidate, version, addTags);
                 Require(rewrite.Report.RuntimeRequirements.Count == 0, "Legacy pass routing requires explicit compatibility variants");
             }
             catch (UnsupportedShaderException legacyRejection)
@@ -155,7 +161,7 @@ namespace ShaderConversion
                 try { rewrite = StructuralShaderRule.Patch(candidate, version, addTags, deferProgramTable); }
                 catch (UnsupportedShaderException originalRejection)
                 {
-                    candidate = tree.Clone();
+                    candidate = PublicationRoot(tree);
                     try { rewrite = MonoToSpiShaderRule.Patch(candidate, version, addTags); }
                     catch (UnsupportedShaderException monoRejection)
                     {
@@ -186,10 +192,13 @@ namespace ShaderConversion
 
         internal static ShaderRewrite PatchLegacy(AssetTypeValueField tree, string version, bool addTags)
         {
-            var schema = ShaderSerializationSchema.Read(tree);
-            Require(!schema.IsPlayer, "Player program/parameter serialization requires its separately qualified conversion route");
-            var entrySize = schema.EntrySize;
-            var keywordField = entrySize == 8 ? "m_KeywordIndices" : "m_GlobalKeywordIndices";
+            RequireLegacyShape(tree, version);
+            return PatchLegacyPass(tree, version, addTags);
+        }
+
+        private static void RequireLegacyShape(AssetTypeValueField tree, string version)
+        {
+            Require(!ShaderSerializationSchema.Read(tree).IsPlayer, "Player program/parameter serialization requires its separately qualified conversion route");
             var form = Field(tree, "m_ParsedForm");
             ShaderDependencyRequirements.RequireStandalone(tree, version);
             Require(Items(form, "m_SubShaders").Count == 1, "Only one subshader is supported");
@@ -198,6 +207,16 @@ namespace ShaderConversion
             var pass = Items(subshader, "m_Passes")[0];
             Require(Number(pass, "m_Type") == 0 && Text(pass, "m_UseName") == "" && Text(pass, "m_TextureName") == "", "UsePass/GrabPass is unsupported");
             Require(!HasProceduralInstancingVariant(pass), "Procedural instancing requires a separate rule");
+        }
+
+        private static ShaderRewrite PatchLegacyPass(AssetTypeValueField tree, string version, bool addTags)
+        {
+            var schema = ShaderSerializationSchema.Read(tree);
+            var entrySize = schema.EntrySize;
+            var keywordField = entrySize == 8 ? "m_KeywordIndices" : "m_GlobalKeywordIndices";
+            var form = Field(tree, "m_ParsedForm");
+            var subshader = Items(form, "m_SubShaders")[0];
+            var pass = Items(subshader, "m_Passes")[0];
             var layout = ShaderProgramLayout.Read(tree, entrySize, version);
             var stages = new List<string> { "progGeometry", "progHull", "progDomain" };
             if (entrySize == 12) stages.Add("progRayTracing");

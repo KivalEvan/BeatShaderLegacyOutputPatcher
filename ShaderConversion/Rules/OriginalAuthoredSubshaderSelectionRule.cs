@@ -145,10 +145,13 @@ namespace ShaderConversion
 
             // Clear only the analysis copy so existing ABI/program rules can qualify every complete own pass.
             var candidate = original.Clone();
-            ReplaceArray(Array(Field(candidate, "m_Dependencies")), new List<AssetTypeValueField>());
-            var candidateForm = Field(candidate, "m_ParsedForm");
-            ReplaceArray(Array(Field(candidateForm, "m_Dependencies")), new List<AssetTypeValueField>());
-            Field(candidateForm, "m_FallbackName").AsString = "";
+            if (!tessellatedSource)
+            {
+                ReplaceArray(Array(Field(candidate, "m_Dependencies")), new List<AssetTypeValueField>());
+                var analysisForm = Field(candidate, "m_ParsedForm");
+                ReplaceArray(Array(Field(analysisForm, "m_Dependencies")), new List<AssetTypeValueField>());
+                Field(analysisForm, "m_FallbackName").AsString = "";
+            }
             ShaderRewrite rewrite;
             if (schema.IsPlayer)
                 rewrite = Unity2021OriginalSourceRule.PatchStandalone(candidate, version, addTags);
@@ -156,7 +159,6 @@ namespace ShaderConversion
             {
                 // The complete existing VS/HS/DS/PS proof retains every source role
                 // and leaves native dispatch/resources explicitly unadmitted.
-                candidate = original.Clone();
                 rewrite = OriginalTessellationSourceRule.PatchOwnPrograms(candidate, version, addTags, new Context(candidate, version));
             }
             else try { rewrite = LegacyUnlitRule.Patch(candidate, version, addTags, deferProgramTable); }
@@ -197,7 +199,7 @@ namespace ShaderConversion
                     }
                 }
             }
-            candidateForm = Field(candidate, "m_ParsedForm");
+            var candidateForm = Field(candidate, "m_ParsedForm");
             RestoreField(candidate, "m_Dependencies", rootField);
             RestoreField(candidateForm, "m_Dependencies", parsedField);
             RestoreField(candidateForm, "m_FallbackName", fallbackField);

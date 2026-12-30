@@ -98,11 +98,15 @@ namespace ShaderConversion
         private static ShaderRewrite WithNativeFieldFallback(AssetTypeValueField tree, Func<ShaderRewrite> qualified, Func<ShaderRewrite> fallback,
             string qualifiedName = "MONO profiles", string fallbackName = "MONO native fields")
         {
-            var original = tree.Clone();
+            // Keep the original children untouched. Only the working copies are
+            // writable, so a final rejection can restore the root without another clone.
+            var original = PublicationRoot(tree);
+            BeginAttempt();
             try { return qualified(); }
             catch (UnsupportedShaderException qualifiedRejection)
             {
                 Restore();
+                BeginAttempt();
                 try { return fallback(); }
                 catch (UnsupportedShaderException fallbackRejection)
                 {
@@ -114,12 +118,15 @@ namespace ShaderConversion
             }
             catch { Restore(); throw; }
 
+            void BeginAttempt()
+            {
+                var candidate = original.Clone();
+                tree.Children = candidate.Children; tree.Value = candidate.Value;
+            }
+
             void Restore()
             {
-                // Each attempt gets fresh children; a rejected fallback must not
-                // mutate the saved snapshot or replace the graph-bound root.
-                var restored = original.Clone();
-                tree.Children = restored.Children; tree.Value = restored.Value;
+                tree.Children = original.Children; tree.Value = original.Value;
             }
         }
 

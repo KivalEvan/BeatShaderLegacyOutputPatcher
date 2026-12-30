@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.IO;
 using AssetsTools.NET;
 using AssetsTools.NET.Extra;
@@ -10,14 +11,29 @@ namespace ShaderConversion
         // object. Read into the bounded snapshot directly, retaining object-relative
         // alignment and releasing the shared reader before interpreting the tree.
         internal static AssetTypeValueField ReadObjectTree(this AssetsManager manager,
-            AssetsFileInstance assets, AssetFileInfo info)
+            AssetsFileInstance assets, AssetFileInfo info, Dictionary<int, AssetTypeTemplateField> memberTemplates = null)
         {
             if (info.IsReplacerPreviewable)
                 return manager.GetBaseField(assets, info);
 
-            var template = manager.GetTemplateBaseField(assets, info);
-            var references = manager.GetRefTypeManager(assets);
             var file = assets.file;
+            AssetTypeTemplateField template;
+            // TypeIdOrIndex identifies a type tree only from format 16 onward. Script
+            // templates can depend on the object's m_Script, including legacy negative IDs.
+            if (memberTemplates != null && file.Header.Version >= 16 && info.Replacer == null
+                && info.TypeId >= 0 && info.TypeId != (int)AssetClassID.MonoBehaviour)
+            {
+                if (!memberTemplates.TryGetValue(info.TypeIdOrIndex, out template))
+                {
+                    template = manager.GetTemplateBaseField(assets, info);
+                    if (template != null) memberTemplates.Add(info.TypeIdOrIndex, template);
+                }
+            }
+            else
+            {
+                template = manager.GetTemplateBaseField(assets, info);
+            }
+            var references = manager.GetRefTypeManager(assets);
             long start = info.GetAbsoluteByteOffset(file);
             int length = checked((int)info.ByteSize);
             byte[] bytes;

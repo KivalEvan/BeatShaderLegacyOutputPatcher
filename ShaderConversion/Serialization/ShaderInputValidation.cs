@@ -10,6 +10,45 @@ namespace ShaderConversion
     // rejection (for example, a dependency or unsupported lighting profile).
     internal static class ShaderInputValidation
     {
+        // The dependency scope keeps the validated original read-only while trying
+        // private candidates. A retry may have changed declarations or stage data,
+        // so even a clone from the same template must match every source value.
+        [ThreadStatic] private static ValidatedSource current;
+
+        internal sealed class ValidatedSource : IDisposable
+        {
+            private readonly ValidatedSource previous;
+            private readonly AssetTypeValueField source;
+            private readonly string version;
+
+            internal ValidatedSource(AssetTypeValueField source, string version)
+            {
+                this.source = source;
+                this.version = version;
+                previous = current;
+                current = this;
+            }
+
+            public void Dispose() => current = previous;
+
+            internal bool Matches(AssetTypeValueField candidate, string candidateVersion)
+                => version == candidateVersion && SameTree(source, candidate);
+
+            private static bool SameTree(AssetTypeValueField a, AssetTypeValueField b)
+            {
+                if (a.TemplateField != b.TemplateField || a.IsDummy != b.IsDummy
+                    || a.Children.Count != b.Children.Count || a.Value?.ValueType != b.Value?.ValueType) return false;
+                if (a.Value?.AsObject is byte[] bytes)
+                {
+                    if (!(b.Value.AsObject is byte[] other) || !bytes.AsSpan().SequenceEqual(other)) return false;
+                }
+                else if (!Equals(a.Value?.AsObject, b.Value?.AsObject)) return false;
+                for (int i = 0; i < a.Children.Count; i++)
+                    if (!SameTree(a.Children[i], b.Children[i])) return false;
+                return true;
+            }
+        }
+
         // Only a single legacy D3D11 table with no shader dependencies can be
         // held this way. Unknown schemas and mixed/player inputs retain their policy.
         internal static bool LargeStandaloneStage(AssetTypeValueField tree)
@@ -34,6 +73,11 @@ namespace ShaderConversion
         internal static void ValidateKnownLayout(AssetTypeValueField tree, string version, ShaderProgramLayout decodedLayout = null,
             bool preserveOnly = false)
         {
+            if (decodedLayout == null && !preserveOnly && current != null && current.Matches(tree, version))
+            {
+                Core.ConversionMeasurements.Add("conversion.shader-layout.validation-hits");
+                return;
+            }
             ShaderSerializationSchema schema;
             try { schema = ShaderSerializationSchema.Read(tree); }
             catch (UnsupportedShaderException) { return; }

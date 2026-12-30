@@ -145,7 +145,7 @@ namespace ShaderConversion
             // the newer texture-binding packing. Local keywords arrive later.
             string[] localKeywords = serializedVersion == 201806140u
                 ? ReadKeywordArray(data, ref cursor)
-                : new string[0];
+                : System.Array.Empty<string>();
 
             RequireValid(cursor <= data.Length - 4, "Missing shader code length");
             uint codeLengthWord = ReadUInt32(data, cursor);
@@ -230,27 +230,30 @@ namespace ShaderConversion
             long codeLength = (long)CodeHeader.Length + Dxbc.Length;
             RequireLimit(codeLength <= uint.MaxValue, "Shader code is too large");
 
-            using (MemoryStream output = new MemoryStream())
-            {
-                byte[] header = (byte[])Header.Clone();
-                WriteUInt32(header, 0, (uint)Version);
-                WriteUInt32(header, 4, ProgramType);
-                output.Write(header, 0, header.Length);
-
-                WriteKeywordArray(output, Keywords);
-                if (Version == 201806140)
-                {
-                    WriteKeywordArray(output, LocalKeywords);
-                }
-
-                WriteUInt32(output, (uint)codeLength);
-                output.Write(CodeHeader, 0, CodeHeader.Length);
-                output.Write(Dxbc, 0, Dxbc.Length);
-                WritePadding(output);
-                output.Write(Bindings, 0, Bindings.Length);
-                return output.ToArray();
-            }
+            // Keywords and code are independently padded to four bytes. Size the
+            // envelope once so large DXBC and binding payloads are copied only once.
+            long length = HeaderLength + MeasureKeywords(Keywords) + 4 + ((codeLength + 3) & ~3L) + Bindings.Length;
+            if (Version == 201806140) length += MeasureKeywords(LocalKeywords);
+            RequireLimit(length <= int.MaxValue, "Shader envelope is too large");
+            var bytes = new byte[(int)length];
+            Header.CopyTo(bytes, 0);
+            WriteUInt32(bytes, 0, (uint)Version);
+            WriteUInt32(bytes, 4, ProgramType);
+            int cursor = HeaderLength;
+            WriteKeywords(bytes, ref cursor, Keywords);
+            if (Version == 201806140) WriteKeywords(bytes, ref cursor, LocalKeywords);
+            WriteUInt32(bytes, cursor, (uint)codeLength);
+            cursor += 4;
+            CodeHeader.CopyTo(bytes, cursor);
+            Dxbc.CopyTo(bytes, cursor + CodeHeader.Length);
+            Bindings.CopyTo(bytes, bytes.Length - Bindings.Length);
+            return bytes;
         }
+
+        // The caller supplies the replaced program and selectors. Borrow the
+        // unchanged envelope fields only for the duration of encoding.
+        internal byte[] EncodeVariant(byte[] dxbc, string[] keywords)
+            => new UnityProgram(Version, ProgramType, Header, CodeHeader, dxbc, Bindings, keywords, LocalKeywords).Encode();
 
         internal UnityProgram Clone()
         {
@@ -410,6 +413,7 @@ namespace ShaderConversion
             cursor += 4;
             RequireLimit(countWord <= MaximumKeywordCount, "Invalid keyword array length");
             int count = (int)countWord;
+            if (count == 0) return System.Array.Empty<string>();
             string[] keywords = new string[count];
             for (int index = 0; index < count; index++)
             {
@@ -435,30 +439,33 @@ namespace ShaderConversion
             return keywords;
         }
 
-        private static void WriteKeywordArray(Stream output, string[] keywords)
+        private static long MeasureKeywords(string[] keywords)
         {
-            RequireLimit(keywords.Length <= MaximumKeywordCount, "Invalid keyword array length");
-            WriteUInt32(output, (uint)keywords.Length);
-            for (int index = 0; index < keywords.Length; index++)
+            long length = 4;
+            try
             {
-                if (keywords[index] == null)
+                foreach (var keyword in keywords)
                 {
-                    throw new ShaderValidationException("Invalid null shader keyword");
+                    RequireValid(keyword != null, "Invalid null shader keyword");
+                    length += 4 + ((StrictUtf8.GetByteCount(keyword) + 3L) & ~3L);
                 }
+            }
+            catch (EncoderFallbackException)
+            {
+                throw new ShaderValidationException("Invalid UTF-8 in shader keyword");
+            }
+            return length;
+        }
 
-                byte[] encoded;
-                try
-                {
-                    encoded = StrictUtf8.GetBytes(keywords[index]);
-                }
-                catch (EncoderFallbackException)
-                {
-                    throw new ShaderValidationException("Invalid UTF-8 in shader keyword");
-                }
-
-                WriteUInt32(output, (uint)encoded.Length);
-                output.Write(encoded, 0, encoded.Length);
-                WritePadding(output);
+        private static void WriteKeywords(byte[] bytes, ref int cursor, string[] keywords)
+        {
+            WriteUInt32(bytes, cursor, (uint)keywords.Length);
+            cursor += 4;
+            foreach (var keyword in keywords)
+            {
+                int size = StrictUtf8.GetBytes(keyword, 0, keyword.Length, bytes, cursor + 4);
+                WriteUInt32(bytes, cursor, (uint)size);
+                cursor += 4 + ((size + 3) & ~3);
             }
         }
 
@@ -638,7 +645,10 @@ namespace ShaderConversion
         internal const int MaximumPreservedProgramCount = 8192;
         internal const int MaximumDecompressedLength = 64 * 1024 * 1024;
 
-        private static readonly ArrayPool<byte> DecodeScratch = ArrayPool<byte>.Create(MaximumDecompressedLength, 1);
+        // Don't populate the largest decode buckets just to encode a rare
+        // large table. LZ4's bound for 32 MiB would rent a 64 MiB buffer.
+        private const int MaximumPooledEncodeBytes = 4 * 1024 * 1024;
+        private static readonly ArrayPool<byte> TableScratch = ArrayPool<byte>.Create(MaximumDecompressedLength, 1);
 
         internal static List<byte[]> Decode(byte[] compressed, int decompressedLength, int entrySize, bool converted = false, bool allowEmpty = false,
             int maximumInputCount = MaximumInputProgramCount)
@@ -660,7 +670,7 @@ namespace ShaderConversion
             RequireValid(decompressedLength >= 4, "Invalid shader program table length");
             RequireLimit(decompressedLength <= MaximumDecompressedLength, "Invalid shader program table length");
 
-            byte[] raw = DecodeScratch.Rent(decompressedLength);
+            byte[] raw = TableScratch.Rent(decompressedLength);
             try
             {
                 int decodedLength;
@@ -686,7 +696,7 @@ namespace ShaderConversion
             }
             finally
             {
-                DecodeScratch.Return(raw);
+                TableScratch.Return(raw);
             }
         }
 
@@ -764,12 +774,19 @@ namespace ShaderConversion
         {
             int maximumCompressedLength = LZ4Codec.MaximumOutputSize(raw.Length);
             RequireLimit(maximumCompressedLength > 0, "Unable to size compressed shader program table");
-            byte[] compressed = new byte[maximumCompressedLength];
-            int compressedLength = LZ4Codec.Encode(raw, 0, raw.Length, compressed, 0, compressed.Length, LZ4Level.L09_HC);
-            if (compressedLength <= 0 || compressedLength > compressed.Length)
-                throw new InvalidOperationException("LZ4 failed to encode the shader program table");
-            System.Array.Resize(ref compressed, compressedLength);
-            return new ProgramBlob(compressed, raw.Length);
+            bool pooled = maximumCompressedLength <= MaximumPooledEncodeBytes;
+            var scratch = pooled ? TableScratch.Rent(maximumCompressedLength) : new byte[maximumCompressedLength];
+            try
+            {
+                int size = LZ4Codec.Encode(raw, 0, raw.Length, scratch, 0, maximumCompressedLength, LZ4Level.L09_HC);
+                if (size <= 0 || size > maximumCompressedLength)
+                    throw new InvalidOperationException("LZ4 failed to encode the shader program table");
+                return new ProgramBlob(CopyRange(scratch, 0, size), raw.Length);
+            }
+            finally
+            {
+                if (pooled) TableScratch.Return(scratch);
+            }
         }
 
         // Measure before allocation so the enclosing multi-platform layout can apply

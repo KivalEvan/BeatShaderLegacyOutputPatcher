@@ -226,6 +226,7 @@ namespace ShaderConversion
                     var fileRewrites = new Dictionary<long, ShaderRewrite>();
                     var directReplacements = directLoadOnly ? new Dictionary<long, byte[]>() : null;
                     rewrites.Add(currentFile, fileRewrites);
+                    var shaderTemplates = new Dictionary<int, AssetTypeTemplateField>();
                     var shaderInfos = shaders.ToDictionary(info => info.PathId);
                     var sceneSources = scene != null && !original[index].Endianness
                         ? new Dictionary<long, AssetTypeValueField>(shaders.Count) : null;
@@ -244,7 +245,7 @@ namespace ShaderConversion
                             Reject(fontExcludedShaders == null || !fontExcludedShaders.TryGetValue(currentFile, out var protectedIds) || !protectedIds.Contains(pathId),
                                 "InvalidBundle", "Non-font Shader conversion reached a font-excluded dependency; exclusion closure is not exclusive.");
                             var originalInfo = shaderInfos[pathId];
-                            var originalTree = ReadShaderField(manager, assets, originalInfo);
+                            var originalTree = ReadShaderField(manager, assets, originalInfo, shaderTemplates);
                             Reject(originalTree.WriteToByteArray(assets.file.Header.Endianness).SequenceEqual(ReadObject(assets.file, originalInfo)),
                                 "PreservationFailure", "Shader class cannot round-trip exactly");
                             if (options.AllowPartialConversion) ShaderInputValidation.ValidateKnownLayout(originalTree, assets.file.Metadata.UnityVersion);
@@ -257,7 +258,10 @@ namespace ShaderConversion
                             // rewrite owns a clone and can discard the original field tree.
                             recoverySources?.Add((memberIndex, pathId, assets.file.Reader, originalTree.TemplateField));
                             sceneSources?.Add(pathId, originalTree);
-                            return originalTree;
+                            return new OriginalShaderDependencyScope.Prepared
+                            {
+                                Tree = originalTree, LayoutValidated = options.AllowPartialConversion
+                            };
                         }, token, (pathId, candidate) => OriginalAuthoredSubshaderSelectionRule.Patch(candidate,
                             assets.file.Metadata.UnityVersion, options.AddUrpTags, assets.file.Header.Endianness,
                             sourceHash, currentFile, pathId, assets.file.Metadata.Externals.Count, classIds, ReadReservedTags, deferProgramTable),
@@ -561,11 +565,12 @@ namespace ShaderConversion
             { throw new InvalidDataException("Bundle member '" + bundle.file.GetFileName(index) + "' has invalid serialized metadata: " + exception.Message, exception); }
         }
 
-        private static AssetTypeValueField ReadShaderField(AssetsManager manager, AssetsFileInstance assets, AssetFileInfo info)
+        private static AssetTypeValueField ReadShaderField(AssetsManager manager, AssetsFileInstance assets, AssetFileInfo info,
+            Dictionary<int, AssetTypeTemplateField> shaderTemplates)
         {
             ConversionMeasurements.Add("parse.shader-object.attempts");
 
-            try { return manager.GetBaseField(assets, info); }
+            try { return manager.ReadObjectTree(assets, info, shaderTemplates); }
             catch (Exception exception) when (exception is ArgumentException || exception is IndexOutOfRangeException)
             { throw new InvalidDataException("Serialized Shader data or type tree is invalid: " + exception.Message, exception); }
         }
@@ -793,10 +798,12 @@ namespace ShaderConversion
                 }
                 if (shaders == null) continue;
                 var assets = ReadAssetsFile(manager, bundle, index);
+                using var templateFingerprints = ShaderSerializationSchema.ReuseOwnedTemplateFingerprints();
+                var shaderTemplates = new Dictionary<int, AssetTypeTemplateField>();
                 foreach (var pair in shaders)
                 {
                     token.ThrowIfCancellationRequested();
-                    var tree = ReadShaderField(manager, assets, assets.file.GetAssetInfo(pair.Key));
+                    var tree = ReadShaderField(manager, assets, assets.file.GetAssetInfo(pair.Key), shaderTemplates);
                     var programs = LegacyUnlitRule.Programs(tree, LegacyUnlitRule.EntrySize(tree), converted: true, version: after.UnityVersion);
                     Check(programs.Count == pair.Value.OutputPrograms.Count && programs.Zip(pair.Value.OutputPrograms, (a, b) => a.SequenceEqual(b)).All(equal => equal), "Patched shader programs changed during serialization.");
                     Check(programs.Take(pair.Value.OriginalPrograms.Count).Zip(pair.Value.OriginalPrograms, (a, b) => a.SequenceEqual(b)).All(equal => equal), "Original shader programs changed.");

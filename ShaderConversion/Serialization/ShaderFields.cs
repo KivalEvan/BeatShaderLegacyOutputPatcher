@@ -6,6 +6,12 @@ namespace ShaderConversion
 {
     internal static class ShaderFields
     {
+        // Use only with transactional rules which clone before editing and
+        // publish their result by replacing Children and Value on this root.
+        internal static AssetTypeValueField PublicationRoot(AssetTypeValueField source)
+            => new AssetTypeValueField { TemplateField = source.TemplateField, IsDummy = source.IsDummy,
+                Children = source.Children, Value = source.Value };
+
         internal static bool SameProgramField(AssetTypeValueField a, AssetTypeValueField b, bool ignoreTier = false)
         {
             if (a.TemplateField != b.TemplateField || a.Children.Count != b.Children.Count) return false;

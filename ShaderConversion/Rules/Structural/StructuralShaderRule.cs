@@ -67,9 +67,14 @@ namespace ShaderConversion
             }
             internal long Index(string value)
             {
-                var existing = NameMap.Where(p => p.Value == value).ToArray();
-                if (existing.Length != 0) return existing[0].Key;
-                var index = checked(NameMap.Keys.Max() + 1); RequireLimit(index <= int.MaxValue, "Shader name index overflow");
+                // ReadPass guarantees that this map is nonempty and its indices are nonnegative.
+                long highest = 0;
+                foreach (var pair in NameMap)
+                {
+                    if (pair.Value == value) return pair.Key;
+                    highest = Math.Max(highest, pair.Key);
+                }
+                var index = checked(highest + 1); RequireLimit(index <= int.MaxValue, "Shader name index overflow");
                 NameMap.Add(index, value); AppendPair(Names, value, (int)index); return index;
             }
         }
@@ -492,7 +497,8 @@ namespace ShaderConversion
                 bool retainedCubemap = false;
                 foreach (var stage in pass.Stages)
                 {
-                    var records = native ? new List<AssetTypeValueField>(stage.Variants.Count) : stage.Array.Children.ToList();
+                    var records = new List<AssetTypeValueField>(stage.Variants.Count + (native ? 0 : stage.Array.Children.Count));
+                    if (!native) records.AddRange(stage.Array.Children);
                     if (cubeIndex >= 0 && stage.Variants.Any(v => v.Global.Contains(cubeIndex)))
                     {
                         RequireOrdinarySiblings(stage, cubeIndex);
@@ -539,8 +545,14 @@ namespace ShaderConversion
                                 pass.SubShaderIndex, pass.PassIndex));
                         converted.Report.AssociatePrograms((int)Number(source, "m_BlobIndex"), envelope.Dxbc, converted.Program);
                         envelope.Dxbc = converted.Program;
-                        var keywords = envelope.Keywords.Select(k => k == Sps ? Spi : k);
-                        envelope.Keywords = native ? keywords.ToArray() : keywords.Concat(new[] { Compatibility }).ToArray();
+                        var keywords = new string[envelope.Keywords.Length + (native ? 0 : 1)];
+                        for (int index = 0; index < envelope.Keywords.Length; index++)
+                        {
+                            var keyword = envelope.Keywords[index];
+                            keywords[index] = keyword == Sps ? Spi : keyword;
+                        }
+                        if (!native) keywords[keywords.Length - 1] = Compatibility;
+                        envelope.Keywords = keywords;
                         foreach (var edit in edits) if (edit.ReplacementGroup == null) ApplyBufferEdit(record, pass, edit);
                         foreach (var texture in Items(record, "m_TextureParams").Where(t => arrays.Contains(pass.Name(Number(t, "m_NameIndex"))))) SetNumber(Field(texture, "m_Dim"), 5);
                         foreach (var keyword in Items(record, keywordField)) if (Number(keyword) == pass.StereoIndex) SetNumber(keyword, pass.SpiIndex);
@@ -559,7 +571,9 @@ namespace ShaderConversion
                         else
                         {
                             var marker = Items(stage.Stereo[0].Record, keywordField)[0].Clone(); SetNumber(marker, pass.CompatibilityIndex);
-                            var keywordArray = Array(Field(record, keywordField)); ReplaceArray(keywordArray, keywordArray.Children.Concat(new[] { marker }).ToList());
+                            var keywordArray = Array(Field(record, keywordField));
+                            keywordArray.Children.Add(marker);
+                            keywordArray.AsArray = new AssetTypeArrayInfo(keywordArray.Children.Count);
                         }
                         SetNumber(Field(record, "m_BlobIndex"), output.Count);
                         if (variant.Stereo) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements")
@@ -807,10 +821,9 @@ namespace ShaderConversion
                     pass.RetainedObjectInstancing = true;
                     variants = variants.Where(variant => !variant.ObjectInstanced).ToList();
                 }
-                var mono = variants.Where(v => !v.Stereo).ToArray(); var sps = variants.Where(v => v.Stereo).ToList();
-                if (!pass.ModeCoexistence) Require(mono.Length == sps.Count && mono.Select(v => v.Family(pass.StereoIndex)).Distinct().Count() == mono.Length
-                    && sps.Select(v => v.Family(pass.StereoIndex)).Distinct().Count() == sps.Count
-                    && mono.Select(v => v.Family(pass.StereoIndex)).OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(sps.Select(v => v.Family(pass.StereoIndex)).OrderBy(k => k, StringComparer.Ordinal)), "Unpaired or ambiguous mono/SPS feature family in " + descriptor.Item1);
+                var sps = variants.Where(v => v.Stereo).ToList();
+                if (!pass.ModeCoexistence)
+                    Require(HasPairedFamilies(variants, sps, pass.StereoIndex), "Unpaired or ambiguous mono/SPS feature family in " + descriptor.Item1);
                 pass.Stages.Add(new Stage { Kind = descriptor.Item2, Array = array, Original = original, Variants = variants, Stereo = sps });
             }
             ShaderHardwareTierPairing.RequireStageCoverage(pass.Stages.Single(s => s.Kind == 1).Variants,
@@ -823,6 +836,17 @@ namespace ShaderConversion
                 else Require(pass.Stages.All(s => s.Kind == 0 || s.Kind == 1), "Original instance carrier does not support geometry stages");
             }
             return pass;
+        }
+
+        private static bool HasPairedFamilies(List<Variant> variants, List<Variant> stereo, long stereoIndex)
+        {
+            if (variants.Count - stereo.Count != stereo.Count) return false;
+            var unmatched = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var variant in variants)
+                if (!variant.Stereo && !unmatched.Add(variant.Family(stereoIndex))) return false;
+            foreach (var variant in stereo)
+                if (!unmatched.Remove(variant.Family(stereoIndex))) return false;
+            return true;
         }
 
         private static void RequireInstanceLinks(Pass pass, UnityProgram[] envelopes, Dictionary<string, AssetTypeValueField> properties)

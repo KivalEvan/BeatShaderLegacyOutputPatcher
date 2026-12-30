@@ -1545,6 +1545,8 @@ namespace ShaderConversion
             private readonly AssetsFileInstance assets;
             private readonly CancellationToken token;
             private readonly Dictionary<long, AssetTypeValueField> trees = new Dictionary<long, AssetTypeValueField>();
+            // Proof reads only inspect fields. Trees in this member can share template nodes.
+            private readonly Dictionary<int, AssetTypeTemplateField> templates = new Dictionary<int, AssetTypeTemplateField>();
             private long typedObjectBytes;
             internal string UnityVersion => assets.file.Metadata.UnityVersion;
             internal AnimatorLayout Layout { get; }
@@ -1577,7 +1579,7 @@ namespace ShaderConversion
                     typedObjectBytes = checked(typedObjectBytes + info.ByteSize);
                     if (typedObjectBytes > MaximumTypedMemberBytes)
                         throw new ProofRejected("Prefab Animator proof exceeds the bounded typed-member byte budget.");
-                    trees.Add(info.PathId, tree = manager.ReadObjectTree(assets, info));
+                    trees.Add(info.PathId, tree = manager.ReadObjectTree(assets, info, templates));
                 }
                 return tree;
             }
