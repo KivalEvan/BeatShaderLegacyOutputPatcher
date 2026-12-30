@@ -92,8 +92,8 @@ namespace ShaderConversion
         }
 
         // Each attempt owns its writable metadata, including every name map and
-        // stage array. Original rows stay in authored order and are never edited.
-        // Only a newly derived row gets a deep copy in PatchCore.
+        // stage array. Callers must keep shared original rows read-only and
+        // clone any row before editing it.
         internal static AssetTypeValueField CopyCandidate(AssetTypeValueField tree)
         {
             static AssetTypeValueField CopyArray(AssetTypeValueField field,

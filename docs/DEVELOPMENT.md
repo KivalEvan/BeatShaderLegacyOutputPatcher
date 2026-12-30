@@ -9,6 +9,7 @@ Run commands from the source root in fish. Replace example paths with your local
 | Goal | Prerequisites |
 | --- | --- |
 | Portable libraries, CLI and managed tests | .NET 10 SDK and runtime, plus access to the project's NuGet packages or a populated cache. |
+| NativeAOT CLI | .NET 11 SDK, the native compiler and linker for the target host, and the project’s NuGet packages. |
 | [Shared URP inputs](../ShaderConversion.URP/README.md) | Portable prerequisites and Unity 6.3 / URP 17.3 managed references. You can use the target game's Managed directory. |
 | Unity adapter | The portable prerequisites, the target game's `Beat Saber_Data/Managed` assemblies and the [depth shader setup](../ShaderConversion.Unity/README.md#preview-depth-utility). The project restores the .NET Framework 4.7.2 reference assemblies. |
 | Runtime plugin | The adapter inputs, BSIPA's `IPA.Loader.dll` in Managed and `0Harmony.dll` in `Libs`. |
@@ -16,7 +17,7 @@ Run commands from the source root in fish. Replace example paths with your local
 | [Vivify for Beat Saber 1.47](../Integrations/Vivify/README.md#build-from-source) | The pinned Vivify fork with the supplied patch, game and mod references, the matching converter pair and `ShaderConversion.URP.dll`. This is a separate `net48` build outside the solution. |
 | Optional preview scripts | Python and [requirements.txt](../requirements.txt). Keep this environment separate from the game. |
 
-The portable libraries target `netstandard2.0`. The CLI and regression runner target `net10.0`. The URP library, Unity adapter, Beat Shader Runtime and the asset preview plugin target `net472`. A .NET 11 SDK with the .NET 10 targeting packs can also build the source. On a machine with only the .NET 11 runtime, the managed tools have been exercised with `env DOTNET_ROLL_FORWARD=Major dotnet run …`. This override applies only to that command.
+The portable libraries target `netstandard2.0`. The managed CLI and regression runner target `net10.0`. The URP library, Unity adapter, Beat Shader Runtime and the asset preview plugin target `net472`. A .NET 11 SDK with the .NET 10 targeting packs can also build the source. On a machine with only the .NET 11 runtime, the managed tools have been exercised with `env DOTNET_ROLL_FORWARD=Major dotnet run …`. This override applies only to that command.
 
 ## Convert from the command line
 
@@ -45,6 +46,20 @@ Each flag may appear once after the two positional paths. The default is strict 
 | `2` | Invalid usage, a protected path or a handled file-access error. Read standard error. |
 
 [The CLI](../ConversionCli/Program.cs) prints the report before the final file write. Check the exit code even if the report says `Success`. A late measurements-write failure goes to standard error without changing the conversion's exit code. The sidecar reports process-wide managed allocation totals and one working-set observation. It cannot measure peak player memory, GPU work or Unity rendering. See [measurement fields](../ShaderConversion/README.md#optional-conversion-measurements).
+
+### Publish the NativeAOT CLI
+
+Use the .NET 11 SDK on the target OS. For Linux x64 with Clang and the zlib development files installed, run these commands from the repository root.
+
+```fish
+dotnet publish ConversionCli -c Release -r linux-x64 -p:NativeAot=true
+./ConversionCli/bin/Release/net11.0/linux-x64/publish/ConversionCli \
+    "/path/to/input.saber" "/path/to/converted.saber"
+```
+
+`NativeAot` sets `PublishAot` on the executable only. The published CLI runs without a separate .NET runtime and accepts the same arguments as the managed CLI. Both retain the [optional liblzma decoder](CONVERSION.md#1-establish-the-input-and-its-limits).
+
+The CLI [JSON context](../ConversionCli/CliJsonContext.cs) generates a write-only serializer for the stdout report. Keep generated property metadata for the streamed measurement sidecar. When testing it, check the JSON file and standard error even after a successful conversion. The [proof comparer generator](../ShaderConversion.Generators/ProofEqualityGenerator.cs) follows the public properties used in Unity 2021 preservation checks. Both run at build time. If a new proof descriptor triggers `BSLOP001`, define how to compare its contents before using it in a report.
 
 ## Build the game projects
 

@@ -44,7 +44,7 @@ The CLI writes JSON to standard output. It refuses to overwrite the input or an 
 | `Success` is false | Read `Diagnostics` and the ordered `RuleAttempts`. A strict run writes no bundle. |
 | `IsPartial` is true with `--allow-partial` | Output contains unchanged shaders. Isolate affected renderer groups before rendering. The CLI can exit successfully with partial output. |
 
-For the exact flags, exit codes and profiling limits see [CLI behavior](docs/DEVELOPMENT.md#convert-from-the-command-line).
+See [CLI behavior](docs/DEVELOPMENT.md#convert-from-the-command-line) for flags, exit codes and profiling limits. You can also [publish a NativeAOT executable](docs/DEVELOPMENT.md#publish-the-nativeaot-cli) with the .NET 11 SDK.
 
 ## Choose an integration
 

@@ -181,6 +181,8 @@ The converter compares the output with the captured source before exposing it to
 - Unchanged objects and every held Shader must have byte-identical payloads.
 - Each rewritten program table must match the staged result and retain its original prefix. Player and mixed-backend routes also check the relevant source layout and untouched backends.
 
+For a recognized little-endian editor Shader with one nonempty D3D11 table, the [verification reader](../ShaderConversion/Serialization/ShaderVerificationReader.cs) walks the serialized pass data to check lengths and alignment without rebuilding the pass objects. The converter still decodes the table and compares each program. Player, mixed-backend and empty-table checks use the full value tree.
+
 A mismatch returns `PreservationFailure` without bytes. Archive compression and the changed objects can make the whole output digest different from the input digest.
 
 ## Interpret a result

@@ -172,7 +172,7 @@ namespace ShaderConversion
             {
                 // Some existing profiles qualify the original declaration shape. Keep it visible
                 // while the same source-bound context defers only native dependency execution.
-                candidate = original.Clone();
+                candidate = StructuralShaderRule.CopyCandidate(original);
                 try { rewrite = StructuralShaderRule.PatchOwnPrograms(candidate, version, addTags, new Context(candidate, version), deferProgramTable); }
                 catch (UnsupportedShaderException originalRejection)
                 {
@@ -194,7 +194,7 @@ namespace ShaderConversion
                         if (!StructuralShaderRule.HasOriginalObjectInstancingLabel(original))
                             throw ShaderRuleDiagnostics.Rejected(new ShaderRuleAttempt("standalone own programs", analysisRejection),
                                 new ShaderRuleAttempt("declared own programs", originalRejection));
-                        candidate = original.Clone();
+                        candidate = StructuralShaderRule.CopyCandidate(original);
                         try { rewrite = StructuralShaderRule.PatchOwnProgramsRetainingObjectInstancing(candidate, version, addTags, new Context(candidate, version), deferProgramTable); }
                         catch (UnsupportedShaderException instanceSelectionRejection)
                         {

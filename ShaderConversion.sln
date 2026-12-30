@@ -18,12 +18,18 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.Regression
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "BeatShaderRuntime", "RuntimeMod\BeatShaderRuntime.csproj", "{765CAFCB-8E21-4247-9211-5992DD10FB11}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "ShaderConversion.Generators", "ShaderConversion.Generators\ShaderConversion.Generators.csproj", "{7D0F54E0-3332-440E-A8D6-2D088500496B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
 		Release|Any CPU = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{7D0F54E0-3332-440E-A8D6-2D088500496B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7D0F54E0-3332-440E-A8D6-2D088500496B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7D0F54E0-3332-440E-A8D6-2D088500496B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7D0F54E0-3332-440E-A8D6-2D088500496B}.Release|Any CPU.Build.0 = Release|Any CPU
 		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{765CAFCB-8E21-4247-9211-5992DD10FB11}.Release|Any CPU.ActiveCfg = Release|Any CPU

@@ -11,7 +11,8 @@ namespace ShaderConversion
         // object. Read into the bounded snapshot directly, retaining object-relative
         // alignment and releasing the shared reader before interpreting the tree.
         internal static AssetTypeValueField ReadObjectTree(this AssetsManager manager,
-            AssetsFileInstance assets, AssetFileInfo info, Dictionary<int, AssetTypeTemplateField> memberTemplates = null)
+            AssetsFileInstance assets, AssetFileInfo info, Dictionary<int, AssetTypeTemplateField> memberTemplates = null,
+            bool verifyProgramsOnly = false)
         {
             if (info.IsReplacerPreviewable)
                 return manager.GetBaseField(assets, info);
@@ -52,7 +53,15 @@ namespace ShaderConversion
                 }
             }
             using (var snapshot = new MemoryStream(bytes, writable: false))
-                return template.MakeValue(new AssetsFileReader(snapshot), 0L, references);
+            {
+                var reader = new AssetsFileReader(snapshot);
+                if (verifyProgramsOnly && !file.Header.Endianness)
+                {
+                    var table = ShaderVerificationReader.TryReadProgramTable(template, reader, references, bytes);
+                    if (table != null) return table;
+                }
+                return template.MakeValue(reader, 0L, references);
+            }
         }
     }
 }

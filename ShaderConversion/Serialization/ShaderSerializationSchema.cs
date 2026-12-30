@@ -117,7 +117,13 @@ namespace ShaderConversion
             var blob = Field(Field(tree, "compressedBlob"), "Array");
             RequireValid(blob.TemplateField.IsArray && blob.Value?.ValueType == AssetValueType.ByteArray,
                 "Invalid serialized shader program blob schema");
-            switch (Fingerprint(tree.TemplateField))
+            return Recognize(tree.TemplateField) ?? throw new UnsupportedShaderException(
+                "Unsupported complete Shader serialization shape; no Editor version is used to infer a layout");
+        }
+
+        internal static ShaderSerializationSchema Recognize(AssetTypeTemplateField template)
+        {
+            switch (Fingerprint(template))
             {
                 case "b31e86088025717c0ab1ca33df6fe051d41a18af9b8bda33efaadb77db9a7b0a": return OlderGlobal;
                 case "59c7182d5757c37aca28ac9cea0e0c1912d56ab25617bfe6036f5900ec8f79e9": return EarlierGlobal;
@@ -126,7 +132,7 @@ namespace ShaderConversion
                 case "d2e54c10adf8193f9a925f9871f6ce822fbb91d9b3b1947d4ee33916f6d3c9ff": return Player;
                 case "7d21f72ecb99df36128e6fba7c59971b81077e99d4294540339b9f9ad025a977": return StagePlayer;
                 case "75920139ee27717c99d26c7bd01dda77101d9aca5b98189598bca224ab0d8791": return RuntimeStagePlayer;
-                default: throw new UnsupportedShaderException("Unsupported complete Shader serialization shape; no Editor version is used to infer a layout");
+                default: return null;
             }
         }
 

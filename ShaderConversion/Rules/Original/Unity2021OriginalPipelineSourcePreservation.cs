@@ -20,9 +20,9 @@ namespace ShaderConversion
             var expected = Unity2021OriginalPipelineSourceRule.ReproduceForPreservation(expectedTree, version, owners[0].Kind == "UnadmittedOriginalShaderData").Report;
             RequirePreserved(expectedTree.WriteToByteArray().SequenceEqual(after.WriteToByteArray())
                 && report.ShaderName == expected.ShaderName && report.OriginalProgramCount == expected.OriginalProgramCount && report.OutputProgramCount == expected.OutputProgramCount
-                && Unity2021MonoSourcePreservation.Equal(report.StageConversions, expected.StageConversions)
-                && Unity2021MonoSourcePreservation.Equal(report.RuntimeBufferPlans, expected.RuntimeBufferPlans)
-                && Unity2021MonoSourcePreservation.Equal(report.RuntimeRequirements.Take(expected.RuntimeRequirements.Count).ToArray(), expected.RuntimeRequirements)
+                && ProofEquality.Equal(report.StageConversions, expected.StageConversions)
+                && ProofEquality.Equal(report.RuntimeBufferPlans, expected.RuntimeBufferPlans)
+                && ProofEquality.Equal(report.RuntimeRequirements.Take(expected.RuntimeRequirements.Count).ToArray(), expected.RuntimeRequirements)
                 && sources.Length == expected.RuntimeRequirements.Count(requirement => requirement.Unity2021PipelineSource != null),
                 "Player pipeline changes original bytes, append ownership, compiled proof, native metadata or complete source/cohort obligations");
         }

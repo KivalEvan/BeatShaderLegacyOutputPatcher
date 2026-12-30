@@ -13,6 +13,7 @@
 !/RuntimeMod/
 !/ShaderConversion/
 !/ShaderConversion.Core/
+!/ShaderConversion.Generators/
 !/ShaderConversion.Unity/
 !/ShaderConversion.URP/
 !/ShaderConversion.UrpPassRouting/

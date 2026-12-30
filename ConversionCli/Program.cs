@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using ShaderConversion;
 using ShaderConversion.Core;
@@ -60,32 +61,12 @@ internal static class Program
                 ConversionMeasurements.Add("io.input.bytes", input.LongLength);
                 BundleConversionResult result;
                 using (ConversionMeasurements.BeginSpan("conversion.request")) result = BundleConverter.Convert(input, options);
-                object report;
+                CliConversionReport report;
                 using (ConversionMeasurements.BeginSpan("diagnostics.capture"))
-                {
-                    // Retain existing strict-mode fields and complete schema/provenance reporting.
-                    report = new
-                    {
-                        result.Success, result.SourceSha256, result.OutputSha256, result.Target,
-                        result.PreservedNonShaderObjects, result.Shaders, result.Diagnostics,
-                        result.RuntimeBufferPlans, result.RuntimeBufferPlanOccurrences, result.RuntimeBufferPlanGroups,
-                        result.RuntimeBufferPlanConflicts, result.RuntimeRequirements
-                    };
-                    if (options.AllowPartialConversion)
-                        report = new
-                        {
-                            result.Success, result.HasOutput, result.IsPartial,
-                            options.AllowPartialConversion, options.AddUrpTags,
-                            ConvertedShaders = result.Shaders.Count, result.PreservedUnconvertedShaders,
-                            result.SourceSha256, result.OutputSha256, result.Target,
-                            result.PreservedNonShaderObjects, result.Shaders, result.Diagnostics,
-                            result.RuntimeBufferPlans, result.RuntimeBufferPlanOccurrences, result.RuntimeBufferPlanGroups,
-                            result.RuntimeBufferPlanConflicts, result.RuntimeRequirements
-                        };
-                }
+                    report = new CliConversionReport(result, options);
                 string json;
                 using (ConversionMeasurements.BeginSpan("diagnostics.serialization"))
-                    json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
+                    json = JsonSerializer.Serialize(report, CliJsonContext.Default.CliConversionReport);
                 ConversionMeasurements.Add("diagnostics.constructed-utf16-code-units", json.Length);
                 using (ConversionMeasurements.BeginSpan("diagnostics.stdout-write")) Console.WriteLine(json);
                 if (!result.HasOutput) return 1;
@@ -109,22 +90,20 @@ internal static class Program
                         // These are process-wide managed totals, including recorder overhead and
                         // other managed threads. The measurement sidecar's own output is excluded.
                         using var process = Process.GetCurrentProcess();
-                        var envelope = new
-                        {
-                            Measurements = measurements.Capture(),
-                            Host = new { Runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
-                                OS = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
-                                ProcessId = Environment.ProcessId, Stopwatch.Frequency,
-                                ManagedAllocatedBytesDelta = GC.GetTotalAllocatedBytes(false) - allocatedBefore,
-                                Gen0Collections = GC.CollectionCount(0) - collectionsBefore[0],
-                                Gen1Collections = GC.CollectionCount(1) - collectionsBefore[1],
-                                Gen2Collections = GC.CollectionCount(2) - collectionsBefore[2],
-                                ObservedWorkingSetBytes = process.WorkingSet64,
-                                ObservationScope = "Process-wide managed totals through snapshot; includes recorder cost, excludes sidecar serialization/I/O. Working set is one observation, not peak or owned/native allocation.",
-                                ProcessCacheState = "Fresh CLI process; OS file cache state unknown; no converter cache added." }
-                        };
+                        var envelope = new CliMeasurementEnvelope(measurements.Capture(), new CliMeasurementHost(
+                            Runtime: RuntimeInformation.FrameworkDescription,
+                            OS: RuntimeInformation.OSDescription,
+                            ProcessId: Environment.ProcessId,
+                            Frequency: Stopwatch.Frequency,
+                            ManagedAllocatedBytesDelta: GC.GetTotalAllocatedBytes(false) - allocatedBefore,
+                            Gen0Collections: GC.CollectionCount(0) - collectionsBefore[0],
+                            Gen1Collections: GC.CollectionCount(1) - collectionsBefore[1],
+                            Gen2Collections: GC.CollectionCount(2) - collectionsBefore[2],
+                            ObservedWorkingSetBytes: process.WorkingSet64,
+                            ObservationScope: "Process-wide managed totals through snapshot; includes recorder cost, excludes sidecar serialization/I/O. Working set is one observation, not peak or owned/native allocation.",
+                            ProcessCacheState: "Fresh CLI process; OS file cache state unknown; no converter cache added."));
                         using (var output = new FileStream(measurementsPath, FileMode.CreateNew, FileAccess.Write))
-                            JsonSerializer.Serialize(output, envelope, new JsonSerializerOptions { WriteIndented = true });
+                            JsonSerializer.Serialize(output, envelope, CliJsonContext.Default.CliMeasurementEnvelope);
                     }
                     catch (Exception error) { Console.Error.WriteLine("Measurement output failed: " + error.Message); }
                 }

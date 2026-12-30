@@ -566,11 +566,11 @@ namespace ShaderConversion
         }
 
         private static AssetTypeValueField ReadShaderField(AssetsManager manager, AssetsFileInstance assets, AssetFileInfo info,
-            Dictionary<int, AssetTypeTemplateField> shaderTemplates)
+            Dictionary<int, AssetTypeTemplateField> shaderTemplates, bool verifyProgramsOnly = false)
         {
             ConversionMeasurements.Add("parse.shader-object.attempts");
 
-            try { return manager.ReadObjectTree(assets, info, shaderTemplates); }
+            try { return manager.ReadObjectTree(assets, info, shaderTemplates, verifyProgramsOnly); }
             catch (Exception exception) when (exception is ArgumentException || exception is IndexOutOfRangeException)
             { throw new InvalidDataException("Serialized Shader data or type tree is invalid: " + exception.Message, exception); }
         }
@@ -803,12 +803,13 @@ namespace ShaderConversion
                 foreach (var pair in shaders)
                 {
                     token.ThrowIfCancellationRequested();
-                    var tree = ReadShaderField(manager, assets, assets.file.GetAssetInfo(pair.Key), shaderTemplates);
+                    bool standalonePlayer = pair.Value.Report.RuntimeRequirements.Any(requirement => requirement.Original2021Source != null
+                        || requirement.Unity2021MonoSource != null);
+                    var tree = ReadShaderField(manager, assets, assets.file.GetAssetInfo(pair.Key), shaderTemplates,
+                        verifyProgramsOnly: !standalonePlayer);
                     var programs = LegacyUnlitRule.Programs(tree, LegacyUnlitRule.EntrySize(tree), converted: true, version: after.UnityVersion);
                     Check(programs.Count == pair.Value.OutputPrograms.Count && programs.Zip(pair.Value.OutputPrograms, (a, b) => a.SequenceEqual(b)).All(equal => equal), "Patched shader programs changed during serialization.");
                     Check(programs.Take(pair.Value.OriginalPrograms.Count).Zip(pair.Value.OriginalPrograms, (a, b) => a.SequenceEqual(b)).All(equal => equal), "Original shader programs changed.");
-                    bool standalonePlayer = pair.Value.Report.RuntimeRequirements.Any(requirement => requirement.Original2021Source != null
-                        || requirement.Unity2021MonoSource != null);
                     bool mixedBackends = ShaderFields.Items(tree, "platforms").Count > 1;
                     if (standalonePlayer || mixedBackends)
                     {

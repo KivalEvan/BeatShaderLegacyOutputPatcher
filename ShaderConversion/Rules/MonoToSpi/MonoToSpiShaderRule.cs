@@ -17,11 +17,11 @@ namespace ShaderConversion
         internal static ShaderRewrite Patch(AssetTypeValueField tree, string version, bool addTags)
         {
             if (!addTags && StructuralShaderRule.HasOriginalObjectInstancingLabel(tree))
-                return WithNativeFieldFallback(tree, Standard, () => OriginalMonoInstanceBanksRule.PatchStandaloneTypedNativeCohorts(tree, version, addTags),
+                return TryCandidates(tree, CandidateMode.NestedStandalone, Standard, () => OriginalMonoInstanceBanksRule.PatchStandaloneTypedNativeCohorts(tree, version, addTags),
                     "MONO profiles/native fields", "standalone typed MONO cohorts");
             return Standard();
 
-            ShaderRewrite Standard() => WithNativeFieldFallback(tree, () => PatchQualified(tree, version, addTags),
+            ShaderRewrite Standard() => TryCandidates(tree, CandidateMode.Standalone, () => PatchQualified(tree, version, addTags),
                 () => MonoToSpiNativeFieldsRule.Patch(tree, version, addTags));
         }
 
@@ -97,11 +97,19 @@ namespace ShaderConversion
 
         private static ShaderRewrite WithNativeFieldFallback(AssetTypeValueField tree, Func<ShaderRewrite> qualified, Func<ShaderRewrite> fallback,
             string qualifiedName = "MONO profiles", string fallbackName = "MONO native fields")
+            => TryCandidates(tree, CandidateMode.DeepCopy, qualified, fallback, qualifiedName, fallbackName);
+
+        private enum CandidateMode { DeepCopy, Standalone, NestedStandalone }
+
+        private static ShaderRewrite TryCandidates(AssetTypeValueField tree, CandidateMode mode,
+            Func<ShaderRewrite> qualified, Func<ShaderRewrite> fallback,
+            string qualifiedName = "MONO profiles", string fallbackName = "MONO native fields")
         {
-            // Keep the original children untouched. Only the working copies are
-            // writable, so a final rejection can restore the root without another clone.
+            // Attempts own their writable metadata. Standalone rules can share
+            // original stage records because they clone each row before editing it.
             var original = PublicationRoot(tree);
-            BeginAttempt();
+            // The nested Standard route already creates its own candidate for each attempt.
+            if (mode != CandidateMode.NestedStandalone) BeginAttempt();
             try { return qualified(); }
             catch (UnsupportedShaderException qualifiedRejection)
             {
@@ -120,7 +128,7 @@ namespace ShaderConversion
 
             void BeginAttempt()
             {
-                var candidate = original.Clone();
+                var candidate = mode == CandidateMode.DeepCopy ? original.Clone() : StructuralShaderRule.CopyCandidate(original);
                 tree.Children = candidate.Children; tree.Value = candidate.Value;
             }
 
