@@ -51,7 +51,7 @@ namespace ShaderConversion.Core
                             operand.Components == (register == uv || packed ? Xy : Y), "Unexpected text input declaration");
                         if (register == legacy) { ++scaleDecl; drop = !packed; continue; }
                         ++atlasDecl;
-                        words = (uint[])instruction.Words.Clone();
+                        words = instruction.Words.ToArray();
                         words[operand.Start] |= 8u << 4;
                         continue;
                     }
@@ -75,11 +75,11 @@ namespace ShaderConversion.Core
                         other.Components == byteOffset % 16 / 4)
                         ++product;
                     else throw new UnsupportedProgramException("Unexpected signed text scale arithmetic");
-                    words = (uint[])instruction.Words.Clone();
+                    words = instruction.Words.ToArray();
                     words[operand.Indices[0].WordOffset] = uv;
                     words[operand.Start] |= 2u << 4; // scalar selector y -> w, including the absolute modifier
                 }
-                if (!drop) output.Add(words == null ? instruction : DecodeInstruction(words));
+                if (!drop) output.Add(words == null ? instruction : DecodeOwnedInstruction(words));
             }
             Require(unpacked == (packed ? 1 : 0) && atlasDecl == 1 && scaleDecl == 1 && compare == 1 && product == 1,
                 "Incomplete or ambiguous signed text scale");

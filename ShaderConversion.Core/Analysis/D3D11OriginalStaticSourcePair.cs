@@ -70,7 +70,7 @@ namespace ShaderConversion.Core
                 Require(left.Length == right.Length, "Static source pair changes non-buffer instruction count");
                 for (int index = 0; index < left.Length; index++)
                 {
-                    var instruction = left[index]; var expected = (uint[])instruction.Words.Clone();
+                    var instruction = left[index]; var expected = instruction.Words.ToArray();
                     Require(instruction.Operands.All(o => o.Indices.All(i => i.Relative == null))
                         && right[index].Operands.All(o => o.Indices.All(i => i.Relative == null)),
                         "Static source pair excludes relative original addresses");

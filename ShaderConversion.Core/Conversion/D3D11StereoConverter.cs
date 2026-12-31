@@ -278,9 +278,9 @@ namespace ShaderConversion.Core
             if (relocation != 0)
                 foreach (var read in matrixReads)
                 {
-                    var words = (uint[])read.Item1.Words.Clone();
+                    var words = read.Item1.Words.ToArray();
                     words[read.Item2.Start + 2] = (uint)((int)words[read.Item2.Start + 2] + relocation);
-                    relocated.Add(read.Item1.Offset, DecodeInstruction(words));
+                    relocated.Add(read.Item1.Offset, DecodeOwnedInstruction(words));
                 }
             var patched = new List<Instruction>();
             var changed = new List<int>();
@@ -302,9 +302,9 @@ namespace ShaderConversion.Core
                 else if (relocated.ContainsKey(instruction.Offset)) { patched.Add(relocated[instruction.Offset]); changed.Add(instruction.Offset); }
                 else if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == stereoBuffer && target.BufferVectorCount != expectedVectors)
                 {
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[instruction.Operands[0].Indices[1].WordOffset] = (uint)target.BufferVectorCount;
-                    patched.Add(DecodeInstruction(words));
+                    patched.Add(DecodeOwnedInstruction(words));
                     changed.Add(instruction.Offset);
                 }
                 else patched.Add(instruction);

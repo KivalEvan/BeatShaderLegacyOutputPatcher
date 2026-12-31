@@ -69,8 +69,11 @@ namespace ShaderConversion.Core
             ConversionMeasurements.Add("dxbc.validator.instruction-scan.input-bytes", data?.LongLength ?? 0);
             RequireValid(data.Length >= 8 && data.Length % 4 == 0, "Token data is not DWORD-aligned");
             var count = data.Length / 4;
-            RequireValid(ReadUInt32(data, 4) == count, "Invalid shader token count");
-            uint version = ReadUInt32(data, 0);
+            var words = new uint[count];
+            for (int i = 0; i < count; i++) words[i] = ReadUInt32(data, i * 4);
+            var stream = new WordView(words);
+            RequireValid(words[1] == count, "Invalid shader token count");
+            uint version = words[0];
             DxbcProgramModel.RequireSupported(version);
             var hasTemporaryDeclaration = false;
             uint temporaryCount = 0;
@@ -79,27 +82,25 @@ namespace ShaderConversion.Core
             UnsupportedProgramException unsupported = null;
             for (var cursor = 2; cursor < count;)
             {
-                var token = ReadUInt32(data, cursor * 4);
-                int length = InstructionLength(token, count - cursor > 1 ? ReadUInt32(data, (cursor + 1) * 4) : 0, count - cursor);
+                var token = words[cursor];
+                int length = InstructionLength(token, count - cursor > 1 ? words[cursor + 1] : 0, count - cursor);
                 // Check this known declaration even when an unrelated opcode later
                 // prevents full decoding. Feature rejection must not hide its budget.
                 if ((token & 0x7ff) == DclTemps)
                 {
                     RequireValid(length == 2, "Invalid temporary declaration length");
                     RequireValid(!hasTemporaryDeclaration, "Duplicate or invalid temporary declaration");
-                    RequireLimit(ReadUInt32(data, (cursor + 1) * 4) <= 4096, "Temporary count exceeds the 4096-register budget");
-                    temporaryCount = ReadUInt32(data, (cursor + 1) * 4);
+                    RequireLimit(words[cursor + 1] <= 4096, "Temporary count exceeds the 4096-register budget");
+                    temporaryCount = words[cursor + 1];
                     hasTemporaryDeclaration = true;
                 }
                 else if ((token & 0x7ff) == DclIndexableTemp)
                 {
                     RequireValid(length == 4, "Invalid indexable temporary declaration length");
-                    indexableTemps.Declare(ReadUInt32(data, (cursor + 1) * 4), ReadUInt32(data, (cursor + 2) * 4), ReadUInt32(data, (cursor + 3) * 4));
+                    indexableTemps.Declare(words[cursor + 1], words[cursor + 2], words[cursor + 3]);
                 }
                 indexableTemps.RequireBudget(temporaryCount);
-                var words = new uint[length];
-                for (var i = 0; i < length; i++) words[i] = ReadUInt32(data, (cursor + i) * 4);
-                try { understood.Add(DecodeInstruction(words, cursor)); }
+                try { understood.Add(DecodeInstruction(stream.Slice(cursor, length), cursor)); }
                 catch (UnsupportedProgramException exception) when (exception.Kind == ProgramRejectionKind.Unsupported)
                 { if (unsupported == null) unsupported = exception; }
                 cursor += length;

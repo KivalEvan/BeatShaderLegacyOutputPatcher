@@ -126,12 +126,12 @@ namespace ShaderConversion
                     Check(D3D11OriginalSpiPipelineSource.ReadMask(instruction, position, textures) == (spot ? 15 : 7),
                         "Punctual matrix column reads a different component mask");
                     ++reads[column];
-                    if (words == null) words = (uint[])instruction.Words.Clone();
+                    if (words == null) words = instruction.Words.ToArray();
                     words[operand.Indices[0].WordOffset] = (uint)lightBuffer;
                     words[operand.Indices[1].WordOffset] = (uint)(FirstMatrixRow + column);
                 }
             }
-            return words == null ? instruction : DecodeInstruction(words);
+            return words == null ? instruction : DecodeOwnedInstruction(words);
         }
 
         private static void EmitRadial(List<Instruction> output, Instruction sample, int distanceRegister,
@@ -189,11 +189,8 @@ namespace ShaderConversion
             : new[] { 0x0010000au | (uint)lane << 4, (uint)register };
         private static uint[] Negate(uint[] words) => new[] { words[0] | 0x80000000u, 65u, words[1] };
         private static uint[] Literal(uint bits) => new[] { 0x4001u, bits };
-        private static Instruction InstructionOf(int opcode, params uint[][] operands)
-        {
-            uint token = (uint)opcode | (uint)(1 + operands.Sum(operand => operand.Length)) << 24;
-            return DecodeInstruction(new[] { token }.Concat(operands.SelectMany(operand => operand)).ToArray());
-        }
+        private static Instruction InstructionOf(int opcode, params WordView[] operands)
+            => NewInstruction(opcode, operands);
 
         private static (int RadialAt, int RadialRegister, int RadialLane, int ResultLane, int CookieAt, int LocalRegister, int GateAt) VerifyExpressions(
             DxbcOriginalPipelineFormat.Decoded decoded, int globals, int matrixRow, OriginalSpsSourceTexture first,

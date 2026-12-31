@@ -147,13 +147,13 @@ namespace ShaderConversion.Core
                     if (!inPlace)
                         instructions.Add(NewInstruction(Mov, new[] { Destination(register, 3), coordinate.Words }));
                     instructions.Add(NewInstruction(Utof, new[] { Destination(register, 4), Register(Input, layer, false) }));
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     if (inPlace)
                         words[coordinate.Start] = (words[coordinate.Start] & ~(3u << 8)) | (2u << 8);
                     else
                         words[coordinate.Start] = (words[coordinate.Start] & ~(255u << 4)) | (36u << 4);
                     words[coordinate.Start + 1] = register;
-                    instructions.Add(DecodeInstruction(words));
+                    instructions.Add(DecodeOwnedInstruction(words));
                 }
                 else instructions.Add(instruction);
 
@@ -334,9 +334,9 @@ namespace ShaderConversion.Core
 
         private static Instruction WithFirstWord(Instruction original, uint word)
         {
-            var words = (uint[])original.Words.Clone();
+            var words = original.Words.ToArray();
             words[0] = word;
-            return DecodeInstruction(words);
+            return DecodeOwnedInstruction(words);
         }
 
         private static uint[] Destination(uint register, uint mask) => new[] { 0x100002u | (mask << 4), register };

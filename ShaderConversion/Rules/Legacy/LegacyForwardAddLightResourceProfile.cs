@@ -264,7 +264,7 @@ namespace ShaderConversion
             internal uint Word;
             internal int Kind, Selection, Components, Modifier;
             internal Index[] Indices;
-            internal uint[] Literals;
+            internal DxbcFormat.WordView Literals;
             internal bool Static => Indices.All(i => i.Relative == null);
             internal int Register => Indices.Length == 1 && Static ? checked((int)Indices[0].Immediate) : -1;
             internal int Component(int lane) => Selection == 2 ? Components : Selection == 1 ? Components >> (lane * 2) & 3 : lane;
@@ -273,7 +273,7 @@ namespace ShaderConversion
         private sealed class Instruction
         {
             internal int Index, Opcode, Depth;
-            internal uint[] Words;
+            internal DxbcFormat.WordView Words;
             internal bool Saturated => (Words[0] & 0x2000u) != 0;
             internal bool Declaration => Opcode == 88 || Opcode == 89 || Opcode == 90 || Opcode >= 92 && Opcode <= 106;
             internal Operand[] ParsedArguments;

@@ -53,7 +53,7 @@ namespace ShaderConversion.Core
                         var rowCount = operand.Indices[1];
                         Require(reuseSlot || addSlot || rowCount.Immediate <= lightingRows,
                             "Current forward color lost its exact lighting declaration");
-                        var words = (uint[])instruction.Words.Clone();
+                        var words = instruction.Words.ToArray();
                         if (addSlot)
                         {
                             output.Add(instruction);
@@ -62,7 +62,7 @@ namespace ShaderConversion.Core
                         }
                         words[rowCount.WordOffset] = (uint)(reuseSlot || addSlot
                             ? targetRow + 1 : Math.Max((int)rowCount.Immediate, targetRow + 1));
-                        output.Add(DecodeInstruction(words));
+                        output.Add(DecodeOwnedInstruction(words));
                         declarations++;
                         continue;
                     }
@@ -85,13 +85,13 @@ namespace ShaderConversion.Core
                             reuseSlot ? "Current forward color has another consumer of its source bank"
                                 : "Current forward color has an existing consumer of its private lighting row");
                 }
-                uint[][] operands = null;
+                WordView[] operands = null;
                 for (int position = DxbcStructuredControlFlow.DestinationCount(instruction.Opcode); position < instruction.Operands.Length; position++)
                 {
                     var operand = instruction.Operands[position];
                     if (!At(operand, colorSlot, colorRow)) continue;
                     if (operands == null) operands = instruction.Operands.Select(value => value.Words).ToArray();
-                    var words = (uint[])operand.Words.Clone();
+                    var words = operand.Words.ToArray();
                     words[operand.Indices[0].WordOffset - operand.Start] = (uint)lightingSlot;
                     words[operand.Indices[1].WordOffset - operand.Start] = (uint)targetRow;
                     operands[position] = words;
@@ -149,7 +149,7 @@ namespace ShaderConversion.Core
                         operands[position] = Literal(0x3f800000, 0, 0, 0);
                     else if (At(operand, a.ColorBuffer, a.ColorRow))
                     {
-                        var words = (uint[])operand.Words.Clone();
+                        var words = operand.Words.ToArray();
                         words[operand.Indices[0].WordOffset - operand.Start] = (uint)a.LightBuffer;
                         words[operand.Indices[1].WordOffset - operand.Start] = (uint)a.SelectorRow;
                         operands[position] = words; colorReads++;

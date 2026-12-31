@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using static ShaderConversion.Core.DxbcFormat;
 
 namespace ShaderConversion.Core
@@ -9,7 +8,7 @@ namespace ShaderConversion.Core
     internal static class DxbcTessellationFormat
     {
         internal const int ControlPoint = 25, PatchConstant = 27, DomainPoint = 28, ForkId = 23;
-        private static Operand DecodeOperand(uint[] words, int start, bool allowRelativeControlPoint, int depth = 0)
+        private static Operand DecodeOperand(WordView words, int start, bool allowRelativeControlPoint, int depth = 0)
         {
             RequireLimit(depth < 8, "Truncated/deeply nested operand");
             RequireValid(start < words.Length, "Truncated/deeply nested operand");
@@ -46,7 +45,7 @@ namespace ShaderConversion.Core
                 modifier = (int)(words[cursor] >> 6) & 3;
                 cursor++;
             }
-            var indices = new OperandIndex[dimensions];
+            var indices = dimensions == 0 ? Array.Empty<OperandIndex>() : new OperandIndex[dimensions];
             for (var dimension = 0; dimension < dimensions; dimension++)
             {
                 var representation = (token >> (22 + dimension * 3)) & 7;
@@ -69,11 +68,11 @@ namespace ShaderConversion.Core
             }
             var literalCount = kind == Immediate32 ? components == 1 ? 1 : 4 : 0;
             RequireValid(literalCount <= words.Length - cursor, "Truncated immediate operand");
-            var literals = Slice(words, cursor, literalCount);
+            var literals = words.Slice(cursor, literalCount);
             cursor += literalCount;
             return new Operand
             {
-                Words = Slice(words, start, cursor - start), Start = start, End = cursor, Kind = kind,
+                Words = words.Slice(start, cursor - start), Start = start, End = cursor, Kind = kind,
                 Selection = selection, Components = (int)((token >> 4) & 0xff), Indices = indices,
                 Literals = literals, Modifier = modifier
             };
@@ -85,12 +84,15 @@ namespace ShaderConversion.Core
         }
 
         internal static Instruction DecodeInstruction(uint[] words, int offset = 0)
-            => DecodeInstruction(words, offset, false);
+            => DecodeInstruction(new WordView((uint[])words.Clone()), offset, false);
 
         internal static Instruction DecodeInstructionForOriginalPipeline(uint[] words, int offset = 0)
+            => DecodeInstruction(new WordView((uint[])words.Clone()), offset, true);
+
+        internal static Instruction DecodeInstructionForOriginalPipeline(WordView words, int offset = 0)
             => DecodeInstruction(words, offset, true);
 
-        private static Instruction DecodeInstruction(uint[] words, int offset, bool allowRelativeControlPoint)
+        private static Instruction DecodeInstruction(WordView words, int offset, bool allowRelativeControlPoint)
         {
             RequireValid(words.Length > 0, "Empty instruction");
             var token = words[0];
@@ -99,7 +101,7 @@ namespace ShaderConversion.Core
             {
                 RequireValid(token == (1u << 24 | 114u), "Invalid hull control-point phase marker");
                 return new Instruction { Words = words, Offset = offset, Opcode = opcode,
-                    Operands = new Operand[0], Suffix = new uint[0] };
+                    Operands = Array.Empty<Operand>(), Suffix = default };
             }
             int arity;
             switch (opcode)
@@ -128,7 +130,7 @@ namespace ShaderConversion.Core
                     || opcode == Mul || opcode == 64 || opcode == 65 || opcode == 66 || opcode == RoundZ || opcode == Rsq || opcode == 75 || opcode == 86 ? 0x2000u : 0;
             Require((token & 0x00fff800 & ~allowedControls) == 0, "Unsupported instruction controls");
             var cursor = opcode == DxbcStructuredParticleFormat.LoadStructured ? DxbcStructuredParticleFormat.OperandStart(words) : DxbcSampleExtensions.OperandStart(words, opcode);
-            var operands = new Operand[arity];
+            var operands = arity == 0 ? Array.Empty<Operand>() : new Operand[arity];
             for (var i = 0; i < arity; i++)
             {
                 operands[i] = DecodeOperand(words, cursor, allowRelativeControlPoint);
@@ -151,7 +153,7 @@ namespace ShaderConversion.Core
                     "RESINFO requires a direct texture resource and result swizzle");
             }
             DxbcDepthOutput.ValidateOperands(opcode, operands);
-            return new Instruction { Words = words, Offset = offset, Opcode = opcode, Operands = operands, Suffix = Slice(words, cursor, suffixCount) };
+            return new Instruction { Words = words, Offset = offset, Opcode = opcode, Operands = operands, Suffix = words.Slice(cursor, suffixCount) };
         }
 
         internal static Shader Decode(byte[] data) => Decode(data, false);
@@ -164,10 +166,12 @@ namespace ShaderConversion.Core
             ConversionMeasurements.Add("dxbc.tessellation.decode.input-bytes", data?.LongLength ?? 0);
 
             RequireValid(data.Length >= 8 && data.Length % 4 == 0, "Invalid tessellation token extent");
-            var words = Enumerable.Range(0, data.Length / 4).Select(i => ReadUInt32(data, i * 4)).ToArray();
+            var words = new uint[data.Length / 4];
+            for (var i = 0; i < words.Length; i++) words[i] = ReadUInt32(data, i * 4);
             RequireValid(words[1] == words.Length, "Invalid tessellation token count");
             Require(words[0] == 0x30050u || words[0] == 0x40050u, "Original tessellation requires SM5 Hull/Domain stages");
             var instructions = new List<Instruction>();
+            var stream = new WordView(words);
             for (int cursor = 2; cursor < words.Length;)
             {
                 int length = (int)(words[cursor] >> 24 & 127);
@@ -175,9 +179,7 @@ namespace ShaderConversion.Core
                 var opcode = (int)(words[cursor] & 0x7ff);
                 if (allowRelativeControlPoint && opcode >= 113 && opcode <= 116)
                     Require(words[0] >> 16 == 3, "Hull phase markers require a hull shader");
-                var instruction = allowRelativeControlPoint
-                    ? DecodeInstructionForOriginalPipeline(Slice(words, cursor, length), cursor)
-                    : DecodeInstruction(Slice(words, cursor, length), cursor);
+                var instruction = DecodeInstruction(stream.Slice(cursor, length), cursor, allowRelativeControlPoint);
                 Require(instruction.Opcode != DerivRtx && instruction.Opcode != DerivRty && instruction.Opcode != 69
                     && instruction.Opcode != 71 && instruction.Opcode != SampleB && instruction.Opcode != SampleD,
                     "Original tessellation rejects implicit derivatives and pixel sampling forms");
@@ -191,7 +193,7 @@ namespace ShaderConversion.Core
         internal static byte[] Encode(uint version, IEnumerable<Instruction> instructions)
         {
             var words = new List<uint> { version, 0 };
-            foreach (var instruction in instructions) { DecodeInstruction(instruction.Words); words.AddRange(instruction.Words); }
+            foreach (var instruction in instructions) { DecodeInstruction(instruction.Words, 0, false); instruction.Words.AppendTo(words); }
             words[1] = (uint)words.Count;
             var data = new byte[words.Count * 4];
             for (int i = 0; i < words.Count; i++) WriteUInt32(data, i * 4, words[i]);
@@ -203,7 +205,16 @@ namespace ShaderConversion.Core
             var words = new List<uint> { (uint)opcode | controls };
             foreach (var operand in operands) words.AddRange(operand);
             if (suffix != null) words.AddRange(suffix);
-            words[0] |= (uint)words.Count << 24; return DecodeInstruction(words.ToArray());
+            words[0] |= (uint)words.Count << 24; return DecodeInstruction(new WordView(words.ToArray()), 0, false);
         }
+        internal static Instruction Create(int opcode, WordView[] operands, WordView suffix = default, uint controls = 0)
+        {
+            var words = new List<uint> { (uint)opcode | controls };
+            foreach (var operand in operands) operand.AppendTo(words);
+            suffix.AppendTo(words);
+            words[0] |= (uint)words.Count << 24;
+            return DecodeInstruction(new WordView(words.ToArray()), 0, false);
+        }
+
     }
 }

@@ -300,7 +300,7 @@ namespace ShaderConversion
                     output.Add(unchanged);
                     declarationCount++;
                 }
-                var words = (uint[])instruction.Words.Clone();
+                var words = instruction.Words.ToArray();
                 words[resource.Indices[0].WordOffset] = (uint)moved.Alias.Register;
                 output.Add(Dxbc.DecodeInstruction(words, instruction.Offset));
             }
@@ -432,12 +432,14 @@ namespace ShaderConversion
                         && Dxbc.IsRegister(original.Operands[2], Dxbc.Resource, (uint)source.Register)
                         && Dxbc.IsRegister(original.Operands[3], Dxbc.Sampler, (uint)source.SamplerRegister),
                         "Fullscreen XY or original texture/sampler input changed");
-                    var originalOperands = original.Operands.Select(o => (uint[])o.Words.Clone()).ToArray();
+                    var originalOperands = original.Operands.Select(o => o.Words).ToArray();
                     originalOperands[1] = sample.Operands[1].Words;
-                    originalOperands[2][original.Operands[2].Indices[0].WordOffset - original.Operands[2].Start] = (uint)alias.Register;
-                    var expected = Dxbc.ReplaceOperands(original, originalOperands).Words;
+                    var resourceWords = originalOperands[2].ToArray();
+                    resourceWords[original.Operands[2].Indices[0].WordOffset - original.Operands[2].Start] = (uint)alias.Register;
+                    originalOperands[2] = resourceWords;
+                    var expected = Dxbc.ReplaceOperands(original, originalOperands).Words.ToArray();
                     DxbcSampleExtensions.RetargetDimension(expected, 8);
-                    RequirePreserved(expected.SequenceEqual(sample.Words), "Fullscreen sample changed outside the proved coordinate and resource edits");
+                    RequirePreserved(sample.Words.SequenceEqual(expected), "Fullscreen sample changed outside the proved coordinate and resource edits");
                     index += 2;
                     samples++;
                     continue;

@@ -7,7 +7,7 @@ namespace ShaderConversion.Core
     {
         internal const int Rcp = 129, Ubfe = 138, DclStructured = 162, LoadStructured = 167;
 
-        internal static int OperandStart(uint[] words)
+        internal static int OperandStart(WordView words)
         {
             int start = OriginalSourceOperandStart(words);
             Require(OriginalSourceStride(words) == 56,
@@ -17,7 +17,7 @@ namespace ShaderConversion.Core
 
         // D3D11 token format: RESOURCE_DIM=12, unsigned 12-bit byte stride, then four MIXED returns.
         // The raw-source route keeps the exact declaration/load stride; the particle wrapper above stays stride56.
-        internal static int OriginalSourceOperandStart(uint[] words)
+        internal static int OriginalSourceOperandStart(WordView words)
         {
             Require(words.Length >= 3 && words[0] >> 31 != 0
                 && words[1] == (0x80000302u | (uint)OriginalSourceStride(words) << 11)
@@ -25,7 +25,7 @@ namespace ShaderConversion.Core
             return 3;
         }
 
-        internal static int OriginalSourceStride(uint[] words)
+        internal static int OriginalSourceStride(WordView words)
         {
             Require(words.Length >= 3, "Missing original structured resource extension");
             int stride = (int)(words[1] >> 11 & 0xfffu);

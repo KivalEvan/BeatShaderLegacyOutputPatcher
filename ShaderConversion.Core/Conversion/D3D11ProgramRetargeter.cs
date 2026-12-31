@@ -78,11 +78,12 @@ namespace ShaderConversion.Core
                 var words = new uint[section.Data.Length / 4];
                 for (var i = 0; i < words.Length; i++) words[i] = ReadUInt32(section.Data, i * 4);
                 RequireValid(words.Length >= 2 && words[1] == words.Length, "Invalid shader token count");
+                var stream = new WordView(words);
                 var instructions = new List<Instruction>(); UnsupportedProgramException unsupported = null;
                 for (var cursor = 2; cursor < words.Length;)
                 {
                     int length = InstructionLength(words[cursor], words.Length - cursor > 1 ? words[cursor + 1] : 0, words.Length - cursor);
-                    try { instructions.Add(DecodeInstruction(Slice(words, cursor, length), cursor)); }
+                    try { instructions.Add(DecodeInstruction(stream.Slice(cursor, length), cursor)); }
                     catch (UnsupportedProgramException exception) when (exception.Kind == ProgramRejectionKind.Unsupported)
                     { if (unsupported == null) unsupported = exception; }
                     cursor += length;
@@ -889,36 +890,36 @@ namespace ShaderConversion.Core
                     Insert(eyeInitialize);
                     Insert(logicalInitialize);
                 }
-                var words = instruction.Words;
+                uint[] words = null;
                 if (instruction.Opcode == DclCb && (doubleWide && instruction.Operands[0].Indices[0].Immediate == plan.EyeLocations[0].Register ||
-                    globals != null && !globals.KeepDeclaration(instruction.Operands[0], ref words)))
+                    globals != null && !globals.KeepDeclaration(instruction, ref words)))
                 {
                     changed.Add(instruction.Offset);
                     continue;
                 }
                 if (instruction.Opcode == DclTemps && additionalTemps > 0)
                 {
-                    words = (uint[])words.Clone();
+                    words ??= instruction.Words.ToArray();
                     words[1] += additionalTemps;
                 }
                 if (instruction.Opcode == DclCb && plan.StereoBuffer.HasValue && instruction.Operands[0].Indices[0].Immediate == plan.StereoBuffer.Value)
                 {
                     var sizeOffset = instruction.Operands[0].Indices[1].WordOffset;
-                    if (words[sizeOffset] != 66)
+                    if ((words == null ? instruction.Words[sizeOffset] : words[sizeOffset]) != 66)
                     {
-                        words = (uint[])words.Clone();
+                        words ??= instruction.Words.ToArray();
                         words[sizeOffset] = 66;
                     }
                 }
                 if (instruction.Opcode == DclCb && scalarTail != null && instruction.Operands[0].Indices[0].Immediate == scalarTail.Register)
                 {
-                    words = (uint[])words.Clone();
+                    words ??= instruction.Words.ToArray();
                     words[instruction.Operands[0].Indices[1].WordOffset] = (uint)scalarTail.SourceRow + 2;
                     words[0] |= 0x800u; // The added eye index requires dynamic-indexed access.
                 }
                 if (hasStereoTextures && instruction.Opcode == 88 && plan.Textures.Any(t => t.StereoArray && instruction.Operands[0].Indices[0].Immediate == t.Register))
                 {
-                    words = (uint[])words.Clone();
+                    words ??= instruction.Words.ToArray();
                     words[0] = words[0] & ~0xf800u | 8u << 11;
                 }
                 if (!IsDeclaration(instruction.Opcode))
@@ -974,7 +975,7 @@ namespace ShaderConversion.Core
                             if (mapping.IdentityScaleOffset) { replacements.Add(operand.Start, IdentityOperand(operand)); identityReads++; }
                             else
                             {
-                                var relocated = (uint[])operand.Words.Clone();
+                                var relocated = operand.Words.ToArray();
                                 Require((relocated[0] >> 22 & 7) == 0 && ((relocated[0] >> 25 & 7) == 0 || (relocated[0] >> 25 & 7) == 3), "Unsupported stereo row representation");
                                 var rowOffset = operand.Indices[1].WordOffset - operand.Start;
                                 relocated[rowOffset] = checked((uint)(mapping.TargetRow + row - mapping.SourceRow));
@@ -987,7 +988,7 @@ namespace ShaderConversion.Core
                     if (array != null)
                     {
                         Require(instruction.Opcode == 69 || instruction.Opcode == 71 || instruction.Opcode == 72 || instruction.Opcode == SampleD || instruction.Opcode == SampleB, "Unsupported stereo texture operation " + instruction.Opcode);
-                        words = (uint[])words.Clone();
+                        words ??= instruction.Words.ToArray();
                         DxbcSampleExtensions.RetargetDimension(words, 8);
                         var coordinate = instruction.Operands[1];
                         Require(!replacements.ContainsKey(coordinate.Start), "Overlapping stereo texture coordinate edit");
@@ -997,7 +998,7 @@ namespace ShaderConversion.Core
                     }
                     if (replacements.Count > 0)
                     {
-                        var rewritten = DxbcSampleExtensions.CopyPrefix(words, instruction);
+                        var rewritten = DxbcSampleExtensions.CopyPrefix(words == null ? instruction.Words : words, instruction);
                         foreach (var operand in instruction.Operands) rewritten.AddRange(replacements.TryGetValue(operand.Start, out var replacement) ? replacement : operand.Words);
                         rewritten.AddRange(instruction.Suffix);
                         rewritten[0] = rewritten[0] & 0x80ffffffu | (uint)rewritten.Count << 24;
@@ -1031,10 +1032,10 @@ namespace ShaderConversion.Core
                         }
                     }
                 }
-                if (ReferenceEquals(words, instruction.Words)) patched.Add(instruction);
+                if (words == null) patched.Add(instruction);
                 else
                 {
-                    patched.Add(DecodeInstruction(words));
+                    patched.Add(DecodeOwnedInstruction(words));
                     changed.Add(instruction.Offset);
                 }
                 if (instruction == lastInput) Insert(inputDeclaration);
@@ -1073,6 +1074,6 @@ namespace ShaderConversion.Core
         }
 
         private static Instruction WithControls(Instruction instruction, uint controls)
-        { var words = (uint[])instruction.Words.Clone(); words[0] |= controls; return DecodeInstruction(words); }
+        { var words = instruction.Words.ToArray(); words[0] |= controls; return DecodeOwnedInstruction(words); }
     }
 }

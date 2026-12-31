@@ -1,8 +1,11 @@
 using System;
 using System.Buffers;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using K4os.Compression.LZ4;
 using static ShaderConversion.ShaderFields;
 
@@ -73,17 +76,17 @@ namespace ShaderConversion
 
         // Recognized flat envelopes share the keyword/code-length prefix; only 201806140 adds local keys.
         // Foreign code and binding payloads stay opaque and are never parsed as DXBC.
-        internal static Tuple<string[], string[]> ReadOpaqueKeywords(byte[] data)
+        internal static Tuple<string[], string[]> ReadOpaqueKeywords(ReadOnlyMemory<byte> data)
         {
-            RequireValid(data != null && data.Length >= HeaderLength + 4, "Truncated foreign shader envelope");
-            uint version = ReadUInt32(data, 0);
+            RequireValid(data.Length >= HeaderLength + 4, "Truncated foreign shader envelope");
+            uint version = ReadUInt32(data.Span, 0);
             Require(version == 201609010u || version == 201708220u || version == 201802150u || version == 201806140u,
                 "Incompatible foreign shader envelope");
             int cursor = HeaderLength;
             var global = ReadKeywordArray(data, ref cursor);
             var local = version == 201806140u ? ReadKeywordArray(data, ref cursor) : new string[0];
             RequireValid(cursor <= data.Length - 4, "Missing shader code length");
-            uint size = ReadUInt32(data, cursor);
+            uint size = ReadUInt32(data.Span, cursor);
             RequireValid(size <= (uint)(data.Length - cursor - 4), "Truncated shader code");
             return Tuple.Create(global, local);
         }
@@ -124,11 +127,13 @@ namespace ShaderConversion
 
         internal static UnityProgram Parse(byte[] data)
         {
-            if (data == null)
-            {
-                throw new ArgumentNullException(nameof(data));
-            }
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            return ParseView(data);
+        }
 
+        internal static UnityProgram ParseView(ReadOnlyMemory<byte> source)
+        {
+            var data = source.Span;
             RequireValid(data.Length >= 4, "Truncated shader subprogram");
             uint serializedVersion = ReadUInt32(data, 0);
             Require(
@@ -137,14 +142,14 @@ namespace ShaderConversion
 
             RequireValid(data.Length >= HeaderLength + 4, "Truncated shader subprogram");
 
-            byte[] header = CopyRange(data, 0, HeaderLength);
+            byte[] header = data.Slice(0, HeaderLength).ToArray();
             uint programType = ReadUInt32(data, 4);
             int cursor = HeaderLength;
-            string[] keywords = ReadKeywordArray(data, ref cursor);
+            string[] keywords = ReadKeywordArray(source, ref cursor);
             // The 201802150 envelope retains one keyword array despite using
             // the newer texture-binding packing. Local keywords arrive later.
             string[] localKeywords = serializedVersion == 201806140u
-                ? ReadKeywordArray(data, ref cursor)
+                ? ReadKeywordArray(source, ref cursor)
                 : System.Array.Empty<string>();
 
             RequireValid(cursor <= data.Length - 4, "Missing shader code length");
@@ -164,7 +169,7 @@ namespace ShaderConversion
             if (data[cursor] == 2 && (serializedVersion == 201806140u || serializedVersion == 202012090u))
                 codeHeaderLength += DxDataHeaderV2ExtensionSizeBytes;
             RequireValid(codeLength >= codeHeaderLength + DxbcContainerHeaderSizeBytes, "Truncated D3D11 code prologue");
-            byte[] codeHeader = CopyRange(data, cursor, codeHeaderLength);
+            byte[] codeHeader = data.Slice(cursor, codeHeaderLength).ToArray();
             int dxbcOffset = cursor + codeHeaderLength;
             int dxbcLength = codeLength - codeHeaderLength;
             var hasDxbc = data[dxbcOffset] == (byte)'D'
@@ -176,13 +181,13 @@ namespace ShaderConversion
             if (programType >= 15 && programType <= 19)
                 RequireValid(hasDxbc, "Unsupported D3D11 code envelope");
             else Require(hasDxbc, "Unsupported D3D11 code envelope");
-            byte[] dxbc = CopyRange(data, dxbcOffset, dxbcLength);
+            byte[] dxbc = data.Slice(dxbcOffset, dxbcLength).ToArray();
             RequireValid(ReadUInt32(dxbc, DxbcContainerLengthOffsetBytes) == (uint)dxbc.Length, "DXBC length mismatch");
 
             int codeEnd = cursor + codeLength;
             cursor = Align4(codeEnd, data.Length, "Truncated shader code padding");
             RequireZeroPadding(data, codeEnd, cursor, "Noncanonical shader code padding");
-            byte[] bindings = CopyRange(data, cursor, data.Length - cursor);
+            byte[] bindings = data.Slice(cursor).ToArray();
             if (serializedVersion == 202012090u) ValidateChannels(bindings);
 
             return new UnityProgram(
@@ -411,14 +416,18 @@ namespace ShaderConversion
             }
         }
 
-        private static string[] ReadKeywordArray(byte[] data, ref int cursor)
+        private static string[] ReadKeywordArray(ReadOnlyMemory<byte> source, ref int cursor)
         {
+            var data = source.Span;
             RequireValid(cursor <= data.Length - 4, "Truncated keyword array");
             uint countWord = ReadUInt32(data, cursor);
             cursor += 4;
             RequireLimit(countWord <= MaximumKeywordCount, "Invalid keyword array length");
             int count = (int)countWord;
             if (count == 0) return System.Array.Empty<string>();
+            // .NET Standard 2.0 has no span overload of Encoding.GetString.
+            if (!MemoryMarshal.TryGetArray(source, out var bytes))
+                bytes = new ArraySegment<byte>(source.ToArray());
             string[] keywords = new string[count];
             for (int index = 0; index < count; index++)
             {
@@ -429,7 +438,7 @@ namespace ShaderConversion
                 int size = (int)sizeWord;
                 try
                 {
-                    keywords[index] = StrictUtf8.GetString(data, cursor, size);
+                    keywords[index] = StrictUtf8.GetString(bytes.Array, bytes.Offset + cursor, size);
                 }
                 catch (DecoderFallbackException)
                 {
@@ -542,7 +551,7 @@ namespace ShaderConversion
             return (int)aligned;
         }
 
-        private static void RequireZeroPadding(byte[] data, int start, int end, string error)
+        private static void RequireZeroPadding(ReadOnlySpan<byte> data, int start, int end, string error)
         {
             for (int index = start; index < end; index++)
             {
@@ -550,14 +559,7 @@ namespace ShaderConversion
             }
         }
 
-        private static byte[] CopyRange(byte[] data, int offset, int length)
-        {
-            byte[] copy = new byte[length];
-            System.Array.Copy(data, offset, copy, 0, length);
-            return copy;
-        }
-
-        private static uint ReadUInt32(byte[] data, int offset)
+        private static uint ReadUInt32(ReadOnlySpan<byte> data, int offset)
         {
             return (uint)data[offset]
                 | ((uint)data[offset + 1] << 8)
@@ -650,10 +652,10 @@ namespace ShaderConversion
         internal const int MaximumPreservedProgramCount = 8192;
         internal const int MaximumDecompressedLength = 64 * 1024 * 1024;
 
-        // Don't populate the largest decode buckets just to encode a rare
-        // large table. LZ4's bound for 32 MiB would rent a 64 MiB buffer.
+        // Only compression scratch is pooled. Decoded bytes back the views
+        // and remain owned for as long as a reader holds any program.
         private const int MaximumPooledEncodeBytes = 4 * 1024 * 1024;
-        private static readonly ArrayPool<byte> TableScratch = ArrayPool<byte>.Create(MaximumDecompressedLength, 1);
+        private static readonly ArrayPool<byte> EncodeScratch = ArrayPool<byte>.Create(MaximumPooledEncodeBytes, 1);
 
         internal static List<byte[]> Decode(byte[] compressed, int decompressedLength, int entrySize, bool converted = false, bool allowEmpty = false,
             int maximumInputCount = MaximumInputProgramCount)
@@ -662,10 +664,10 @@ namespace ShaderConversion
             {
                 throw new ArgumentNullException(nameof(compressed));
             }
-            return DecodeSegment(compressed, 0, compressed.Length, decompressedLength, entrySize, converted, allowEmpty, maximumInputCount);
+            return DecodeSegment(compressed, 0, compressed.Length, decompressedLength, entrySize, converted, allowEmpty, maximumInputCount).AsArrays();
         }
 
-        internal static List<byte[]> DecodeSegment(byte[] compressed, int offset, int size, int decompressedLength,
+        internal static ProgramEntries DecodeSegment(byte[] compressed, int offset, int size, int decompressedLength,
             int entrySize, bool converted, bool allowEmpty, int maximumInputCount)
         {
             RequireEntrySize(entrySize);
@@ -675,38 +677,23 @@ namespace ShaderConversion
             RequireValid(decompressedLength >= 4, "Invalid shader program table length");
             RequireLimit(decompressedLength <= MaximumDecompressedLength, "Invalid shader program table length");
 
-            byte[] raw = TableScratch.Rent(decompressedLength);
+            byte[] raw = new byte[decompressedLength];
+            int decodedLength;
             try
             {
-                int decodedLength;
-                try
-                {
-                    decodedLength = LZ4Codec.Decode(compressed, offset, size, raw, 0, decompressedLength);
-                }
-                catch (ArgumentException)
-                {
-                    throw new ShaderValidationException("Invalid compressed shader program table");
-                }
-                catch (IndexOutOfRangeException)
-                {
-                    throw new ShaderValidationException("Invalid compressed shader program table");
-                }
-                catch (InvalidOperationException)
-                {
-                    throw new ShaderValidationException("Invalid compressed shader program table");
-                }
-
-                RequireValid(decodedLength == decompressedLength, "Shader program table length mismatch");
-                return CopyPrograms(raw, decompressedLength, entrySize, converted, allowEmpty, maximumInputCount);
+                decodedLength = LZ4Codec.Decode(compressed, offset, size, raw, 0, decompressedLength);
             }
-            finally
+            catch (Exception error) when (error is ArgumentException || error is IndexOutOfRangeException || error is InvalidOperationException)
             {
-                TableScratch.Return(raw);
+                throw new ShaderValidationException("Invalid compressed shader program table");
             }
+            RequireValid(decodedLength == decompressedLength, "Shader program table length mismatch");
+            return ReadEntries(raw, entrySize, converted, allowEmpty, maximumInputCount);
         }
 
-        private static List<byte[]> CopyPrograms(byte[] raw, int length, int entrySize, bool converted, bool allowEmpty, int maximumInputCount)
+        private static ProgramEntries ReadEntries(byte[] raw, int entrySize, bool converted, bool allowEmpty, int maximumInputCount)
         {
+            int length = raw.Length;
             uint countWord = ReadUInt32(raw, 0);
             var maximumCount = converted ? MaximumOutputProgramCount : maximumInputCount;
             RequireValid(countWord > 0 || (allowEmpty && length == 4), "Invalid shader program table");
@@ -717,8 +704,9 @@ namespace ShaderConversion
             long tableEnd = 4L + (long)count * entrySize;
             RequireValid(tableEnd <= length, "Invalid shader program table");
 
-            List<byte[]> programs = new List<byte[]>(count);
-            List<ProgramRange> ranges = new List<ProgramRange>(count);
+            var programs = new ReadOnlyMemory<byte>[count];
+            var ranges = new ProgramRange[count];
+            long programBytes = 0;
             for (int index = 0; index < count; index++)
             {
                 int recordOffset = 4 + index * entrySize;
@@ -735,41 +723,60 @@ namespace ShaderConversion
 
                 int start = (int)startWord;
                 int size = (int)sizeWord;
-                ranges.Add(new ProgramRange(start, (int)end));
-                programs.Add(CopyRange(raw, start, size));
+                ranges[index] = new ProgramRange(start, (int)end);
+                programs[index] = raw.AsMemory(start, size);
+                programBytes += size;
             }
 
-            ranges.Sort(delegate(ProgramRange left, ProgramRange right)
+            System.Array.Sort(ranges, static (left, right) =>
             {
                 int startOrder = left.Start.CompareTo(right.Start);
                 return startOrder != 0 ? startOrder : left.End.CompareTo(right.End);
             });
-            for (int index = 1; index < ranges.Count; index++)
+            for (int index = 1; index < ranges.Length; index++)
             {
                 RequireValid(ranges[index - 1].End <= ranges[index].Start, "Overlapping shader subprograms");
             }
 
-            return programs;
+            // Retain at most the directory and alignment overhead of a dense
+            // table. A sparse table can otherwise pin up to 64 MiB of unused
+            // bytes in the rewrite until bundle verification finishes.
+            if (length - programBytes > tableEnd + 3L * count)
+            {
+                var compact = new byte[(int)programBytes];
+                int cursor = 0;
+                for (int index = 0; index < count; index++)
+                {
+                    var program = programs[index];
+                    program.Span.CopyTo(compact.AsSpan(cursor));
+                    programs[index] = compact.AsMemory(cursor, program.Length);
+                    cursor += program.Length;
+                }
+            }
+            return new ProgramEntries(programs);
         }
 
         internal static ProgramBlob Encode(IReadOnlyList<byte[]> programs, int entrySize)
             => Compress(BuildUncompressed(programs, entrySize));
 
         internal static byte[] BuildUncompressed(IReadOnlyList<byte[]> programs, int entrySize)
+            => BuildUncompressedViews(new ProgramEntries(programs), entrySize);
+
+        internal static byte[] BuildUncompressedViews(IReadOnlyList<ReadOnlyMemory<byte>> programs, int entrySize)
         {
-            int totalLength = Measure(programs, entrySize);
+            int totalLength = MeasureViews(programs, entrySize);
             byte[] raw = new byte[totalLength];
             WriteUInt32(raw, 0, (uint)programs.Count);
             int cursor = 4 + programs.Count * entrySize;
             for (int index = 0; index < programs.Count; index++)
             {
                 cursor = (cursor + 3) & ~3;
-                byte[] program = programs[index];
+                var program = programs[index].Span;
                 int recordOffset = 4 + index * entrySize;
                 WriteUInt32(raw, recordOffset, (uint)cursor);
                 WriteUInt32(raw, recordOffset + 4, (uint)program.Length);
                 if (entrySize == 12) WriteUInt32(raw, recordOffset + 8, 0);
-                System.Array.Copy(program, 0, raw, cursor, program.Length);
+                program.CopyTo(raw.AsSpan(cursor));
                 cursor += program.Length;
             }
             return raw;
@@ -780,7 +787,7 @@ namespace ShaderConversion
             int maximumCompressedLength = LZ4Codec.MaximumOutputSize(raw.Length);
             RequireLimit(maximumCompressedLength > 0, "Unable to size compressed shader program table");
             bool pooled = maximumCompressedLength <= MaximumPooledEncodeBytes;
-            var scratch = pooled ? TableScratch.Rent(maximumCompressedLength) : new byte[maximumCompressedLength];
+            var scratch = pooled ? EncodeScratch.Rent(maximumCompressedLength) : new byte[maximumCompressedLength];
             try
             {
                 int size = LZ4Codec.Encode(raw, 0, raw.Length, scratch, 0, maximumCompressedLength, LZ4Level.L09_HC);
@@ -790,18 +797,18 @@ namespace ShaderConversion
             }
             finally
             {
-                if (pooled) TableScratch.Return(scratch);
+                if (pooled) EncodeScratch.Return(scratch);
             }
         }
 
         // Measure before allocation so the enclosing multi-platform layout can apply
         // its aggregate byte budget, not just this table's local byte budget.
         internal static int Measure(IReadOnlyList<byte[]> programs, int entrySize)
+            => MeasureViews(new ProgramEntries(programs), entrySize);
+
+        internal static int MeasureViews(IReadOnlyList<ReadOnlyMemory<byte>> programs, int entrySize)
         {
-            if (programs == null)
-            {
-                throw new ArgumentNullException(nameof(programs));
-            }
+            if (programs == null) throw new ArgumentNullException(nameof(programs));
 
             RequireEntrySize(entrySize);
             RequireValid(programs.Count > 0, "Invalid shader program count");
@@ -810,8 +817,8 @@ namespace ShaderConversion
             long totalLength = 4L + (long)programs.Count * entrySize;
             for (int index = 0; index < programs.Count; index++)
             {
-                byte[] program = programs[index];
-                RequireValid(program != null, "Invalid null shader program");
+                var program = programs[index];
+                RequireValid(!program.Equals(default(ReadOnlyMemory<byte>)), "Invalid null shader program");
                 totalLength = (totalLength + 3L) & ~3L;
                 totalLength += program.Length;
                 RequireLimit(totalLength <= MaximumDecompressedLength, "Shader program table exceeds the supported size");
@@ -856,7 +863,7 @@ namespace ShaderConversion
             }
         }
 
-        private sealed class ProgramRange
+        private readonly struct ProgramRange
         {
             internal readonly int Start;
             internal readonly int End;
@@ -867,6 +874,58 @@ namespace ShaderConversion
                 End = end;
             }
         }
+    }
+
+    internal sealed class ProgramEntries : IReadOnlyList<ReadOnlyMemory<byte>>
+    {
+        // Publish the legacy list in one swap so readers can hold either
+        // complete representation and the previous backing can be collected.
+        private object source;
+
+        internal ProgramEntries(IReadOnlyList<byte[]> programs)
+            => source = programs ?? throw new ArgumentNullException(nameof(programs));
+
+        internal ProgramEntries(IReadOnlyList<ReadOnlyMemory<byte>> programs)
+            => source = programs ?? throw new ArgumentNullException(nameof(programs));
+
+        public int Count
+        {
+            get
+            {
+                var entries = Volatile.Read(ref source);
+                return entries is IReadOnlyList<byte[]> arrays ? arrays.Count : ((IReadOnlyList<ReadOnlyMemory<byte>>)entries).Count;
+            }
+        }
+        public ReadOnlyMemory<byte> this[int index]
+        {
+            get
+            {
+                var entries = Volatile.Read(ref source);
+                return entries is IReadOnlyList<byte[]> arrays ? arrays[index] : ((IReadOnlyList<ReadOnlyMemory<byte>>)entries)[index];
+            }
+        }
+
+        // Legacy callers can edit their program list. Make that list the source
+        // for future accesses after exposing it, and keep previously acquired
+        // read-only views alive through their backing arrays.
+        internal List<byte[]> AsArrays()
+        {
+            var entries = Volatile.Read(ref source);
+            if (entries is List<byte[]> existing) return existing;
+            if (entries is IReadOnlyList<byte[]> arrays) return new List<byte[]>(arrays);
+            var views = (IReadOnlyList<ReadOnlyMemory<byte>>)entries;
+            var copies = new List<byte[]>(views.Count);
+            for (int i = 0; i < views.Count; i++) copies.Add(views[i].ToArray());
+            var prior = Interlocked.CompareExchange(ref source, copies, entries);
+            return ReferenceEquals(prior, entries) ? copies : (List<byte[]>)prior;
+        }
+
+        public IEnumerator<ReadOnlyMemory<byte>> GetEnumerator()
+        {
+            for (int i = 0; i < Count; i++) yield return this[i];
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     internal sealed class ProgramBlob

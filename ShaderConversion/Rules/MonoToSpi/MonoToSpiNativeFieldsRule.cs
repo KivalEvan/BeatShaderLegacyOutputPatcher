@@ -125,7 +125,7 @@ namespace ShaderConversion
             var layout = ShaderProgramLayout.Read(tree, schema.EntrySize, version); Require(!layout.IsMixed, "Static native-field MONO requires the complete original D3D11 backend");
             IEnumerable<AssetTypeValueField> LocalKeywords(AssetTypeValueField record)
                 => schema.HasLocalKeywordArrays ? Items(record, "m_LocalKeywordIndices") : Enumerable.Empty<AssetTypeValueField>();
-            var original = layout.TargetPrograms; var envelopes = original.Select(UnityProgram.Parse).ToArray();
+            var original = layout.TargetProgramViews; var envelopes = original.Select(UnityProgram.ParseView).ToArray();
             // A graph-owned native rewrite can retain a complete mixed Float32 group
             // without supplying its unexposed words. The single-pass camera path below
             // only retains otherwise unqualified scalar controls, never arbitrary groups.
@@ -135,7 +135,7 @@ namespace ShaderConversion
                 .Any(item => RequiresNativeMixedFloatGroupRetention(item.Group,
                     index => Text(Items(item.Pass, "m_NameIndices").Single(pair => Number(pair, "second") == index), "first"), properties));
             var covered = new HashSet<int>(); var reports = new List<StageConversionReport>(); var requirements = new List<ShaderRuntimeRequirement>();
-            var output = new List<byte[]>(original);
+            var output = new List<ReadOnlyMemory<byte>>(original);
             if (standalone) ShaderDependencyRequirements.RequireStandalone(tree, version);
             Require(!originalBanks || context != null && !standalone, "Whole original banks require an explicitly unadmitted graph context");
             context?.Validate(tree, version);
@@ -225,7 +225,7 @@ namespace ShaderConversion
                     RequireValid(schema.SupportsEnvelope(envelope.Version) && envelope.ProgramType == Number(record, "m_GpuProgramType")
                         && envelope.Keywords.SequenceEqual(Items(record, keywordField).Select(Number).Select(Name))
                         && envelope.LocalKeywords.SequenceEqual(LocalKeywords(record).Select(Number).Select(Name)), "Static MONO metadata/envelope selector mismatch");
-                    RequirePreserved(envelope.Encode().SequenceEqual(original[index]) && UnityBindings.Rewrite(envelope, record, Name,
+                    RequirePreserved(envelope.Encode().AsSpan().SequenceEqual(original[index].Span) && UnityBindings.Rewrite(envelope, record, Name,
                         new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Original static MONO envelope or bindings do not round-trip");
                     var stage = new Stage { Record = record, Envelope = envelope, Vertex = vertex, Shadow = shadow, Program = index };
                     if (vertex && !shadow && !pairedOriginalBanks)
@@ -396,12 +396,12 @@ namespace ShaderConversion
             }
             RequireValid(covered.OrderBy(i => i).SequenceEqual(Enumerable.Range(0, original.Count)), "Unreferenced original static MONO program");
             RequireLimit(output.Count <= UnityProgramTable.MaximumOutputProgramCount, "Added static MONO programs exceed output limit");
-            RequirePreserved(output.Take(original.Count).Select((p, i) => p.SequenceEqual(original[i])).All(v => v), "Original static MONO program prefix changed");
+            RequirePreserved(output.Take(original.Count).Select((p, i) => p.Span.SequenceEqual(original[i].Span)).All(v => v), "Original static MONO program prefix changed");
             if (context != null) requirements.Add(new ShaderRuntimeRequirement("UnadmittedOriginalShaderGraph", "OriginalExternalShaderRoots",
                 "UNFULFILLED original native dependency owners/lifetimes, association, fallback selection and ordered pass execution. Offline exact subject/descendant join only; preserve all ordered/repeated/signed original PPtrs. No label map, host builtin substitution, native resolver or runtime admission is supplied."));
             if (addTags) AppendPair(Array(Field(Field(subs[0], "m_Tags"), "tags")), "RenderPipeline", "UniversalPipeline");
-            layout.Write(output);
-            return new ShaderRewrite { OriginalPrograms = original, OutputPrograms = output, Report = new ShaderConversionReport(Text(form, "m_Name"), original.Count, output.Count,
+            layout.WriteViews(output);
+            return new ShaderRewrite { OriginalProgramViews = original, OutputProgramViews = new ProgramEntries(output), Report = new ShaderConversionReport(Text(form, "m_Name"), original.Count, output.Count,
                 new List<ConversionReport>().AsReadOnly(), reports.AsReadOnly(), new List<RuntimeBufferPlan>().AsReadOnly(), requirements.AsReadOnly(), monoToSpi: null) };
         }
 

@@ -128,7 +128,7 @@ namespace ShaderConversion
 
             void BeginAttempt()
             {
-                var candidate = mode == CandidateMode.DeepCopy ? original.Clone() : StructuralShaderRule.CopyCandidate(original);
+                var candidate = mode == CandidateMode.DeepCopy ? original.Clone() : StructuralShaderRule.CopyCandidate(original, forMono: true);
                 tree.Children = candidate.Children; tree.Value = candidate.Value;
             }
 

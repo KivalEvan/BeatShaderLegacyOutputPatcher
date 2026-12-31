@@ -25,14 +25,14 @@ namespace ShaderConversion.Core
                     var count = instruction.Operands[0].Indices[1];
                     Require(count.Relative == null && (replaceTargetBank || count.Immediate <= targetRows),
                         "Current bloom lost its exact destination buffer declaration");
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[count.WordOffset] = (uint)targetRows;
-                    output.Add(DecodeInstruction(words));
+                    output.Add(DecodeOwnedInstruction(words));
                     declarations++;
                     continue;
                 }
                 if (IsDeclaration(instruction.Opcode)) { output.Add(instruction); continue; }
-                uint[][] operands = null;
+                WordView[] operands = null;
                 for (int index = DxbcStructuredControlFlow.DestinationCount(instruction.Opcode); index < instruction.Operands.Length; index++)
                 {
                     var operand = instruction.Operands[index];
@@ -71,7 +71,7 @@ namespace ShaderConversion.Core
                         for (int lane = 0; lane < 4; lane++)
                             if (lanes.TryGetValue((operand.Components >> (2 * lane)) & 3, out var value))
                                 components |= value.Component << (2 * lane);
-                    var replacement = (uint[])operand.Words.Clone();
+                    var replacement = operand.Words.ToArray();
                     replacement[0] = (replacement[0] & ~0xff0u) | (uint)components << 4;
                     replacement[operand.Indices[0].WordOffset - operand.Start] = (uint)targetSlot;
                     replacement[operand.Indices[1].WordOffset - operand.Start] = (uint)destinationRow;

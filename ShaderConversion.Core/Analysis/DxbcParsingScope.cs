@@ -199,18 +199,19 @@ namespace ShaderConversion.Core
         }
         internal static long ShaderBytes(DxbcFormat.Shader shader)
         {
-            long size = 64 + ArrayBytes(shader.Instructions.Length, 8);
+            // The ordinary decoder retains one stream, including its two header words.
+            long size = 64 + ArrayBytes(shader.Instructions.Length, 8) + ArrayBytes(2, 4);
             foreach (var instruction in shader.Instructions)
             {
-                size = checked(size + 64 + ArrayBytes(instruction.Words.Length, 4)
-                    + ArrayBytes(instruction.Suffix.Length, 4) + ArrayBytes(instruction.Operands.Length, 8));
+                size = checked(size + 80 + instruction.Words.Length * 4L
+                    + (instruction.Operands.Length == 0 ? 0 : ArrayBytes(instruction.Operands.Length, 8)));
                 foreach (var operand in instruction.Operands) size = checked(size + OperandBytes(operand));
             }
             return size;
         }
         private static long OperandBytes(DxbcFormat.Operand operand)
         {
-            long size = 64 + ArrayBytes(operand.Words.Length, 4) + ArrayBytes(operand.Literals.Length, 4) + ArrayBytes(operand.Indices.Length, 8);
+            long size = 80 + (operand.Indices.Length == 0 ? 0 : ArrayBytes(operand.Indices.Length, 8));
             foreach (var index in operand.Indices) size = checked(size + 64 + (index.Relative == null ? 0 : OperandBytes(index.Relative)));
             return size;
         }
@@ -234,25 +235,25 @@ namespace ShaderConversion.Core
             for (var i = 0; i < instructions.Length; i++)
             {
                 var source = shader.Instructions[i];
-                var operands = new DxbcFormat.Operand[source.Operands.Length];
+                var operands = source.Operands.Length == 0 ? Array.Empty<DxbcFormat.Operand>() : new DxbcFormat.Operand[source.Operands.Length];
                 for (var j = 0; j < operands.Length; j++) operands[j] = Copy(source.Operands[j]);
                 instructions[i] = new DxbcFormat.Instruction { Offset = source.Offset, Opcode = source.Opcode,
-                    Words = (uint[])source.Words.Clone(), Suffix = (uint[])source.Suffix.Clone(), Operands = operands };
+                    Words = source.Words, Suffix = source.Suffix, Operands = operands };
             }
             return new DxbcFormat.Shader { Version = shader.Version, Instructions = instructions };
         }
         private static DxbcFormat.Operand Copy(DxbcFormat.Operand source)
         {
-            var indices = new DxbcFormat.OperandIndex[source.Indices.Length];
+            var indices = source.Indices.Length == 0 ? Array.Empty<DxbcFormat.OperandIndex>() : new DxbcFormat.OperandIndex[source.Indices.Length];
             for (var i = 0; i < indices.Length; i++)
             {
                 var index = source.Indices[i];
                 indices[i] = new DxbcFormat.OperandIndex { Immediate = index.Immediate, WordOffset = index.WordOffset,
                     Relative = index.Relative == null ? null : Copy(index.Relative) };
             }
-            return new DxbcFormat.Operand { Words = (uint[])source.Words.Clone(), Start = source.Start, End = source.End,
+            return new DxbcFormat.Operand { Words = source.Words, Start = source.Start, End = source.End,
                 Kind = source.Kind, Selection = source.Selection, Components = source.Components, Modifier = source.Modifier,
-                Literals = (uint[])source.Literals.Clone(), Indices = indices };
+                Literals = source.Literals, Indices = indices };
         }
         internal static long SignatureBytes(DxbcFormat.SignatureElement[] signature)
         {

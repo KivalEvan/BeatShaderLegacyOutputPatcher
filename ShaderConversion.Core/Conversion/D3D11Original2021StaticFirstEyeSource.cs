@@ -38,9 +38,9 @@ namespace ShaderConversion.Core
                 {
                     if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == 1)
                     {
-                        var words = (uint[])instruction.Words.Clone(); words[0] |= 0x800u;
+                        var words = instruction.Words.ToArray(); words[0] |= 0x800u;
                         words[instruction.Operands[0].Indices[1].WordOffset] = Math.Max(32u, instruction.Operands[0].Indices[1].Immediate);
-                        instructions.Add(DecodeInstruction(words)); continue;
+                        instructions.Add(DecodeOwnedInstruction(words)); continue;
                     }
                     var output = new List<uint> { instruction.Words[0] }; bool edited = false;
                     foreach (var operand in instruction.Operands)
@@ -54,7 +54,7 @@ namespace ShaderConversion.Core
                     }
                     output.AddRange(instruction.Suffix);
                     if (edited) output[0] = output[0] & 0x00ffffffu | (uint)output.Count << 24;
-                    instructions.Add(edited ? DecodeInstruction(output.ToArray()) : instruction);
+                    instructions.Add(edited ? DecodeOwnedInstruction(output.ToArray()) : instruction);
                     if (!initialized && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, temporary))
                     {
                         instructions.Add(NewInstruction(Ishl, new[] { new uint[] { 0x100022u, temporary },
@@ -176,7 +176,7 @@ namespace ShaderConversion.Core
             var reads = new int[68]; var staticPlan = StaticPlan(plan.Stereo, false);
             for (int index = 0; index < s.Instructions.Length; index++)
             {
-                var a = m.Instructions[index]; var b = s.Instructions[index]; var expected = (uint[])a.Words.Clone(); var actual = (uint[])b.Words.Clone();
+                var a = m.Instructions[index]; var b = s.Instructions[index]; var expected = a.Words.ToArray(); var actual = b.Words.ToArray();
                 Require(a.Operands.All(o => o.Indices.All(i => i.Relative == null)) && b.Operands.All(o => o.Indices.All(i => i.Relative == null)),
                     "Static first-eye source excludes relative native addresses");
                 if (a.Opcode == DclCb && a.Operands[0].Indices[0].Immediate == 1)

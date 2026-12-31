@@ -26,7 +26,7 @@ namespace ShaderConversion.Core
             int declarations = 0, reads = 0;
             foreach (var instruction in source.Shader.Instructions)
             {
-                uint[][] changes = null;
+                WordView[] changes = null;
                 for (int i = 0; i < instruction.Operands.Length; i++)
                 {
                     var op = instruction.Operands[i];
@@ -38,7 +38,7 @@ namespace ShaderConversion.Core
                     if (op.Indices[0].Immediate != slot) continue;
                     var row = op.Indices[1];
                     Require(row.WordOffset > op.Start && row.WordOffset < op.End, "Camera row needs a stored base");
-                    uint[] words = (uint[])op.Words.Clone();
+                    uint[] words = op.Words.ToArray();
                     if (instruction.Opcode == DclCb)
                     {
                         Require(row.Relative == null && row.Immediate == original + 8, "Unexpected paired camera declaration");

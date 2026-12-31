@@ -132,9 +132,9 @@ namespace ShaderConversion.Core
                 }
                 else if (at == temporaries)
                 {
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[1] = (uint)(scratch + 1);
-                    instruction = DecodeInstruction(words);
+                    instruction = DecodeOwnedInstruction(words);
                 }
                 else if (at == bank)
                 {
@@ -142,9 +142,9 @@ namespace ShaderConversion.Core
                     Require(count.Relative == null, "Native bloom source bank has a relative extent");
                     if (count.Immediate <= targetRow)
                     {
-                        var words = (uint[])instruction.Words.Clone();
+                        var words = instruction.Words.ToArray();
                         words[count.WordOffset] = (uint)(targetRow + 1);
-                        instruction = DecodeInstruction(words);
+                        instruction = DecodeOwnedInstruction(words);
                     }
                 }
                 rewritten.Add(instruction);

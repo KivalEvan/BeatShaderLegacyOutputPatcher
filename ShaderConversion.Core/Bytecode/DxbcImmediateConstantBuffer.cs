@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using static ShaderConversion.Core.DxbcFormat;
 
@@ -13,14 +14,14 @@ namespace ShaderConversion.Core
         private const int MinimumDeclarationDwordCount = 6;
         private const int MaximumRowCount = 4096;
 
-        internal static Instruction Decode(uint[] words, int offset)
+        internal static Instruction Decode(WordView words, int offset)
         {
             Require(words[0] == (ImmediateBufferCustomDataClass << CustomDataClassShift | CustomData), "Unsupported CUSTOMDATA class");
             RequireValid(words.Length >= MinimumDeclarationDwordCount && words[1] == words.Length && (words.Length - DeclarationHeaderDwordCount) % RowDwordCount == 0,
                 "Invalid immediate constant-buffer payload length");
             RequireLimit((words.Length - DeclarationHeaderDwordCount) / RowDwordCount <= MaximumRowCount, "Immediate constant buffer exceeds the 4096-row limit");
             return new Instruction { Words = words, Offset = offset, Opcode = CustomData,
-                Operands = new Operand[0], Suffix = Slice(words, DeclarationHeaderDwordCount, words.Length - DeclarationHeaderDwordCount) };
+                Operands = Array.Empty<Operand>(), Suffix = words.Slice(DeclarationHeaderDwordCount, words.Length - DeclarationHeaderDwordCount) };
         }
 
         internal static void Validate(IEnumerable<Instruction> instructions)

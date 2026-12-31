@@ -64,12 +64,12 @@ namespace ShaderConversion
             Require(LegacyUnlitRule.EntrySize(tree) == 12, "Unqualified MONO Standard program-table schema");
             var source = new Source { Form = Field(tree, "m_ParsedForm"), Layout = ShaderProgramLayout.Read(tree, 12, version) };
             Require(!source.Layout.IsMixed, "MONO Standard requires its complete D3D11-only source"); ShaderInputValidation.ValidateKnownLayout(tree, version);
-            int programCount = source.Layout.TargetPrograms.Count;
+            int programCount = source.Layout.TargetProgramViews.Count;
             source.LinearFog = version == "2019.3.2f1" && programCount == 132;
             source.Emission = version == "2019.3.2f1" && programCount == 98;
             source.NormalMap = version == "2019.3.2f1" && programCount == 140;
             Require(programCount == 72 || source.LinearFog || source.Emission || source.NormalMap, "Unqualified original MONO Standard program count; fog families require separate qualification");
-            source.Programs = source.Layout.TargetPrograms.Select(UnityProgram.Parse).ToArray();
+            source.Programs = source.Layout.TargetProgramViews.Select(UnityProgram.ParseView).ToArray();
             var subs = Items(source.Form, "m_SubShaders"); Require(subs.Count == 2, "MONO Standard requires both original subshaders");
             var properties = Properties(source.Form, version); var covered = new HashSet<long>(); int recordsSeen = 0;
             int[][] indices;
@@ -138,7 +138,7 @@ namespace ShaderConversion
                             covered.Add(index); recordsSeen++; var envelope = source.Programs[index];
                             RequireValid(envelope.Version == 201806140 && envelope.ProgramType == (vertex ? 15 : 17) && envelope.Keywords.SequenceEqual(keys)
                                 && envelope.LocalKeywords.SequenceEqual(localKeys), "Original MONO Standard metadata/envelope mismatch");
-                            RequirePreserved(envelope.Encode().SequenceEqual(source.Layout.TargetPrograms[(int)index]), "Original MONO Standard envelope cannot round-trip");
+                            RequirePreserved(envelope.Encode().AsSpan().SequenceEqual(source.Layout.TargetProgramViews[(int)index].Span), "Original MONO Standard envelope cannot round-trip");
                             RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Original MONO Standard binding mismatch");
                             ps.Stages.Add(new StageSource { Record = record, Vertex = vertex,
                                 Profile = MonoToSpiStandardProfile.Create(record, vertex, mode == "SHADOWCASTER", version, pass, Name, properties, s, p, source.LinearFog) });
@@ -146,7 +146,7 @@ namespace ShaderConversion
                     }
                 }
             }
-            RequireValid(recordsSeen == (source.LinearFog ? 156 : source.Emission ? 118 : source.NormalMap ? 164 : 86) && covered.OrderBy(i => i).SequenceEqual(Enumerable.Range(0, source.Layout.TargetPrograms.Count).Select(i => (long)i)), "Incomplete original Standard table/record coverage");
+            RequireValid(recordsSeen == (source.LinearFog ? 156 : source.Emission ? 118 : source.NormalMap ? 164 : 86) && covered.OrderBy(i => i).SequenceEqual(Enumerable.Range(0, source.Layout.TargetProgramViews.Count).Select(i => (long)i)), "Incomplete original Standard table/record coverage");
             return source;
         }
 
@@ -248,7 +248,7 @@ namespace ShaderConversion
 
         private static ShaderRewrite Prepare(AssetTypeValueField tree, string version, bool addTags, Source source)
         {
-            var original = source.Layout.TargetPrograms; var output = new List<byte[]>(original); var reports = new List<StageConversionReport>();
+            var original = source.Layout.TargetProgramViews; var output = new List<ReadOnlyMemory<byte>>(original); var reports = new List<StageConversionReport>();
             var buffers = new Dictionary<string, RuntimeBufferPlan>(StringComparer.Ordinal); var requirements = new List<ShaderRuntimeRequirement>();
             foreach (var pass in source.Passes)
             {
@@ -323,8 +323,8 @@ namespace ShaderConversion
                 var tags = Array(Field(Field(sub, "m_Tags"), "tags")); Require(!tags.Children.Any(t => Text(t, "first").Equals("RenderPipeline", StringComparison.OrdinalIgnoreCase)), "Existing RenderPipeline tag is preserved");
                 AppendPair(tags, "RenderPipeline", "UniversalPipeline");
             }
-            source.Layout.Write(output);
-            return new ShaderRewrite { OriginalPrograms = original, OutputPrograms = output,
+            source.Layout.WriteViews(output);
+            return new ShaderRewrite { OriginalProgramViews = original, OutputProgramViews = new ProgramEntries(output),
                 Report = new ShaderConversionReport(Text(source.Form, "m_Name"), original.Count, output.Count, new List<ConversionReport>().AsReadOnly(),
                     reports.AsReadOnly(), buffers.Values.ToList().AsReadOnly(), requirements.AsReadOnly(), monoToSpi: null) };
         }

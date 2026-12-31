@@ -16,7 +16,7 @@ namespace ShaderConversion
         {
             internal long Platform;
             internal int Offset, Size, DecodedLength;
-            internal List<byte[]> Programs;
+            internal ProgramEntries Programs;
             internal List<Tuple<string[], string[]>> Keywords;
         }
 
@@ -25,7 +25,8 @@ namespace ShaderConversion
         private readonly List<Segment> segments;
         private readonly Segment target;
         internal bool IsMixed => segments.Count > 1;
-        internal List<byte[]> TargetPrograms => target.Programs;
+        internal List<byte[]> TargetPrograms => TargetProgramViews.AsArrays();
+        internal ProgramEntries TargetProgramViews => target.Programs;
         internal string SourceVersion { get; }
 
         private ShaderProgramLayout(AssetTypeValueField tree, int entrySize, List<Segment> segments, Segment target, string version)
@@ -151,7 +152,7 @@ namespace ShaderConversion
                         var s = segments.SingleOrDefault(v => v.Platform == platform);
                         RequireValid(s != null, "GPU program type has no shader compiler platform");
                         RequireValid(index >= 0 && index < s.Programs.Count, "Invalid platform-local subprogram blob index");
-                        var bytes = s.Programs[(int)index];
+                        var bytes = s.Programs[(int)index].Span;
                         RequireValid(bytes.Length >= 8 && schema.SupportsEnvelope(checked((int)UInt32(bytes, 0))) && UInt32(bytes, 4) == type,
                             "Platform-local program metadata/envelope mismatch");
                         if (platform != 4)
@@ -167,7 +168,7 @@ namespace ShaderConversion
             foreach (var s in segments) RequireValid(used[s.Platform].Count == s.Programs.Count, "Unreferenced platform-local original program indices");
         }
 
-        private static uint UInt32(byte[] bytes, int at) => (uint)(bytes[at] | bytes[at + 1] << 8 | bytes[at + 2] << 16 | bytes[at + 3] << 24);
+        private static uint UInt32(ReadOnlySpan<byte> bytes, int at) => (uint)(bytes[at] | bytes[at + 1] << 8 | bytes[at + 2] << 16 | bytes[at + 3] << 24);
         internal static bool HasNoStageRecords(AssetTypeValueField pass)
         {
             foreach (string stage in StageNames)
@@ -187,29 +188,31 @@ namespace ShaderConversion
         {
             UnityProgramTable.Measure(programs, entrySize);
             RequireLimit(programs.Count <= InputProgramLimit(SourceVersion), "Shader input program count exceeds converter budget");
-            target.Programs = programs;
+            target.Programs = new ProgramEntries(programs);
         }
 
-        internal int ValidateReplacementSize(IReadOnlyList<byte[]> programs)
+        internal int ValidateReplacementSize(IReadOnlyList<ReadOnlyMemory<byte>> programs)
         {
-            int decodedLength = UnityProgramTable.Measure(programs, entrySize);
+            int decodedLength = UnityProgramTable.MeasureViews(programs, entrySize);
             long total = segments.Sum(s => (long)s.DecodedLength) - target.DecodedLength + decodedLength;
             RequireLimit(total <= UnityProgramTable.MaximumDecompressedLength, "Invalid shader program table length");
             return decodedLength;
         }
 
-        internal void Write(IReadOnlyList<byte[]> programs)
+        internal void Write(IReadOnlyList<byte[]> programs) => WriteViews(new ProgramEntries(programs));
+
+        internal void WriteViews(IReadOnlyList<ReadOnlyMemory<byte>> programs)
         {
             ValidateReplacementSize(programs);
-            WriteEncoded(UnityProgramTable.Encode(programs, entrySize));
+            WriteEncoded(UnityProgramTable.Compress(BuildUncompressed(programs)));
         }
 
         // Only standalone structural conversion can hold a private tree with
         // pending storage. Other callers read or verify its serialized bytes.
-        internal bool TryDeferWrite(IReadOnlyList<byte[]> programs, bool deferProgramTable)
+        internal bool TryDeferWrite(IReadOnlyList<ReadOnlyMemory<byte>> programs, bool deferProgramTable)
             => deferProgramTable && !IsMixed && ValidateReplacementSize(programs) >= MinimumDeferredTableBytes;
 
-        internal byte[] BuildUncompressed(IReadOnlyList<byte[]> programs) => UnityProgramTable.BuildUncompressed(programs, entrySize);
+        internal byte[] BuildUncompressed(IReadOnlyList<ReadOnlyMemory<byte>> programs) => UnityProgramTable.BuildUncompressedViews(programs, entrySize);
 
         internal void WriteEncoded(ProgramBlob replacement)
         {

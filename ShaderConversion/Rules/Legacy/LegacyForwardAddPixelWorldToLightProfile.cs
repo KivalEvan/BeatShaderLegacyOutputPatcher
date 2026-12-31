@@ -266,7 +266,7 @@ namespace ShaderConversion
         private sealed class Instruction
         {
             internal int Index, Opcode, Depth;
-            internal uint[] Words;
+            internal DxbcFormat.WordView Words;
             internal Operand[] Arguments;
         }
 

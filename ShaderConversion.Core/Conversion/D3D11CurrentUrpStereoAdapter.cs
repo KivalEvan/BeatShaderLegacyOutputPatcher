@@ -21,7 +21,7 @@ namespace ShaderConversion.Core
             int declarations = 0;
             foreach (var instruction in source.Shader.Instructions)
             {
-                uint[][] operands = null;
+                WordView[] operands = null;
                 for (int position = 0; position < instruction.Operands.Length; position++)
                 {
                     var operand = instruction.Operands[position];
@@ -58,11 +58,11 @@ namespace ShaderConversion.Core
                     {
                         // Pure-relative operands omit the base word. Insert it ahead of the index expression.
                         replacement = new uint[operand.Words.Length + 1];
-                        Array.Copy(operand.Words, replacement, offset);
-                        Array.Copy(operand.Words, offset, replacement, offset + 1, operand.Words.Length - offset);
+                        operand.Words.Slice(0, offset).CopyTo(replacement, 0);
+                        operand.Words.Slice(offset, operand.Words.Length - offset).CopyTo(replacement, offset + 1);
                         replacement[0] = replacement[0] & ~rowIndexMask | 3u << rowIndexShift;
                     }
-                    else replacement = (uint[])operand.Words.Clone();
+                    else replacement = operand.Words.ToArray();
                     replacement[offset] = (uint)target;
                     if (operands == null) operands = instruction.Operands.Select(value => value.Words).ToArray();
                     operands[position] = replacement;

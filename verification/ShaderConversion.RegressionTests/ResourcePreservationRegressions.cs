@@ -112,7 +112,7 @@ internal static class ResourcePreservationRegressions
         try
         {
             var decoded = method.Invoke(null, [instruction, 0])!;
-            var retained = (uint[])decoded.GetType().GetField("Words", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(decoded)!;
+            var retained = (IReadOnlyList<uint>)decoded.GetType().GetField("Words", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(decoded)!;
             if (reject || !instruction.SequenceEqual(retained)) throw new InvalidOperationException("Unexpected RESINFO decoder result");
         }
         catch (TargetInvocationException error) when (reject && error.InnerException?.GetType().Name == "UnsupportedProgramException") { }

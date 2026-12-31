@@ -48,7 +48,8 @@ namespace ShaderConversion.Core
             var fadeBlock = FindFadeBlock(source.Shader, source.Inputs, plan, a, flow);
             int start = fadeBlock.Start, end = fadeBlock.End;
             int fade = fadeBlock.Register, fadeLane = fadeBlock.Lane;
-            uint[] f = fadeBlock.Read, d = fadeBlock.Delta.Words;
+            var f = fadeBlock.Read;
+            var d = fadeBlock.Delta.Words;
             var inputs = fadeBlock.WorldInputs; var lanes = fadeBlock.WorldLanes;
             for (int at = 0; at < code.Length; at++)
             foreach (int next in flow.Successors[at])
@@ -145,9 +146,9 @@ namespace ShaderConversion.Core
                 }
                 if (instruction.Opcode == DclCb && Register(instruction.Operands[0]) == a.Shadows)
                 {
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[instruction.Operands[0].Indices[1].WordOffset] = 3;
-                    output.Add(DecodeInstruction(words)); continue;
+                    output.Add(DecodeOwnedInstruction(words)); continue;
                 }
                 if (at == sample)
                 {
@@ -169,7 +170,7 @@ namespace ShaderConversion.Core
                         bool color = At(operand, a.ColorBuffer, a.ColorRow);
                         if (color) colorReads++; else lightReads++;
                         if (receiver != null) continue;
-                        var words = (uint[])operand.Words.Clone();
+                        var words = operand.Words.ToArray();
                         words[operand.Indices[0].WordOffset - operand.Start] = (uint)a.Shadows;
                         words[operand.Indices[1].WordOffset - operand.Start] = color ? 1u : 2u;
                         operands[pos] = words;
@@ -239,13 +240,13 @@ namespace ShaderConversion.Core
             var rewritten=new List<Instruction>();
             foreach(var instruction in code)
             {
-                var words=(uint[])instruction.Words.Clone();
+                var words=instruction.Words.ToArray();
                 foreach(var operand in instruction.Operands.SelectMany(value=>value.Walk()).Where(value=>value.Kind==Cb && value.Indices[0].Relative==null && value.Indices[0].Immediate==cameraSlot))
                 {
                     Require(operand.Indices.Length==2 && operand.Indices[1].Relative==null,"Current camera bank has an indirect read");
                     words[operand.Indices[1].WordOffset]=instruction.Opcode==DclCb?1u:0u;
                 }
-                rewritten.Add(DecodeInstruction(words));
+                rewritten.Add(DecodeOwnedInstruction(words));
             }
             return SerializeContainer(vs.Sections.Select(section=>section.Tag=="SHDR"||section.Tag=="SHEX"
                 ?new Section(section.Tag,EncodeShader(vs.Shader.Version,rewritten)):section).ToArray());
@@ -361,15 +362,11 @@ namespace ShaderConversion.Core
         private static uint[] Vector(int kind, int register, int swizzle, int row = 0)
             => kind == Cb ? new[] { 0x00208006u | (uint)swizzle << 4, (uint)register, (uint)row }
                 : new[] { 0x00100006u | (uint)kind << 12 | (uint)swizzle << 4, (uint)register };
-        private static uint[] RelativeCb(int slot, int row, int components, uint[] relative, bool vector = false)
+        private static uint[] RelativeCb(int slot, int row, int components, WordView relative, bool vector = false)
             => new[] { (vector ? 0x06208006u : 0x0620800au) | (uint)components << 4, (uint)slot, (uint)row }.Concat(relative).ToArray();
-        private static uint[] Neg(uint[] words) => new[] { words[0] | 0x80000000u, 65u }.Concat(words.Skip(1)).ToArray();
+        private static uint[] Neg(WordView words) => new[] { words[0] | 0x80000000u, 65u }.Concat(words.Skip(1)).ToArray();
         private static uint[] Literal(params uint[] values) => new[] { values.Length == 1 ? 0x4001u : 0x4002u }.Concat(values).ToArray();
-        private static Instruction Ins(int opcodeAndControls, params uint[][] operands)
-        {
-            var words = new[] { (uint)opcodeAndControls | (uint)(1 + operands.Sum(value => value.Length)) << 24 }
-                .Concat(operands.SelectMany(value => value)).ToArray();
-            return DecodeInstruction(words);
-        }
+        private static Instruction Ins(int opcodeAndControls, params WordView[] operands)
+            => NewInstruction(opcodeAndControls, operands);
     }
 }

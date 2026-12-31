@@ -297,7 +297,7 @@ namespace ShaderConversion.Core
                 plan.Mono.Textures, plan.Mono.Samplers, new BufferScalarLocation[0], null, new StereoRowMapping[0], stereoInstancing: false);
             for (int index = 0; index < monoInstructions.Length; index++)
             {
-                var a = monoInstructions[index]; var b = stereoInstructions[index]; var expected = (uint[])a.Words.Clone();
+                var a = monoInstructions[index]; var b = stereoInstructions[index]; var expected = a.Words.ToArray();
                 Require(a.Operands.All(o => o.Indices.All(i => i.Relative == null) || o.Kind == ImmediateCb)
                     && b.Operands.All(o => o.Indices.All(i => i.Relative == null) || o.Kind == ImmediateCb),
                     "Static paired source excludes relative original native addresses");
@@ -558,7 +558,7 @@ namespace ShaderConversion.Core
 
         private static Instruction RemapInput(Instruction instruction, uint fromRegister, int fromMask, uint toRegister, int toMask)
         {
-            var words = (uint[])instruction.Words.Clone();
+            var words = instruction.Words.ToArray();
             int fromLane = Enumerable.Range(0, 4).Single(lane => (fromMask & 1 << lane) != 0);
             int toLane = Enumerable.Range(0, 4).Single(lane => (toMask & 1 << lane) != 0);
             foreach (var operand in instruction.Operands)
@@ -584,7 +584,7 @@ namespace ShaderConversion.Core
                 }
                 words[operand.Indices[0].WordOffset] = toRegister;
             }
-            return words.SequenceEqual(instruction.Words) ? instruction : DecodeInstruction(words);
+            return words.SequenceEqual(instruction.Words) ? instruction : DecodeOwnedInstruction(words);
         }
 
         private static int ReadInputMask(Instruction instruction, int position)
@@ -610,13 +610,13 @@ namespace ShaderConversion.Core
             foreach (var instruction in shader.Instructions)
             {
                 if (instruction.Opcode == DclTemps)
-                { var words = (uint[])instruction.Words.Clone(); words[1]++; instructions.Add(DecodeInstruction(words)); continue; }
+                { var words = instruction.Words.ToArray(); words[1]++; instructions.Add(DecodeOwnedInstruction(words)); continue; }
                 if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == plan.Stereo.StereoBuffer)
                 {
-                    var words = (uint[])instruction.Words.Clone(); words[0] |= 0x800u;
+                    var words = instruction.Words.ToArray(); words[0] |= 0x800u;
                     var extent = plan.Fields.Where(f => f.EyeStrideRows != 0).Max(f => f.StereoRow + f.Rows + f.EyeStrideRows);
                     words[instruction.Operands[0].Indices[1].WordOffset] = Math.Max((uint)extent, instruction.Operands[0].Indices[1].Immediate);
-                    instructions.Add(DecodeInstruction(words)); continue;
+                    instructions.Add(DecodeOwnedInstruction(words)); continue;
                 }
                 var output = DxbcSampleExtensions.CopyPrefix(instruction.Words, instruction); bool edited = false;
                 foreach (var operand in instruction.Operands)
@@ -634,7 +634,7 @@ namespace ShaderConversion.Core
                 }
                 output.AddRange(instruction.Suffix);
                 if (edited) output[0] = output[0] & 0x80ffffffu | (uint)output.Count << 24;
-                instructions.Add(edited ? DecodeInstruction(output.ToArray()) : instruction);
+                instructions.Add(edited ? DecodeOwnedInstruction(output.ToArray()) : instruction);
                 if (!initialized && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, eye))
                 {
                     instructions.Add(NewInstruction(Ishl, new[] { new uint[] { 0x100012u, matrix }, Register(Temp, eye, false), new uint[] { 0x4001u, 2u } }));

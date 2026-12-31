@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -62,12 +63,96 @@ namespace ShaderConversion.Core
             internal Operand Relative;
         }
 
+        // The decoder owns the backing array. Subranges and cached snapshots may
+        // share it, including after eviction. Rewriters must edit a separate copy.
+        internal readonly struct WordView : IReadOnlyList<uint>
+        {
+            private readonly uint[] words;
+            private readonly int start;
+            internal int Length { get; }
+
+            internal WordView(uint[] ownedWords) : this(ownedWords, 0, ownedWords.Length) { }
+
+            // Used to pass generated operand words into a writer, which copies
+            // them into its own instruction. A retained view needs owned words.
+            public static implicit operator WordView(uint[] words) => words == null ? default : new WordView(words);
+
+            private WordView(uint[] words, int start, int length)
+            {
+                this.words = words;
+                this.start = start;
+                Length = length;
+            }
+
+            public int Count => Length;
+            public uint this[int index] => (uint)index < (uint)Length
+                ? words[start + index] : throw new IndexOutOfRangeException();
+
+            internal WordView Slice(int offset, int length)
+            {
+                if ((uint)offset > (uint)Length || (uint)length > (uint)(Length - offset))
+                    throw new ArgumentOutOfRangeException();
+                return length == 0 ? default : new WordView(words, start + offset, length);
+            }
+
+            internal uint[] ToArray() => Length == 0 ? Array.Empty<uint>() : DxbcFormat.Slice(words, start, Length);
+
+            internal void CopyTo(uint[] destination, int offset)
+            {
+                if (Length != 0) Array.Copy(words, start, destination, offset, Length);
+            }
+
+            internal bool SequenceEqual(WordView other)
+            {
+                if (Length != other.Length) return false;
+                for (int i = 0; i < Length; i++)
+                    if (words[start + i] != other.words[other.start + i]) return false;
+                return true;
+            }
+
+            internal bool SequenceEqual(uint[] other)
+            {
+                if (Length != other.Length) return false;
+                for (int i = 0; i < Length; i++)
+                    if (words[start + i] != other[i]) return false;
+                return true;
+            }
+
+            internal bool All(Func<uint, bool> predicate)
+            {
+                foreach (var value in this) if (!predicate(value)) return false;
+                return true;
+            }
+
+            internal void AppendTo(List<uint> destination)
+            {
+                foreach (var value in this) destination.Add(value);
+            }
+
+            public Enumerator GetEnumerator() => new Enumerator(this);
+            IEnumerator<uint> IEnumerable<uint>.GetEnumerator() => GetEnumerator();
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            public struct Enumerator : IEnumerator<uint>
+            {
+                private readonly WordView view;
+                private int index;
+
+                internal Enumerator(WordView view) { this.view = view; index = -1; }
+                public uint Current => view[index];
+                object IEnumerator.Current => Current;
+                public bool MoveNext() => ++index < view.Length;
+                public void Reset() => index = -1;
+                public void Dispose() { }
+            }
+        }
+
         internal sealed class Operand
         {
-            internal uint[] Words;
+            internal WordView Words;
             internal int Start, End, Kind, Selection, Components, Modifier;
             internal OperandIndex[] Indices;
-            internal uint[] Literals;
+            internal WordView Literals;
 
             internal bool HasRelativeIndex
             {
@@ -127,10 +212,10 @@ namespace ShaderConversion.Core
 
         internal sealed class Instruction
         {
-            internal uint[] Words;
+            internal WordView Words;
             internal int Offset, Opcode;
             internal Operand[] Operands;
-            internal uint[] Suffix;
+            internal WordView Suffix;
         }
 
         // Callers prove the correspondence and compare or qualify the result.
@@ -146,10 +231,10 @@ namespace ShaderConversion.Core
                     "Input operand lacks an exact direct register correspondence");
                 var index = operand.Indices[0];
                 if (index.Immediate == register) continue;
-                if (words == null) words = (uint[])instruction.Words.Clone();
+                if (words == null) words = instruction.Words.ToArray();
                 words[index.WordOffset] = register;
             }
-            return words == null ? instruction : DecodeInstruction(words);
+            return words == null ? instruction : DecodeOwnedInstruction(words);
         }
 
         internal sealed class Shader
@@ -334,7 +419,7 @@ namespace ShaderConversion.Core
 
         internal static bool ScalarX(Operand operand) => operand.Selection == 2 && operand.Components == 0;
 
-        private static Operand DecodeOperand(uint[] words, int start, int depth = 0)
+        private static Operand DecodeOperand(WordView words, int start, int depth = 0)
         {
             RequireLimit(depth < MaximumOperandNestingDepth, "Truncated/deeply nested operand");
             RequireValid(start < words.Length, "Truncated/deeply nested operand");
@@ -392,11 +477,11 @@ namespace ShaderConversion.Core
             }
             var literalCount = kind == Immediate32 ? components == 1 ? 1 : 4 : 0;
             RequireValid(literalCount <= words.Length - cursor, "Truncated immediate operand");
-            var literals = literalCount == 0 ? Array.Empty<uint>() : Slice(words, cursor, literalCount);
+            var literals = words.Slice(cursor, literalCount);
             cursor += literalCount;
             return new Operand
             {
-                Words = Slice(words, start, cursor - start), Start = start, End = cursor, Kind = kind,
+                Words = words.Slice(start, cursor - start), Start = start, End = cursor, Kind = kind,
                 Selection = selection, Components = (int)((token >> 4) & 0xff), Indices = indices,
                 Literals = literals, Modifier = modifier
             };
@@ -408,10 +493,23 @@ namespace ShaderConversion.Core
         }
 
         internal static Instruction DecodeInstruction(uint[] words, int offset = 0)
+            => DecodeOwnedInstruction((uint[])words.Clone(), offset);
+
+        internal static Instruction DecodeOwnedInstruction(uint[] words, int offset = 0)
+            => DecodeInstruction(new WordView(words), offset);
+
+        internal static Instruction DecodeInstruction(WordView words, int offset = 0)
+            => DecodeInstructionCore(words, offset, conditionalReturn: false);
+
+        internal static Instruction DecodeGeometryConditionalReturn(WordView words, int offset)
+            => DecodeInstructionCore(words, offset, conditionalReturn: true);
+
+        private static Instruction DecodeInstructionCore(WordView words, int offset, bool conditionalReturn)
         {
             RequireValid(words.Length > 0, "Empty instruction");
             var token = words[0];
-            var opcode = (int)(token & OpcodeMask);
+            // Original geometry RETC uses the same control and operand form as IF.
+            var opcode = conditionalReturn ? 31 : (int)(token & OpcodeMask);
             if (opcode == CustomData) return DxbcImmediateConstantBuffer.Decode(words, offset);
             int arity;
             switch (opcode)
@@ -476,20 +574,33 @@ namespace ShaderConversion.Core
                         "Unsupported BFI source operand");
             }
             DxbcDepthOutput.ValidateOperands(opcode, operands);
-            var suffix = suffixCount == 0 ? Array.Empty<uint>() : Slice(words, cursor, suffixCount);
-            return new Instruction { Words = words, Offset = offset, Opcode = opcode, Operands = operands, Suffix = suffix };
+            return new Instruction { Words = words, Offset = offset, Opcode = conditionalReturn ? 63 : opcode,
+                Operands = operands, Suffix = words.Slice(cursor, suffixCount) };
         }
 
         internal static Shader DecodeShader(byte[] data)
             => DecodeShaderCore(data, DxbcParsingScope.Current, borrow: false);
 
         internal static Instruction ReplaceOperands(Instruction source, uint[][] operands)
+            => ReplaceOperands(source, Array.ConvertAll(operands, operand => (WordView)operand));
+
+        internal static Instruction ReplaceOperands(Instruction source, WordView[] operands)
         {
             int head = source.Operands.Length == 0 ? source.Words.Length : source.Operands[0].Start;
-            var words = source.Words.Take(head).Concat(operands.SelectMany(value => value)).Concat(source.Suffix).ToArray();
-            RequireLimit(words.Length <= InstructionLengthMask, "Rewritten instruction exceeds its token-length field");
+            long length = head + (long)source.Suffix.Length;
+            foreach (var operand in operands) length += operand.Length;
+            RequireLimit(length <= InstructionLengthMask, "Rewritten instruction exceeds its token-length field");
+            var words = new uint[(int)length];
+            source.Words.Slice(0, head).CopyTo(words, 0);
+            int cursor = head;
+            foreach (var operand in operands)
+            {
+                operand.CopyTo(words, cursor);
+                cursor += operand.Length;
+            }
+            source.Suffix.CopyTo(words, cursor);
             words[0] = words[0] & 0x80ffffffu | (uint)words.Length << InstructionLengthShift;
-            return DecodeInstruction(words, source.Offset);
+            return DecodeOwnedInstruction(words, source.Offset);
         }
 
         // For synchronous read-only analysis. Do not mutate the graph or let it
@@ -535,11 +646,12 @@ namespace ShaderConversion.Core
             for (var i = 0; i < words.Length; i++) words[i] = ReadUInt32(data, i * DwordSizeBytes);
             RequireValid(words.Length >= 2 && words[1] == words.Length, "Invalid shader token count");
             DxbcProgramModel.RequireSupported(words[0]);
+            var stream = new WordView(words);
             var instructions = new List<Instruction>();
             for (var cursor = 2; cursor < words.Length;)
             {
                 int length = InstructionLength(words[cursor], words.Length - cursor > 1 ? words[cursor + 1] : 0, words.Length - cursor);
-                var instruction = DecodeInstruction(Slice(words, cursor, length), cursor);
+                var instruction = DecodeInstruction(stream.Slice(cursor, length), cursor);
                 ValidateInstructionModel(words[0], instruction);
                 instructions.Add(instruction);
                 cursor += length;
@@ -600,7 +712,7 @@ namespace ShaderConversion.Core
             foreach (var instruction in instructions)
             {
                 DecodeInstruction(instruction.Words);
-                words.AddRange(instruction.Words);
+                instruction.Words.AppendTo(words);
             }
             words[1] = (uint)words.Count;
             var data = new byte[checked(words.Count * DwordSizeBytes)];
@@ -735,7 +847,16 @@ namespace ShaderConversion.Core
             foreach (var operand in operands) words.AddRange(operand);
             if (suffix != null) words.AddRange(suffix);
             words[0] |= (uint)words.Count << InstructionLengthShift;
-            return DecodeInstruction(words.ToArray());
+            return DecodeOwnedInstruction(words.ToArray());
+        }
+
+        internal static Instruction NewInstruction(int opcode, WordView[] operands, WordView suffix = default)
+        {
+            var words = new List<uint> { (uint)opcode };
+            foreach (var operand in operands) operand.AppendTo(words);
+            suffix.AppendTo(words);
+            words[0] |= (uint)words.Count << InstructionLengthShift;
+            return DecodeOwnedInstruction(words.ToArray());
         }
     }
 }

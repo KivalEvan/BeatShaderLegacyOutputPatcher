@@ -188,7 +188,7 @@ namespace ShaderConversion.Core
             Require(left.Length == right.Length, "Paired static geometry instruction counts differ");
             for (int n = 0; n < left.Length; n++)
             {
-                var i = left[n]; var expected = (uint[])i.Words.Clone();
+                var i = left[n]; var expected = i.Words.ToArray();
                 if (!DxbcOriginalPipelineFormat.IsDeclaration(i.Opcode))
                 foreach (var operand in i.Operands.Where(o => o.Kind == Cb))
                 {
@@ -232,7 +232,7 @@ namespace ShaderConversion.Core
                     Add(NewInstruction(And, new[] { Register(Temp, eye, true), Register(Input, (uint)input, false), new uint[] { 0x4001u, 1u } }));
                     begun = true;
                 }
-                if (i.Opcode == DclTemps) { var words = (uint[])i.Words.Clone(); words[1]++; code.Add(DecodeInstruction(words)); changed.Add(i.Offset); }
+                if (i.Opcode == DclTemps) { var words = i.Words.ToArray(); words[1]++; code.Add(DecodeOwnedInstruction(words)); changed.Add(i.Offset); }
                 else
                 {
                     if (i.Opcode == Ret) Add(NewInstruction(Mov, new[] { Register(Output, (uint)output, true), Register(Temp, eye, false) }));
@@ -270,13 +270,13 @@ namespace ShaderConversion.Core
                     if (declaredLimit) Add(NewInstruction(Mov, new[] { Register(Temp, count, true), new uint[] { 0x4001u, 0u } }));
                     begun = true;
                 }
-                if (i.Opcode == DclTemps) { var words = (uint[])i.Words.Clone(); words[1] += addedTemps; code.Add(DecodeInstruction(words)); changed.Add(i.Offset); continue; }
+                if (i.Opcode == DclTemps) { var words = i.Words.ToArray(); words[1] += addedTemps; code.Add(DecodeOwnedInstruction(words)); changed.Add(i.Offset); continue; }
                 if (i.Opcode == DclCb && i.Operands[0].Indices[0].Immediate == plan.StereoBuffer)
                 {
-                    var words = (uint[])i.Words.Clone(); words[0] |= 0x800u;
+                    var words = i.Words.ToArray(); words[0] |= 0x800u;
                     words[i.Operands[0].Indices[1].WordOffset] = Math.Max(i.Operands[0].Indices[1].Immediate,
                         (uint)fields.Where(f => f.EyeStrideRows != 0).Max(f => f.StereoRow + f.Rows + f.EyeStrideRows));
-                    code.Add(DecodeInstruction(words)); changed.Add(i.Offset); continue;
+                    code.Add(DecodeOwnedInstruction(words)); changed.Add(i.Offset); continue;
                 }
                 var rewritten = DxbcSampleExtensions.CopyPrefix(i.Words, i); bool edited = false;
                 foreach (var operand in i.Operands)
@@ -294,7 +294,7 @@ namespace ShaderConversion.Core
                 rewritten.AddRange(i.Suffix); if (edited) { rewritten[0] = rewritten[0] & 0x80ffffffu | (uint)rewritten.Count << 24; changed.Add(i.Offset); }
                 if (i.Opcode == 19 || i.Opcode == 117 || i.Opcode == 119)
                     Add(NewInstruction(Mov, new[] { Register(Output, (uint)output, true), Register(Temp, eye, false) }));
-                code.Add(edited ? DecodeInstruction(rewritten.ToArray()) : i);
+                code.Add(edited ? DecodeOwnedInstruction(rewritten.ToArray()) : i);
                 if (declaredLimit && (i.Opcode == 19 || i.Opcode == 117 || i.Opcode == 119))
                 {
                     // Count vertices across every strip. Returning after the Nth EMIT preserves that vertex

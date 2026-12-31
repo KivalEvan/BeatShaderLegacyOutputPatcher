@@ -11,8 +11,18 @@ namespace ShaderConversion
     internal sealed class ShaderRewrite
     {
         internal ShaderConversionReport Report;
-        internal List<byte[]> OriginalPrograms;
-        internal List<byte[]> OutputPrograms;
+        internal ProgramEntries OriginalProgramViews;
+        internal ProgramEntries OutputProgramViews;
+        internal List<byte[]> OriginalPrograms
+        {
+            get => OriginalProgramViews.AsArrays();
+            set => OriginalProgramViews = new ProgramEntries(value);
+        }
+        internal List<byte[]> OutputPrograms
+        {
+            get => OutputProgramViews.AsArrays();
+            set => OutputProgramViews = new ProgramEntries(value);
+        }
         internal ShaderProgramLayout DeferredProgramTable;
     }
 
@@ -253,18 +263,18 @@ namespace ShaderConversion
             var properties = ShaderMaterialProperties.ReadOriginal(Items(Field(form, "m_PropInfo"), "m_Props"), version);
             foreach (var program in fragment.Variants) CheckFragment(program.Record, Name, properties);
             foreach (var program in vertex.Variants) CheckVertex(program.Record, Name);
-            var original = layout.TargetPrograms;
+            var original = layout.TargetProgramViews;
             var indices = records.Select(p => Number(p, "m_BlobIndex")).ToArray();
             RequireValid(indices.All(i => i >= 0 && i < original.Count), "Invalid subprogram blob index");
             Require(indices.Distinct().OrderBy(i => i).SequenceEqual(Enumerable.Range(0, original.Count).Select(i => (long)i)),
                 "Unreferenced program records are unsupported");
             var outputCount = original.Count + vertex.Families.Count + fragment.Families.Count;
             RequireLimit(outputCount <= UnityProgramTable.MaximumOutputProgramCount, "Added SPI families would exceed the 2048-program output limit");
-            var envelopes = original.Select(UnityProgram.Parse).ToArray();
+            var envelopes = original.Select(UnityProgram.ParseView).ToArray();
             for (var index = 0; index < original.Count; index++)
             {
                 RequireValid(HasCompatibleEnvelope(schema, envelopes[index].Version), "Subprogram envelope version does not match the Unity class schema");
-                RequirePreserved(envelopes[index].Encode().SequenceEqual(original[index]), "Subprogram envelope cannot round-trip exactly");
+                RequirePreserved(envelopes[index].Encode().AsSpan().SequenceEqual(original[index].Span), "Subprogram envelope cannot round-trip exactly");
             }
             foreach (var variant in vertex.Variants.Concat(fragment.Variants))
             {
@@ -284,7 +294,8 @@ namespace ShaderConversion
             var spiIndex = existingSpi.Length == 0 ? nextIndex : (int)existingSpi[0].Key;
             var existingView = names.Where(p => p.Value == "UnityStereoViewBuffer").ToArray();
             var viewIndex = existingView.Length == 0 ? nextIndex + (existingSpi.Length == 0 ? 1 : 0) : (int)existingView[0].Key;
-            var output = new List<byte[]>(original);
+            var output = new List<ReadOnlyMemory<byte>>(outputCount);
+            output.AddRange(original);
             var vertexRecords = vertex.Array.Children.ToList();
             var fragmentRecords = fragment.Array.Children.ToList();
             var conversions = new List<ConversionReport>();
@@ -315,7 +326,7 @@ namespace ShaderConversion
                 AddTag(Field(subshader, "m_Tags"), "RenderPipeline", "UniversalPipeline");
                 AddTag(Field(Field(pass, "m_State"), "m_Tags"), "LIGHTMODE", "SRPDEFAULTUNLIT");
             }
-            layout.Write(output);
+            layout.WriteViews(output);
             RequirePreserved(originalPropertyBytes.SequenceEqual(Field(form, "m_PropInfo").WriteToByteArray(false)),
                 "Legacy unlit conversion changed an original property declaration or Inspector attribute");
             var runtimeRequirements = new List<ShaderRuntimeRequirement>();
@@ -326,7 +337,7 @@ namespace ShaderConversion
                 if (mode != "" && !new[] { "SRPDEFAULTUNLIT", "UNIVERSALFORWARD", "UNIVERSALFORWARDONLY" }.Contains(mode.ToUpperInvariant()))
                     runtimeRequirements.Add(new ShaderRuntimeRequirement("PassRouting", mode, "Schedule the original pass explicitly; stock URP forward drawing does not route this legacy LightMode. No lighting or pass-equivalence substitution was performed."));
             }
-            return new ShaderRewrite { OriginalPrograms = original, OutputPrograms = output, Report = new ShaderConversionReport(Text(form, "m_Name"), original.Count, output.Count, conversions.AsReadOnly(), runtimeRequirements: runtimeRequirements.AsReadOnly()) };
+            return new ShaderRewrite { OriginalProgramViews = original, OutputProgramViews = new ProgramEntries(output), Report = new ShaderConversionReport(Text(form, "m_Name"), original.Count, output.Count, conversions.AsReadOnly(), runtimeRequirements: runtimeRequirements.AsReadOnly()) };
         }
 
         private static void RequireNumberedFragmentOutputs(byte[] program)

@@ -61,7 +61,7 @@ namespace ShaderConversion.Core
             var sections = ParseContainer(converted.Program); var code = DxbcProgramModel.ShaderSection(sections);
             var current = DecodeShader(code.Data); uint temporary = current.Instructions.Single(i => i.Opcode == DclTemps).Suffix[0] - 1;
             var lastBuffer = current.Instructions.Last(i => i.Opcode == DclCb);
-            var declaration = (uint[])lastBuffer.Words.Clone(); declaration[0] |= 0x800;
+            var declaration = lastBuffer.Words.ToArray(); declaration[0] |= 0x800;
             declaration[lastBuffer.Operands[0].Indices[0].WordOffset] = (uint)plan.StereoCameraBuffer;
             declaration[lastBuffer.Operands[0].Indices[1].WordOffset] = 66;
             var output = new List<Instruction>();
@@ -81,8 +81,8 @@ namespace ShaderConversion.Core
                 }
                 words.AddRange(instruction.Suffix);
                 if (edited) words[0] = words[0] & 0x00ffffffu | (uint)words.Count << 24;
-                output.Add(edited ? DecodeInstruction(words.ToArray()) : instruction);
-                if (instruction == lastBuffer) output.Add(DecodeInstruction(declaration));
+                output.Add(edited ? DecodeOwnedInstruction(words.ToArray()) : instruction);
+                if (instruction == lastBuffer) output.Add(DecodeOwnedInstruction(declaration));
             }
             var bytes = SerializeContainer(sections.Select(section => section == code ? new Section(section.Tag, EncodeShader(current.Version, output)) : section).ToArray());
             converted.Report.InsertedInstructionCount++;

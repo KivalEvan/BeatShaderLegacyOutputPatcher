@@ -71,7 +71,7 @@ namespace ShaderConversion.Core
                 var cameraReads = new Dictionary<int, OriginalStaticFirstEyeField[]>();
                 for (int n = 0; n < aCode.Length; n++)
                 {
-                    var a = aCode[n]; var b = bCode[n]; var expected = (uint[])a.Words.Clone();
+                    var a = aCode[n]; var b = bCode[n]; var expected = a.Words.ToArray();
                     Require(a.Operands.Where(o => o.Kind == Cb).Concat(b.Operands.Where(o => o.Kind == Cb))
                         .All(o => o.Indices.Length == 2 && o.Indices.All(i => i.Relative == null)), "Paired Hull has relative original camera addresses");
                     if (!DxbcOriginalPipelineFormat.IsDeclaration(a.Opcode))
@@ -101,7 +101,7 @@ namespace ShaderConversion.Core
                 {
                     if (i.Opcode == DclCb && i.Operands[0].Indices[0].Immediate == fields.Stereo.StereoBuffer)
                     {
-                        var words = (uint[])i.Words.Clone(); words[0] |= 0x800u;
+                        var words = i.Words.ToArray(); words[0] |= 0x800u;
                         words[i.Operands[0].Indices[1].WordOffset] = Math.Max(i.Operands[0].Indices[1].Immediate,
                             (uint)fields.Fields.Where(f => f.EyeStrideRows != 0).Max(f => f.StereoRow + f.Rows + f.EyeStrideRows));
                         output.Add(Decode(words)); changed.Add(i.Offset);
@@ -125,7 +125,7 @@ namespace ShaderConversion.Core
                         .SequenceEqual(new[] { 0x219012u, 3u, carriers[0].Register }), "Paired Hull physical carrier declaration differs");
                     foreach (var i in phase.Skip(1).Take(executable - 1))
                     {
-                        if (i.Opcode == DclTemps) { var words = (uint[])i.Words.Clone(); words[1] += matrix ? 2u : 1u; output.Add(Decode(words)); changed.Add(i.Offset); }
+                        if (i.Opcode == DclTemps) { var words = i.Words.ToArray(); words[1] += matrix ? 2u : 1u; output.Add(Decode(words)); changed.Add(i.Offset); }
                         else output.Add(i);
                     }
                     if (declarations.Length == 0) { output.Add(Decode(new[] { 0x0400005fu, 0x219012u, 3u, carriers[0].Register })); inserted++; }

@@ -21,13 +21,14 @@ namespace ShaderConversion.Core
             => movedRows.Add((uint)register, destinationRows);
 
         // D3D11 allows holes between occupied b-slots. Never compact unrelated registers.
-        internal bool KeepDeclaration(Operand declaration, ref uint[] words)
+        internal bool KeepDeclaration(Instruction instruction, ref uint[] words)
         {
+            var declaration = instruction.Operands[0];
             uint slot = declaration.Indices[0].Immediate;
             if (slot != Register) return !movedRows.ContainsKey(slot);
             if (declaration.Indices[1].Immediate != Rows)
             {
-                words = (uint[])words.Clone();
+                words ??= instruction.Words.ToArray();
                 words[declaration.Indices[1].WordOffset] = (uint)Rows;
             }
             return true;
@@ -48,7 +49,7 @@ namespace ShaderConversion.Core
             int row = rows[index.Immediate];
             RequireValid(row < Rows, "Native global row is out of bounds");
             if (slot == Register && row == index.Immediate) return;
-            var words = (uint[])operand.Words.Clone();
+            var words = operand.Words.ToArray();
             words[operand.Indices[0].WordOffset - operand.Start] = (uint)Register;
             words[index.WordOffset - operand.Start] = (uint)row;
             replacements.Add(operand.Start, words);

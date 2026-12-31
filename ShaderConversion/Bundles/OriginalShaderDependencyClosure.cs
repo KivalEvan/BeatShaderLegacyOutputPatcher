@@ -127,7 +127,7 @@ namespace ShaderConversion
                             var descriptor = new OriginalShaderDependencyClosure(source, member, version, id, System.Array.AsReadOnly(node.Roots));
                             node.Rewrite = StructuralShaderRule.PatchInClosure(candidate, version, addTags, new Context(candidate, descriptor));
                         }
-                        Require(node.Rewrite.OutputPrograms.Count > node.Rewrite.OriginalPrograms.Count, "Closure node contains no genuine converted programs");
+                        Require(node.Rewrite.OutputProgramViews.Count > node.Rewrite.OriginalProgramViews.Count, "Closure node contains no genuine converted programs");
                         node.Tree = candidate;
                     }
                     catch (UnsupportedShaderException exception)

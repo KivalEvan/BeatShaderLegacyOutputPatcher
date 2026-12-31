@@ -52,9 +52,9 @@ namespace ShaderConversion.Core
                                 "Unexpected original per-draw extent");
                             // Relative reads of existing draw fields may already have an
                             // independently proved address. Preserve their access mode.
-                            var declaration = (uint[])op.Words.Clone();
+                            var declaration = op.Words.ToArray();
                             declaration[3] = 14;
-                            output.Add(DecodeInstruction(declaration));
+                            output.Add(DecodeOwnedInstruction(declaration));
                             ++draws;
                             continue;
                         }
@@ -94,16 +94,16 @@ namespace ShaderConversion.Core
                     uint row = operand.Indices[1].Immediate;
                     if (row < firstLightRow || row >= firstLightRow + 8) continue;
                     int count = operand.Start - from;
-                    Array.Copy(op.Words, from, words, to, count);
+                    op.Words.Slice(from, count).CopyTo(words, to);
                     to += count;
                     words[to++] = (operand.Words[0] & 0x80000fffu) | 0x00100000u;
                     if (operand.Words.Length == 4) words[to++] = operand.Words[1];
                     words[to++] = (uint)first + row - firstLightRow;
                     from = operand.End;
                 }
-                Array.Copy(op.Words, from, words, to, op.Words.Length - from);
+                op.Words.Slice(from, op.Words.Length - from).CopyTo(words, to);
                 words[0] = (words[0] & 0x80ffffffu) | (uint)words.Length << 24;
-                output.Add(DecodeInstruction(words));
+                output.Add(DecodeOwnedInstruction(words));
             }
             Require(emitted && reads == allLightRows, "Incomplete four-light source reads");
             var sections = source.Sections;

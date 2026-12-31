@@ -177,9 +177,9 @@ namespace ShaderConversion.Core
             {
                 if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == 1)
                 {
-                    var words = (uint[])instruction.Words.Clone(); words[0] |= 0x800;
+                    var words = instruction.Words.ToArray(); words[0] |= 0x800;
                     words[instruction.Operands[0].Indices[1].WordOffset] = 66;
-                    output.Add(DecodeInstruction(words)); continue;
+                    output.Add(DecodeOwnedInstruction(words)); continue;
                 }
                 var wordsOut = new List<uint> { instruction.Words[0] }; bool edited = false;
                 foreach (var operand in instruction.Operands)
@@ -197,7 +197,7 @@ namespace ShaderConversion.Core
                 }
                 wordsOut.AddRange(instruction.Suffix);
                 if (edited) wordsOut[0] = wordsOut[0] & 0x00ffffffu | (uint)wordsOut.Count << 24;
-                output.Add(edited ? DecodeInstruction(wordsOut.ToArray()) : instruction);
+                output.Add(edited ? DecodeOwnedInstruction(wordsOut.ToArray()) : instruction);
                 if (!inserted && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, temporary))
                 {
                     output.Add(NewInstruction(Ishl, new[] { new uint[] { 0x100022, temporary },

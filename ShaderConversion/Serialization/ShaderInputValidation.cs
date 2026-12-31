@@ -101,7 +101,7 @@ namespace ShaderConversion
                 else InspectSupportedParts(() => layout = ShaderProgramLayout.Read(tree, entrySize, version, allowEmpty: allowEmpty));
             }
             if (layout == null) return; // Unknown platform/segment layout is not a malformed known layout.
-            var programs = layout.TargetPrograms;
+            var programs = layout.TargetProgramViews;
 
             var envelopes = new UnityProgram[programs.Count];
             for (var index = 0; index < programs.Count; index++)
@@ -109,9 +109,9 @@ namespace ShaderConversion
                 var slot = index;
                 InspectSupportedParts(() =>
                 {
-                    var envelope = UnityProgram.Parse(programs[slot]);
+                    var envelope = UnityProgram.ParseView(programs[slot]);
                     RequireValid(LegacyUnlitRule.HasCompatibleEnvelope(schema, envelope.Version), "Subprogram envelope version does not match the Unity class schema");
-                    RequirePreserved(envelope.Encode().SequenceEqual(programs[slot]), "Subprogram envelope cannot round-trip exactly");
+                    RequirePreserved(envelope.Encode().AsSpan().SequenceEqual(programs[slot].Span), "Subprogram envelope cannot round-trip exactly");
                     envelopes[slot] = envelope;
                     var validation = ShaderConversion.Core.D3D11ProgramValidator.Validate(envelope.Dxbc);
                     if (validation.Success || validation.RejectionKind == ShaderConversion.Core.ProgramRejectionKind.Unsupported)

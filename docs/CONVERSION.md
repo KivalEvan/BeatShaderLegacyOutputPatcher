@@ -61,7 +61,7 @@ A member containing Shaders needs the supported serialized type tree. The [depen
 
 The [standalone dispatcher](../ShaderConversion/Rules/Legacy/LegacyUnlitRule.cs) reads the storage schema, engine version, keyword tables, stage records and compiled programs. A failed attempt cannot leave edits in the tree used by the next rule.
 
-Each [structural attempt](../ShaderConversion/Rules/Structural/StructuralShaderRule.cs) owns its name maps, pass metadata and stage arrays. It reads the original vertex, fragment and geometry records in place and clones a record before editing it. The recorded source position includes foreign and repeated entries, even when conversion selects only some variants. The authored-primary retry can clear dependencies and the fallback name on private branches before dispatch. Player and tessellation retries keep independent trees.
+Each [structural attempt](../ShaderConversion/Rules/Structural/StructuralShaderRule.cs) owns its name list, editable tags and stage arrays. Pass snapshots share read-only state and original records. Appended compatibility records copy the branches they edit, including affected buffer parameters. Native merging uses private copies of complete records. The recorded source position includes foreign and repeated entries, even when conversion selects only some variants. The authored-primary retry can clear dependencies and the fallback name on private branches before dispatch. Player and tessellation retries keep independent trees.
 
 For a standalone Shader, reading and rewriting share a bounded DXBC parsing scope. The converter releases it before walking local dependencies. Reusing structural validation for identical bytes still requires independent checks of buffer accesses, Unity bindings, stage links and the current conversion plan.
 
@@ -165,6 +165,8 @@ Inspect `ShaderConversionReport.NativeUrpCamera` for the rewritten shader digest
 ### 4. Preserve the original programs
 
 The [program reader](../ShaderConversion/Programs/) maps stage records to bytecode. The [Core library](../ShaderConversion.Core/Bytecode/) inspects Direct3D bytecode (DXBC), including declarations and operands. Eligible rules can append derived programs, adjust the records that select them and describe required inputs. The original program bytes remain in their original slots. `AddUrpTags` requests the supported metadata changes described under [tags and preservation](../ShaderConversion/README.md#tags-and-preservation).
+
+The reader checks program ranges and rejects overlaps before exposing read-only views into the decoded table. Sparse tables compact into a single buffer to avoid retaining large gaps. Callers that need mutable program arrays receive them on demand. DXBC instructions, operands and literal values share the decoded word buffer. Rewriters copy words before editing them.
 
 A report ties the decision back to the serialized object. Stage occurrences distinguish a shared program from the passes that use it. A rejected Shader records ordered `RuleAttempts` where the dispatcher tried multiple alternatives.
 

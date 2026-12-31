@@ -253,7 +253,7 @@ namespace ShaderConversion.Core
             var originalIndex = lookup.Indices[1].Relative;
             var otherReads = code.Where(i => i != read && i.Opcode == Add && i.Operands.Count(FromCamera) == 1).ToArray();
             Require(otherReads.Length > 0, "Missing second stereo camera read");
-            uint[] eye = null;
+            WordView eye = null;
             foreach (var peer in otherReads)
             {
                 var paired = peer.Operands.Single(FromCamera);
@@ -336,7 +336,7 @@ namespace ShaderConversion.Core
         private static uint[] Vector(uint register) => new[] { 0x00100e46u, register };
         private static uint[] Direct(int register, int row) => new[] { 0x00208e46u, (uint)register, (uint)row };
         private static uint[] Literal(uint bits) => new[] { 0x00004001u, bits };
-        private static uint[] EncodeInstruction(int opcode, params uint[][] operands)
+        private static uint[] EncodeInstruction(int opcode, params WordView[] operands)
         {
             var words = new List<uint> { (uint)opcode };
             foreach (var operand in operands) words.AddRange(operand);

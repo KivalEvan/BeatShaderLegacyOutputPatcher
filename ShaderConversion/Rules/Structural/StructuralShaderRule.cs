@@ -105,31 +105,46 @@ namespace ShaderConversion
             }
         }
 
-        // Each attempt owns its writable metadata, including every name map and
-        // stage array. Callers must keep shared original rows read-only and
-        // clone any row before editing it.
-        internal static AssetTypeValueField CopyCandidate(AssetTypeValueField tree)
+        // Own the array header and list. Unchanged rows stay read-only across
+        // candidates, pass snapshots and the original shader.
+        private static AssetTypeValueField CopyArray(AssetTypeValueField field,
+            Func<AssetTypeValueField, AssetTypeValueField> copyItem)
+            => field.TemplateField.IsArray ? CopyBranch(field, copyItem)
+                : CopyBranch(field, child => child.TemplateField.IsArray
+                    ? CopyBranch(child, copyItem) : child.Clone());
+
+        private static AssetTypeValueField CopyRows(AssetTypeValueField field)
+            => CopyArray(field, static row => row);
+
+        // A structural pass appends/reorders names, replaces stage arrays and
+        // can edit tags. It never writes the rest of the authored state.
+        private static AssetTypeValueField CopyStructuralPass(AssetTypeValueField pass)
+            => CopyBranch(pass, static field => field.FieldName switch
+            {
+                "m_NameIndices" => CopyRows(field),
+                "m_State" => CopyBranch(field, static state => state.FieldName == "m_Tags" ? state.Clone() : state),
+                "progVertex" or "progFragment" or "progGeometry" => CopyBranch(field,
+                    static stage => stage.FieldName == "m_SubPrograms" ? CopyRows(stage) : stage),
+                _ => field
+            });
+
+        // MONO profiles have a wider write set. Only the original stage rows
+        // are shared there, and each row must be cloned before editing.
+        private static AssetTypeValueField CopyMonoPass(AssetTypeValueField pass)
+            => CopyBranch(pass, static field => field.FieldName is "progVertex" or "progFragment" or "progGeometry"
+                ? CopyBranch(field, static stage => stage.FieldName == "m_SubPrograms" ? CopyRows(stage) : stage.Clone())
+                : field.Clone());
+
+        internal static AssetTypeValueField CopyCandidate(AssetTypeValueField tree, bool forMono = false)
         {
-            static AssetTypeValueField CopyArray(AssetTypeValueField field,
-                Func<AssetTypeValueField, AssetTypeValueField> copyItem)
-                => field.TemplateField.IsArray ? CopyBranch(field, copyItem)
-                    : CopyBranch(field, child => child.TemplateField.IsArray
-                        ? CopyBranch(child, copyItem) : child.Clone());
+            AssetTypeValueField CopySubShaderField(AssetTypeValueField field)
+                => field.FieldName == "m_Passes" ? CopyArray(field, forMono ? CopyMonoPass : CopyStructuralPass) : field.Clone();
 
-            static AssetTypeValueField CopyStageField(AssetTypeValueField field)
-                => field.FieldName == "m_SubPrograms" ? CopyArray(field, static row => row) : field.Clone();
+            AssetTypeValueField CopyFormField(AssetTypeValueField field)
+                => field.FieldName == "m_SubShaders" ? CopyArray(field, sub => CopyBranch(sub, CopySubShaderField))
+                    : !forMono && field.FieldName == "m_PropInfo" ? field : field.Clone();
 
-            static AssetTypeValueField CopyPassField(AssetTypeValueField field)
-                => field.FieldName == "progVertex" || field.FieldName == "progFragment" || field.FieldName == "progGeometry"
-                    ? CopyBranch(field, CopyStageField) : field.Clone();
-
-            static AssetTypeValueField CopySubShaderField(AssetTypeValueField field)
-                => field.FieldName == "m_Passes" ? CopyArray(field, static pass => CopyBranch(pass, CopyPassField)) : field.Clone();
-
-            static AssetTypeValueField CopyFormField(AssetTypeValueField field)
-                => field.FieldName == "m_SubShaders" ? CopyArray(field, static sub => CopyBranch(sub, CopySubShaderField)) : field.Clone();
-
-            return CopyBranch(tree, static field => field.FieldName == "m_ParsedForm"
+            return CopyBranch(tree, field => field.FieldName == "m_ParsedForm"
                 ? CopyBranch(field, CopyFormField) : field.Clone());
         }
 
@@ -288,10 +303,10 @@ namespace ShaderConversion
                 // Known buffer errors must not hide behind an unsupported keyword,
                 // dependency, or camera profile in this newly admitted family.
                 layout = layout ?? ShaderProgramLayout.Read(tree, entrySize, version);
-                envelopes = new UnityProgram[layout.TargetPrograms.Count];
+                envelopes = new UnityProgram[layout.TargetProgramViews.Count];
                 for (int index = 0; index < envelopes.Length; index++)
                 {
-                    envelopes[index] = UnityProgram.Parse(layout.TargetPrograms[index]);
+                    envelopes[index] = UnityProgram.ParseView(layout.TargetProgramViews[index]);
                     var validation = D3D11ProgramRetargeter.ValidateConstantBufferAccesses(envelopes[index].Dxbc);
                     if (validation.RejectionKind != ProgramRejectionKind.Unsupported)
                         RequireProgram(validation.RejectionKind, "Cubemap DXBC: " + string.Join("; ", validation.Diagnostics));
@@ -393,16 +408,16 @@ namespace ShaderConversion
                     }
                     foreach (var stageName in entrySize == 8 ? new[] { "progHull", "progDomain" } : new[] { "progHull", "progDomain", "progRayTracing" })
                         Require(!layout.TargetRecords(pass, stageName).Any(), "Unsupported stage " + stageName);
-                    var particleSource = particlePass ? pass.Clone() : null;
+                    var particleSource = particlePass ? CopyStructuralPass(pass) : null;
                     var mode = OriginalDiffuseInstancingProfile.Mode(pass);
                     var remainingShadowSource = mode == "SHADOWCASTER"
                         && (version == "2018.1.6f1" || version == "2019.3.1f1" || version == "2019.3.2f1" || version == "2019.3.5f1" || version == "2019.3.15f1")
-                        ? pass.Clone() : null;
-                    var prepassSource = version == "2018.1.6f1" && mode == "PREPASSFINAL" ? pass.Clone() : null;
-                    var uiClipSource = version == "2019.4.28f1" ? pass.Clone() : null;
+                        ? CopyStructuralPass(pass) : null;
+                    var prepassSource = version == "2018.1.6f1" && mode == "PREPASSFINAL" ? CopyStructuralPass(pass) : null;
+                    var uiClipSource = version == "2019.4.28f1" ? CopyStructuralPass(pass) : null;
                     var originalPropsSource = version == "2019.3.15f1" && mode == "FORWARDBASE"
                         && Items(pass, "m_NameIndices").Any(pair => Text(pair, "first") == LegacyOriginalPropsValueProfile.Semantic)
-                        ? pass.Clone() : null;
+                        ? CopyStructuralPass(pass) : null;
                     var context = ReadPass(pass, entrySize, keywordField, layout, modeCoexistence, particlePass, retainObjectInstancing, native);
                     context.SubShaderIndex = subshaders.IndexOf(subshader); context.PassIndex = shaderPasses.IndexOf(pass);
                     context.SourceVersion = version;
@@ -443,12 +458,12 @@ namespace ShaderConversion
             }
             Require(!retainObjectInstancing || passes.Any(pass => pass.RetainedObjectInstancing),
                 "Retained object-instancing selection needs an authored INSTANCING_ON cohort");
-            var original = layout.TargetPrograms;
-            envelopes ??= original.Select(UnityProgram.Parse).ToArray();
+            var original = layout.TargetProgramViews;
+            envelopes ??= original.Select(UnityProgram.ParseView).ToArray();
             for (var index = 0; index < original.Count; index++)
             {
                 RequireValid(LegacyUnlitRule.HasCompatibleEnvelope(schema, envelopes[index].Version), "Subprogram envelope cannot round-trip in the declared Unity schema");
-                RequirePreserved(envelopes[index].Encode().SequenceEqual(original[index]), "Subprogram envelope cannot round-trip in the declared Unity schema");
+                RequirePreserved(envelopes[index].Encode().AsSpan().SequenceEqual(original[index].Span), "Subprogram envelope cannot round-trip in the declared Unity schema");
             }
             // Simple unlit cubemap variants already have a complete conversion. Keep that route.
             // Only retain complex selectors for separately owned, ordinary Standard draws.
@@ -479,7 +494,7 @@ namespace ShaderConversion
                 foreach (var pass in passes) pass.ForwardFamily = forwardFamily;
             if (bloomFog) LegacyBloomFogProfile.RequireOwner(tree, properties);
             if (singlePassBloomFog) LegacySinglePassBloomFogProfile.RequireOwner(tree, properties);
-            var output = new List<byte[]>(original);
+            var output = new List<ReadOnlyMemory<byte>>(original);
             var conversions = new List<StageConversionReport>(); var occurrences = new List<StructuralShaderStageOccurrence>(); var runtimeBuffers = new RuntimeBufferPlanCollector();
             foreach (var pass in passes)
             {
@@ -489,7 +504,7 @@ namespace ShaderConversion
                 if (version == "2018.1.6f1" && Items(Field(Field(pass.Tree, "m_State"), "m_Tags"), "tags")
                     .Any(t => Text(t, "first").Equals("LightMode", StringComparison.OrdinalIgnoreCase)
                         && Text(t, "second").Equals("ShadowCaster", StringComparison.OrdinalIgnoreCase)))
-                    pass.AdditionalShadowSource = pass.Tree.Clone();
+                    pass.AdditionalShadowSource = CopyStructuralPass(pass.Tree);
                 // Link qualification must not mask a known metadata/envelope inconsistency.
                 foreach (var stage in pass.Stages)
                 foreach (var variant in stage.Original)
@@ -525,11 +540,11 @@ namespace ShaderConversion
                 if (version == "2018.1.6f1" && pass.Stages.Where(stage => stage.Kind == 0).SelectMany(stage => stage.Original)
                     .Any(variant => Items(variant.Record, "m_TextureParams").Any(texture => pass.Name(Number(texture, "m_NameIndex")) == "_ShadowMapTexture")))
                 {
-                    pass.ForwardShadowSource = pass.Tree.Clone();
+                    pass.ForwardShadowSource = CopyStructuralPass(pass.Tree);
                 }
                 if (LegacyRetainedForwardShadowProfile.RequiresRetainedPass(pass.Tree, schema, pass.Name, properties,
                     pass.OwnPrograms != null))
-                    pass.RetainedForwardShadowSource = pass.ForwardShadowSource ?? pass.Tree.Clone();
+                    pass.RetainedForwardShadowSource = pass.ForwardShadowSource ?? CopyStructuralPass(pass.Tree);
                 RequireInstanceLinks(pass, envelopes, properties);
                 if (pass.SinglePassBloomFog) LegacySinglePassBloomFogProfile.ValidateLinks(pass.Tree, pass.Name, pass.OriginalDxbc,
                     (record, stage, stereo) => Plan(record, stage, stereo, false, pass, properties, new List<BufferBindingEdit>(), new HashSet<string>(), new RuntimeBufferPlanCollector(), new List<ShaderRuntimeRequirement>(), envelopes[(int)Number(record, "m_BlobIndex")].Dxbc, out _));
@@ -577,7 +592,7 @@ namespace ShaderConversion
                         var stageBuffers = runtimeBuffers.CreateScope();
                         var plan = Plan(source, stage.Kind, variant.Stereo, cubemap, pass, properties, edits, arrays, stageBuffers, requirements, envelope.Dxbc, out bool surfaceMetaValidated);
                         stageBuffers.RequireCompatibleBindings();
-                        var record = source.Clone();
+                        var record = native ? source.Clone() : CopyCompatibilityRecord(source, keywordField, edits.Count != 0, arrays.Count != 0);
                         var globals = native ? NativeCameraGlobals.Merge(record, pass.Name, pass.Index, edits, envelope.Version) : null;
                         if (native)
                             NativeCameraGlobals.CollectInputs(record, pass.Name, properties, nativeBuffers, nativeFields);
@@ -719,7 +734,7 @@ namespace ShaderConversion
                                     stage.Kind == 1 ? "Vertex" : "Fragment", OriginalMode(variant.Mode),
                                     checked((int)variant.HardwareTier), checked((int)Number(variant.Record, "m_GpuProgramType")), index, record,
                                     variant.Global.Select(pass.Name), variant.Local.Select(pass.Name), variant.Record.WriteToByteArray(false),
-                                    original[index], envelopes[index].Dxbc);
+                                    original[index].ToArray(), envelopes[index].Dxbc);
                             }))),
                         occurrences.Where(occurrence => passes.Any(pass => pass.RetainedObjectInstancing
                             && pass.SubShaderIndex == occurrence.SubShaderIndex && pass.PassIndex == occurrence.PassIndex)))
@@ -744,7 +759,7 @@ namespace ShaderConversion
                                 OriginalMode(variant.Mode),
                                 checked((int)variant.HardwareTier), checked((int)Number(variant.Record, "m_GpuProgramType")), originalIndex, recordIndex,
                                 variant.Global.Select(pass.Name), variant.Local.Select(pass.Name), variant.Record.WriteToByteArray(false),
-                                original[originalIndex], envelopes[originalIndex].Dxbc, compatibility);
+                                original[originalIndex].ToArray(), envelopes[originalIndex].Dxbc, compatibility);
                         }))))
                 });
             if (addTags)
@@ -755,7 +770,7 @@ namespace ShaderConversion
             ShaderProgramLayout deferred = null;
             if (replayLayout != null) layout.ValidateReplacementSize(output);
             else if (layout.TryDeferWrite(output, deferProgramTable)) deferred = layout;
-            else layout.Write(output);
+            else layout.WriteViews(output);
             if (modeCoexistence || retainObjectInstancing)
                 RequirePreserved(originalPropertyBytes.SequenceEqual(Field(form, "m_PropInfo").WriteToByteArray(false)),
                     "Preserved-selector conversion changed authored property metadata");
@@ -766,7 +781,7 @@ namespace ShaderConversion
                 structuralStageOccurrences: native ? null : new StructuralShaderStageOccurrences(version, occurrences));
             if (native) report.NativeUrpCamera = new NativeUrpCameraReport(routed, nativeBanks, nativeBuffers, nativeFields, nativeDepth);
             OriginalSourceInlineSamplers.VerifyStructural(tree, report);
-            return new ShaderRewrite { OriginalPrograms = original, OutputPrograms = output, Report = report, DeferredProgramTable = deferred };
+            return new ShaderRewrite { OriginalProgramViews = original, OutputProgramViews = new ProgramEntries(output), Report = report, DeferredProgramTable = deferred };
         }
 
         private static void RequireOrdinarySiblings(Stage stage, long cubeIndex)
@@ -2381,27 +2396,69 @@ namespace ShaderConversion
             => Require(pass.Name(Number(parameter, "m_NameIndex")) == "unity_StereoEyeIndex" && Number(parameter, "m_Index") == offset
                 && Number(parameter, "m_Type") == 1 && Number(parameter, "m_Dim") == 1 && Number(parameter, "m_ArraySize") == 0, "Unsupported eye-index field");
 
+        // Native merging has a different write set and uses a private deep
+        // copy. Compatibility records own only the fields edited below.
+        private static AssetTypeValueField CopyCompatibilityRecord(AssetTypeValueField source, string keywordField,
+            bool editBuffers, bool editTextures)
+            => CopyBranch(source, field =>
+            {
+                if (field.FieldName == keywordField || field.FieldName is "m_BlobIndex" or "m_ShaderRequirements"
+                    || editTextures && field.FieldName == "m_TextureParams") return field.Clone();
+                if (editBuffers && field.FieldName is "m_ConstantBuffers" or "m_ConstantBufferBindings")
+                    return CopyRows(field);
+                return field;
+            });
+
+        private static AssetTypeValueField CopyBuffer(AssetTypeValueField buffer)
+            => CopyBranch(buffer, static field => field.FieldName switch
+            {
+                "m_NameIndex" or "m_Size" => field.Clone(),
+                "m_VectorParams" or "m_MatrixParams" => CopyRows(field),
+                _ => field
+            });
+
         private static void ApplyBufferEdit(AssetTypeValueField record, Pass pass, BufferBindingEdit edit)
         {
             var sourceIndex = pass.Index(edit.SourceName); var targetIndex = pass.Index(edit.TargetName);
-            foreach (var buffer in Items(record, "m_ConstantBuffers").Where(b => Number(b, "m_NameIndex") == sourceIndex))
+            var buffers = Items(record, "m_ConstantBuffers");
+            for (int i = 0; i < buffers.Count; i++)
             {
+                if (Number(buffers[i], "m_NameIndex") != sourceIndex) continue;
+                var buffer = buffers[i] = CopyBuffer(buffers[i]);
                 SetNumber(Field(buffer, "m_NameIndex"), targetIndex); SetNumber(Field(buffer, "m_Size"), edit.TargetSize);
-                foreach (var kind in new[] { "m_VectorParams", "m_MatrixParams" })
-                {
-                    var array = Array(Field(buffer, kind)); var parameters = new List<AssetTypeValueField>();
-                    foreach (var parameter in array.Children)
-                    {
-                        if (edit.ParameterOffsets.TryGetValue(pass.Name(Number(parameter, "m_NameIndex")), out var offset))
-                        { if (!offset.HasValue) continue; SetNumber(Field(parameter, "m_Index"), offset.Value); }
-                        if (edit.ParameterArraySizes.TryGetValue(pass.Name(Number(parameter, "m_NameIndex")), out var arraySize))
-                            SetNumber(Field(parameter, "m_ArraySize"), arraySize);
-                        parameters.Add(parameter);
-                    }
-                    ReplaceArray(array, parameters);
-                }
+                EditParameters(Array(Field(buffer, "m_VectorParams")));
+                EditParameters(Array(Field(buffer, "m_MatrixParams")));
             }
-            foreach (var binding in Items(record, "m_ConstantBufferBindings").Where(b => Number(b, "m_NameIndex") == sourceIndex)) SetNumber(Field(binding, "m_NameIndex"), targetIndex);
+            var bindings = Items(record, "m_ConstantBufferBindings");
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                if (Number(bindings[i], "m_NameIndex") != sourceIndex) continue;
+                var binding = bindings[i] = bindings[i].Clone();
+                SetNumber(Field(binding, "m_NameIndex"), targetIndex);
+            }
+
+            void EditParameters(AssetTypeValueField array)
+            {
+                var parameters = array.Children;
+                int count = 0;
+                for (int i = 0; i < parameters.Count; i++)
+                {
+                    var parameter = parameters[i];
+                    var name = pass.Name(Number(parameter, "m_NameIndex"));
+                    bool move = edit.ParameterOffsets.TryGetValue(name, out var offset);
+                    if (move && !offset.HasValue) continue;
+                    bool resize = edit.ParameterArraySizes.TryGetValue(name, out var size);
+                    if (move || resize)
+                    {
+                        parameter = parameter.Clone();
+                        if (move) SetNumber(Field(parameter, "m_Index"), offset.Value);
+                        if (resize) SetNumber(Field(parameter, "m_ArraySize"), size);
+                    }
+                    parameters[count++] = parameter;
+                }
+                parameters.RemoveRange(count, parameters.Count - count);
+                ReplaceArray(array, parameters);
+            }
         }
 
         private static void AddTag(AssetTypeValueField tags, string name, string value)

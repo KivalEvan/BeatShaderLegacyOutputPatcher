@@ -161,14 +161,14 @@ namespace ShaderConversion.Core
                 }
                 if (at == temps)
                 {
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[1] = (uint)scratch + 2;
                     instruction = DxbcOriginalPipelineFormat.DecodeInstruction(words, stage);
                 }
                 if (at == bank)
                 {
                     var count = instruction.Operands[0].Indices[1];
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     Require(count.Immediate <= targetRow, "The expanded geometry fog bank overlaps its old extent");
                     words[count.WordOffset] = (uint)targetRow + 1;
                     instruction = DxbcOriginalPipelineFormat.DecodeInstruction(words, stage);

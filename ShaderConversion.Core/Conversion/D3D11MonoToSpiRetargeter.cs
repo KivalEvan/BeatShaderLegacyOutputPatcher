@@ -183,10 +183,10 @@ namespace ShaderConversion.Core
             {
                 if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == frameSlot)
                 {
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[0] |= 0x800;
                     words[instruction.Operands[0].Indices[1].WordOffset] = (uint)StereoTargetLayout.Urp17_3.BufferVectorCount;
-                    rewritten.Add(DecodeInstruction(words));
+                    rewritten.Add(DecodeOwnedInstruction(words));
                     continue;
                 }
                 var replacements = new Dictionary<int, uint[]>();
@@ -209,7 +209,7 @@ namespace ShaderConversion.Core
                         words.AddRange(replacements.TryGetValue(operand.Start, out var replacement) ? replacement : operand.Words);
                     words.AddRange(instruction.Suffix);
                     words[0] = words[0] & 0x00ffffffu | (uint)words.Count << 24;
-                    rewritten.Add(DecodeInstruction(words.ToArray()));
+                    rewritten.Add(DecodeOwnedInstruction(words.ToArray()));
                 }
                 if (!inserted && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, temporary))
                 {

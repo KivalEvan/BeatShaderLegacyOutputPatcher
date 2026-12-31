@@ -96,6 +96,11 @@ namespace ShaderConversion.Core
         internal static Instruction DecodeInstruction(uint[] words, int stage, int offset = 0)
         {
             RequireValid(words != null && words.Length > 0, "Empty instruction");
+            return DecodeInstruction(new WordView((uint[])words.Clone()), stage, offset);
+        }
+
+        private static Instruction DecodeInstruction(WordView words, int stage, int offset)
+        {
             RequireValid(stage >= 0 && stage <= DomainStage, "Unsupported graphics shader stage");
             var opcode = (int)(words[0] & 0x7ff);
             if (opcode == DclStream || opcode == EmitStream || opcode == CutStream || opcode == EmitThenCutStream)
@@ -106,12 +111,11 @@ namespace ShaderConversion.Core
             if (opcode == 63)
             {
                 Require(stage == GeometryStage, "Conditional return requires the bounded original geometry proof");
-                var conditional = (uint[])words.Clone(); conditional[0] = conditional[0] & ~0x7ffu | 31u;
-                var decoded = DxbcFormat.DecodeInstruction(conditional, offset);
+                var decoded = DecodeGeometryConditionalReturn(words, offset);
                 Require(decoded.Operands[0].Modifier == 0 && (decoded.Operands[0].Selection == 2
                     || decoded.Operands[0].Kind == Immediate32 && decoded.Operands[0].Literals.Length == 1),
                     "Original geometry RETC requires one unmodified scalar condition");
-                return new Instruction { Words = words, Offset = offset, Opcode = 63, Operands = decoded.Operands, Suffix = decoded.Suffix };
+                return decoded;
             }
             if (opcode == Cut || opcode == 19)
                 Require(stage == GeometryStage, "Geometry emit/cut instructions require a geometry shader");
@@ -180,6 +184,7 @@ namespace ShaderConversion.Core
         private static Shader DecodeStreamShader(uint[] words)
         {
             var instructions = new List<Instruction>();
+            var stream = new WordView(words);
             var sawStreamDeclaration = false;
             var sawStreamEmit = false;
             var sawExecutable = false;
@@ -188,7 +193,7 @@ namespace ShaderConversion.Core
                 var opcode = (int)(words[cursor] & 0x7ff);
                 var length = InstructionLength(words[cursor], words.Length - cursor > 1 ? words[cursor + 1] : 0,
                     words.Length - cursor);
-                var instructionWords = Slice(words, cursor, length);
+                var instructionWords = stream.Slice(cursor, length);
                 Instruction instruction;
                 if (opcode == DclStream)
                 {
@@ -229,7 +234,7 @@ namespace ShaderConversion.Core
         {
             RequireValid(stage is GeometryStage or HullStage or DomainStage && version >> 16 == stage, "Linked program model mismatch");
             var words = new List<uint> { version, 0 };
-            foreach (var instruction in instructions) words.AddRange(instruction.Words);
+            foreach (var instruction in instructions) instruction.Words.AppendTo(words);
             words[1] = checked((uint)words.Count);
             var data = new byte[checked(words.Count * 4)];
             for (int i = 0; i < words.Count; ++i) WriteUInt32(data, i * 4, words[i]);
@@ -237,7 +242,7 @@ namespace ShaderConversion.Core
             return data;
         }
 
-        private static Instruction DecodeStreamInstruction(uint[] words, int offset, int opcode)
+        private static Instruction DecodeStreamInstruction(WordView words, int offset, int opcode)
         {
             RequireValid(words.Length == 3 && words[0] == (3u << 24 | (uint)opcode),
                 "Unsupported geometry stream instruction controls or length");
@@ -247,12 +252,12 @@ namespace ShaderConversion.Core
             Require(stream == 0, "Only geometry output stream zero is supported");
             var operand = new Operand
             {
-                Words = Slice(words, 1, 2), Start = 1, End = 3, Kind = StreamOperand,
+                Words = words.Slice(1, 2), Start = 1, End = 3, Kind = StreamOperand,
                 Components = 0, Selection = 0,
                 Indices = new[] { new OperandIndex { Immediate = stream, WordOffset = 2 } },
-                Literals = new uint[0], Modifier = 0
+                Literals = default, Modifier = 0
             };
-            return new Instruction { Words = words, Offset = offset, Opcode = opcode, Operands = new[] { operand }, Suffix = new uint[0] };
+            return new Instruction { Words = words, Offset = offset, Opcode = opcode, Operands = new[] { operand }, Suffix = default };
         }
 
         private static Tuple<SignatureElement[], uint[]> DecodeStreamOutputSignature(byte[] data)

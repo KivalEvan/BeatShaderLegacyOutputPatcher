@@ -101,9 +101,9 @@ namespace ShaderConversion.Core
                 var instruction = code[at];
                 if (instruction == declarations[0])
                 {
-                    var words = (uint[])instruction.Words.Clone();
+                    var words = instruction.Words.ToArray();
                     words[0] &= ~0x800u; words[instruction.Operands[0].Indices[1].WordOffset] = checked((uint)(nativeColorRow + 1));
-                    output.Add(DecodeInstruction(words));
+                    output.Add(DecodeOwnedInstruction(words));
                 }
                 else if (instruction == tempDeclarations[0]) output.Add(NewInstruction(DclTemps, Array.Empty<uint[]>(), new[] { (uint)fresh + 1 }));
                 else output.Add(instruction);

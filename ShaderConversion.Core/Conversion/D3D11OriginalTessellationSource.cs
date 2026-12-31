@@ -488,7 +488,7 @@ namespace ShaderConversion.Core
             foreach (var instruction in body)
             {
                 var operands = instruction.Operands;
-                var rewritten = operands.Length == 0 ? Array.Empty<uint[]>() : new uint[operands.Length][];
+                var rewritten = operands.Length == 0 ? Array.Empty<WordView>() : new WordView[operands.Length];
                 for (int i = 0; i < operands.Length; i++)
                 {
                     var operand = operands[i];
@@ -501,8 +501,14 @@ namespace ShaderConversion.Core
                     else rewritten[i] = operand.Words;
                 }
                 var changed = NewInstruction(instruction.Opcode, rewritten, instruction.Suffix);
-                changed.Words[0] |= instruction.Words[0] & 0x00fff800u;
-                normalized.Add(DxbcFormat.DecodeInstruction(changed.Words));
+                var controls = instruction.Words[0] & 0x00fff800u;
+                if (controls != 0)
+                {
+                    var words = changed.Words.ToArray();
+                    words[0] |= controls;
+                    changed = DecodeOwnedInstruction(words);
+                }
+                normalized.Add(changed);
             }
             var inputSignature = normalizedInputs.Select(k => Synthetic(k.Key, k.Value, false)).ToArray();
             var outputSignature = outMasks.Select(k => Synthetic(k.Key, k.Value, true,

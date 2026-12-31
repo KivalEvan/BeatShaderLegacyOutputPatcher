@@ -99,7 +99,7 @@ namespace ShaderConversion
     /// <summary>Unchanged original DWORD instruction occurrence in a uniform clipped-exit witness.</summary>
     public sealed class OriginalSpiUniformClipInstruction
     {
-        internal OriginalSpiUniformClipInstruction(int offset, uint[] words) { Offset = offset; Words = System.Array.AsReadOnly((uint[])words.Clone()); }
+        internal OriginalSpiUniformClipInstruction(int offset, DxbcFormat.WordView words) { Offset = offset; Words = System.Array.AsReadOnly(words.ToArray()); }
         /// <summary>Original shader token-stream DWORD offset.</summary>
         public int Offset { get; }
         /// <summary>All original instruction words, including the exact control/literal bits.</summary>

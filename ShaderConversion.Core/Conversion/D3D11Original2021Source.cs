@@ -390,7 +390,7 @@ namespace ShaderConversion.Core
                 foreach (var instruction in source.Shader.Instructions)
                 {
                     if (instruction.Opcode == DclTemps)
-                    { var words = (uint[])instruction.Words.Clone(); words[1]++; instructions.Add(DecodeInstruction(words)); declarationOffset = instruction.Offset; continue; }
+                    { var words = instruction.Words.ToArray(); words[1]++; instructions.Add(DecodeOwnedInstruction(words)); declarationOffset = instruction.Offset; continue; }
                     if (!introduced && !IsDeclaration(instruction.Opcode))
                     { instructions.Add(NewInstruction(DclOutputSiv, new[] { Register(Output, (uint)output, true) }, new[] { RenderTargetArrayIndex })); introduced = true; }
                     if (instruction.Opcode == Ret)

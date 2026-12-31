@@ -12,7 +12,7 @@ namespace ShaderConversion.Core
         private const uint FloatReturnTypes = 3u | (0x5555u << 6);
         private const uint OffsetMask = 0x001ffe00u;
 
-        internal static int OperandStart(uint[] words, int opcode)
+        internal static int OperandStart(WordView words, int opcode)
         {
             if ((words[0] & Extended) == 0) return 1;
             Require((opcode == 45 || opcode == 69 || opcode == 71 || opcode == 72 || opcode == SampleD || opcode == SampleB || opcode == ResInfo) && words.Length >= 3,
@@ -64,16 +64,18 @@ namespace ShaderConversion.Core
         internal static void RetargetDimension(uint[] words, int dimension)
         {
             if ((words[0] & Extended) == 0) return;
-            int prefixLength = OperandStart(words, (int)(words[0] & 0x7ff));
+            int prefixLength = OperandStart(new WordView(words), (int)(words[0] & 0x7ff));
             Require((words[0] & 0x7ff) != ResInfo && dimension == 8,
                 "Only the verified Texture2DArray sample extension edit is supported");
             words[prefixLength - 2] = words[prefixLength - 2] & ~DimensionMask | (uint)dimension << 6;
         }
 
-        internal static List<uint> CopyPrefix(uint[] words, Instruction instruction)
+        internal static List<uint> CopyPrefix(WordView words, Instruction instruction)
         {
             var count = OperandStart(words, instruction.Opcode);
-            return new List<uint>(Slice(words, 0, count));
+            var result = new List<uint>(count);
+            words.Slice(0, count).AppendTo(result);
+            return result;
         }
     }
 }

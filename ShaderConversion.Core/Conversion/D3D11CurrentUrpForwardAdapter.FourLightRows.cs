@@ -35,11 +35,11 @@ namespace ShaderConversion.Core
                     }
                     Require(row < target || row >= target + count, "Four-light rows already have a consumer");
                     if (row < first || row >= first + count) continue;
-                    words ??= (uint[])instruction.Words.Clone();
+                    words ??= instruction.Words.ToArray();
                     words[index.WordOffset] = (uint)(target + row - first);
                     reads |= 1 << (row - first);
                 }
-                output.Add(words == null ? instruction : DecodeInstruction(words));
+                output.Add(words == null ? instruction : DecodeOwnedInstruction(words));
             }
 
             Require(declarations == 1 && reads == (1 << count) - 1, "Shader does not read all eight legacy light rows");

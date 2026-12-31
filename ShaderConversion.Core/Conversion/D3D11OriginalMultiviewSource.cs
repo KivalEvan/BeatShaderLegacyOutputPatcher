@@ -96,7 +96,7 @@ namespace ShaderConversion.Core
                 foreach (var instruction in shader.Instructions)
                 {
                     if (instruction.Opcode == DclTemps)
-                    { var words = (uint[])instruction.Words.Clone(); words[1]++; result.Add(DecodeInstruction(words)); changed.Add(instruction.Offset); continue; }
+                    { var words = instruction.Words.ToArray(); words[1]++; result.Add(DecodeOwnedInstruction(words)); changed.Add(instruction.Offset); continue; }
                     if (!inserted && !IsDeclaration(instruction.Opcode))
                     {
                         if (genuine.Length == 0) result.Add(NewInstruction(DclInputSgv, new[] { Register(Input, physical, true) }, new[] { InstanceId }));
@@ -120,7 +120,7 @@ namespace ShaderConversion.Core
                     {
                         var words = new List<uint> { instruction.Words[0] & 0x80ffffffu };
                         foreach (var operand in operands) words.AddRange(operand); words.AddRange(instruction.Suffix);
-                        words[0] |= (uint)words.Count << 24; result.Add(DecodeInstruction(words.ToArray())); changed.Add(instruction.Offset);
+                        words[0] |= (uint)words.Count << 24; result.Add(DecodeOwnedInstruction(words.ToArray())); changed.Add(instruction.Offset);
                     }
                 }
                 var capability = new byte[8]; WriteUInt32(capability, 0, 0x2000);

@@ -327,9 +327,9 @@ namespace ShaderConversion
                 {
                     if (instruction.Opcode == Tokens.DclCb)
                     {
-                        var words = instruction.Words;
-                        if (layout.KeepDeclaration(instruction.Operands[0], ref words))
-                            output.Add(words == instruction.Words ? instruction : Tokens.DecodeInstruction(words));
+                        uint[] words = null;
+                        if (layout.KeepDeclaration(instruction, ref words))
+                            output.Add(words == null ? instruction : Tokens.DecodeOwnedInstruction(words));
                         continue;
                     }
                     if (DxbcOriginalPipelineFormat.IsDeclaration(instruction.Opcode)) { output.Add(instruction); continue; }

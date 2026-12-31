@@ -39,7 +39,7 @@ namespace ShaderConversion.Core
                 if (at == initialize) Add(NewInstruction(Mov, new[] { Register(Temp, counter, true), new uint[] { 0x4001u, 0u } }));
                 if (instruction.Opcode == DclTemps)
                 {
-                    var words = (uint[])instruction.Words.Clone(); words[1] += 2;
+                    var words = instruction.Words.ToArray(); words[1] += 2;
                     code.Add(DxbcOriginalPipelineFormat.DecodeInstruction(words, 2)); changed.Add(instruction.Offset);
                 }
                 else code.Add(instruction);

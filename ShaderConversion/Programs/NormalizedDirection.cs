@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using AssetsTools.NET;
 using ShaderConversion.Core;
@@ -14,7 +13,7 @@ namespace ShaderConversion
     {
         private const int If = 31, EndIf = 21, Loop = 48, EndLoop = 22, ReturnConditional = 63, Discard = 13;
 
-        internal static string Find(AssetTypeValueField shader, List<byte[]> programs)
+        internal static string Find(AssetTypeValueField shader, ProgramEntries programs)
         {
             if (programs == null) return null;
             try
@@ -58,7 +57,7 @@ namespace ShaderConversion
                     if (!Binding(pixel, key, out var slot, out var row) || slot < 0) return null;
                     long index = Number(pixel, "m_BlobIndex");
                     if (index < 0 || index >= programs.Count) return null;
-                    var program = UnityProgram.Parse(programs[(int)index]);
+                    var program = UnityProgram.ParseView(programs[(int)index]);
                     if (program.ProgramType != Number(pixel, "m_GpuProgramType")
                         || !OnlyNormalizes(program.Dxbc, slot, row)) return null;
                 }

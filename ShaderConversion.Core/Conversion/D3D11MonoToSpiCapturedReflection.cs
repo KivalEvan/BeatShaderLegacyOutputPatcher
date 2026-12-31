@@ -166,7 +166,7 @@ namespace ShaderConversion.Core
                     else words.AddRange(operand.Words);
                 }
                 words.AddRange(instruction.Suffix);if(edited)words[0]=words[0]&0x00ffffffu|(uint)words.Count<<24;
-                output.Add(edited?DecodeInstruction(words.ToArray()):instruction);
+                output.Add(edited?DecodeOwnedInstruction(words.ToArray()):instruction);
             }
             RequireValid(replaced==1,"Captured reflection camera read coverage changed");
             var bytes=SerializeContainer(sections.Select(s=>s==code?new Section(s.Tag,EncodeShader(shader.Version,output)):s).ToArray());

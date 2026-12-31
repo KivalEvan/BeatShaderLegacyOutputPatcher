@@ -191,7 +191,7 @@ namespace ShaderConversion.Core
                 }
                 if (instruction.Opcode == DclTemps)
                 {
-                    var words = (uint[])instruction.Words.Clone(); words[1] += (uint)(banks.Length + relativeTemporaries); output.Add(DecodeInstruction(words)); continue;
+                    var words = instruction.Words.ToArray(); words[1] += (uint)(banks.Length + relativeTemporaries); output.Add(DecodeOwnedInstruction(words)); continue;
                 }
                 var prefix = DxbcSampleExtensions.CopyPrefix(instruction.Words, instruction); bool edited = false;
                 var composed = new List<Instruction>();
@@ -218,7 +218,7 @@ namespace ShaderConversion.Core
                 }
                 prefix.AddRange(instruction.Suffix);
                 if (edited) prefix[0] = prefix[0] & 0x80ffffffu | (uint)prefix.Count << 24;
-                var rewritten = edited ? DecodeInstruction(prefix.ToArray()) : instruction;
+                var rewritten = edited ? DecodeOwnedInstruction(prefix.ToArray()) : instruction;
                 if (composed.Count != 0) { output.AddRange(composed); relativePrefixes.Add(rewritten, composed); }
                 output.Add(rewritten);
                 if (!addressesInserted && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, eye))

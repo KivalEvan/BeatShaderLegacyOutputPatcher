@@ -153,15 +153,15 @@ namespace ShaderConversion.Core
                 {
                     if (instruction.Opcode == DclTemps)
                     {
-                        var words = (uint[])instruction.Words.Clone(); words[1] += (uint)privateCount;
-                        output.Add(DecodeInstruction(words)); changed.Add(instruction.Offset); continue;
+                        var words = instruction.Words.ToArray(); words[1] += (uint)privateCount;
+                        output.Add(DecodeOwnedInstruction(words)); changed.Add(instruction.Offset); continue;
                     }
                     if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == stereoPlan.StereoBuffer)
                     {
-                        var words = (uint[])instruction.Words.Clone(); words[0] |= 0x800u;
+                        var words = instruction.Words.ToArray(); words[0] |= 0x800u;
                         words[instruction.Operands[0].Indices[1].WordOffset] = System.Math.Max((uint)reads.Max(read => read.Mapping.StereoRow + 2 * read.Mapping.Rows),
                             instruction.Operands[0].Indices[1].Immediate);
-                        output.Add(DecodeInstruction(words)); if (!words.SequenceEqual(instruction.Words)) changed.Add(instruction.Offset); continue;
+                        output.Add(DecodeOwnedInstruction(words)); if (!words.SequenceEqual(instruction.Words)) changed.Add(instruction.Offset); continue;
                     }
                     if (!IsDeclaration(instruction.Opcode) && !initialized)
                     {
@@ -183,14 +183,14 @@ namespace ShaderConversion.Core
                         if (mapping != null)
                         {
                             Require(((operand.Words[0] >> 25) & 7) == 0, "Camera correction is not a direct original first-eye address");
-                            var address = (uint[])operand.Words.Clone(); address[0] |= 3u << 25;
+                            var address = operand.Words.ToArray(); address[0] |= 3u << 25;
                             rewritten.AddRange(address); rewritten.AddRange(new uint[] { 0x0010000a, mapping.EyeStrideRows == 4 ? matrixEye : eye }); edited = true; corrected++;
                         }
                         else rewritten.AddRange(operand.Words);
                     }
                     rewritten.AddRange(instruction.Suffix);
                     if (edited)
-                    { rewritten[0] = rewritten[0] & 0x00ffffffu | (uint)rewritten.Count << 24; output.Add(DecodeInstruction(rewritten.ToArray())); changed.Add(instruction.Offset); }
+                    { rewritten[0] = rewritten[0] & 0x00ffffffu | (uint)rewritten.Count << 24; output.Add(DecodeOwnedInstruction(rewritten.ToArray())); changed.Add(instruction.Offset); }
                     else output.Add(instruction);
                 }
                 byte[] inputSignature = inputSection.Data;

@@ -126,7 +126,7 @@ namespace ShaderConversion.Core
             var layerWrites = 0; var stereoReads = 0;
             foreach (var instruction in shader.Instructions)
             {
-                var words = (uint[])instruction.Words.Clone();
+                var words = instruction.Words.ToArray();
                 if (instruction.Opcode == DclCb && instruction.Operands[0].Indices[0].Immediate == stereo.Register)
                     words[instruction.Operands[0].Indices[1].WordOffset] = 66;
                 else if (!IsDeclaration(instruction.Opcode) && instruction.Opcode != Ret)
@@ -201,7 +201,7 @@ namespace ShaderConversion.Core
                         for (var lane = 0; lane < 4; lane++) if ((destination.Components & 1 << lane) != 0) lanes[lane] = destinations == 1 ? values[lane] : null;
                     }
                 }
-                if (!words.SequenceEqual(instruction.Words)) { changed.Add(instruction.Offset); rewritten.Add(DecodeInstruction(words)); }
+                if (!words.SequenceEqual(instruction.Words)) { changed.Add(instruction.Offset); rewritten.Add(DecodeOwnedInstruction(words)); }
                 else rewritten.Add(instruction);
             }
             Require(layerWrites == 1 && stereoReads > 0, "Original SPI requires one proved layer write and stereo buffer reads");

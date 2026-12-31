@@ -398,8 +398,8 @@ namespace ShaderConversion
             ShaderRewrite replay;
             using (DxbcParsingScope.BeginBorrowedShaderReads())
                 replay = StructuralShaderRule.Replay(source, version, own != null, retained != null, layout);
-            RequirePreserved(replay.OutputPrograms.Count == programs.Length
-                && replay.OutputPrograms.Select((bytes, index) => bytes.SequenceEqual(programs[index])).All(same => same),
+            RequirePreserved(replay.OutputProgramViews.Count == programs.Length
+                && replay.OutputProgramViews.Select((bytes, index) => bytes.Span.SequenceEqual(programs[index])).All(same => same),
                 "Structural current source differs from the complete deterministic structural instruction/envelope replay");
             if (retained != null) VerifyRetainedInstancingReplay(report, replay.Report, retained);
             var nameRemaps = VerifyStructuralReplayNameMaps(converted, source, sourceNameBoundaries);

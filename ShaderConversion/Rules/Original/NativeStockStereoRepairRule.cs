@@ -69,8 +69,8 @@ namespace ShaderConversion
             var properties = ShaderMaterialProperties.ReadOriginal(Items(Field(form, "m_PropInfo"), "m_Props"), version);
             var layout = ShaderProgramLayout.Read(tree, schema.EntrySize, version);
             Require(!layout.IsMixed, "Native stereo repair currently requires a dedicated D3D11 table");
-            var original = layout.TargetPrograms;
-            var output = new List<byte[]>(original);
+            var original = layout.TargetProgramViews;
+            var output = new List<ReadOnlyMemory<byte>>(original);
             var converted = new List<StageConversionReport>();
 
             for (int passIndex = 0; passIndex < passes.Count; passIndex++)
@@ -107,7 +107,7 @@ namespace ShaderConversion
                             && (!lightmapSelector || role == Role.Color) && keys.Add((stereo, lightmapSelector)),
                             "Native stereo repair cannot select original instanced or unpaired feature variants");
                         int index = checked((int)Number(record, "m_BlobIndex"));
-                        var source = UnityProgram.Parse(original[index]);
+                        var source = UnityProgram.ParseView(original[index]);
                         RequireValid(schema.SupportsEnvelope(source.Version) && source.ProgramType == Number(record, "m_GpuProgramType")
                             && source.Keywords.SequenceEqual(selectors) && source.LocalKeywords.Length == 0,
                             "Native stereo source metadata/envelope differs");
@@ -187,14 +187,14 @@ namespace ShaderConversion
             }
 
             bool defer = layout.TryDeferWrite(output, deferProgramTable);
-            if (!defer) layout.Write(output);
+            if (!defer) layout.WriteViews(output);
             var report = new ShaderConversionReport(Text(form, "m_Name"), original.Count, output.Count,
                 System.Array.Empty<ConversionReport>(), converted.AsReadOnly())
             {
                 NativeStockStereoRepair = new NativeStockStereoRepairReport(System.Array.IndexOf(roles, Role.Color),
                     System.Array.IndexOf(roles, Role.Depth), System.Array.IndexOf(roles, Role.Shadow), Text(form, "m_FallbackName"))
             };
-            return new ShaderRewrite { OriginalPrograms = original, OutputPrograms = output, Report = report,
+            return new ShaderRewrite { OriginalProgramViews = original, OutputProgramViews = new ProgramEntries(output), Report = report,
                 DeferredProgramTable = defer ? layout : null };
         }
 

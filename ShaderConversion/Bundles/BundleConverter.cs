@@ -303,11 +303,11 @@ namespace ShaderConversion
                             }
                             else
                             {
-                                int inputBytes = rewrite.DeferredProgramTable.ValidateReplacementSize(rewrite.OutputPrograms);
+                                int inputBytes = rewrite.DeferredProgramTable.ValidateReplacementSize(rewrite.OutputProgramViews);
                                 while (pendingEncodes == MaximumConcurrentShaderTableEncodes
                                     || inputBytes > UnityProgramTable.MaximumDecompressedLength - pendingInputBytes)
                                     FinishOldest();
-                                var raw = rewrite.DeferredProgramTable.BuildUncompressed(rewrite.OutputPrograms);
+                                var raw = rewrite.DeferredProgramTable.BuildUncompressed(rewrite.OutputProgramViews);
                                 ConversionMeasurements.Add("compression.shader-table.deferred-tables");
                                 ConversionMeasurements.Add("compression.shader-table.deferred-input-bytes", raw.LongLength);
                                 pending.Enqueue((info, prepared, Task.Run(() => CompressShaderTable(raw), token), inputBytes));
@@ -408,7 +408,7 @@ namespace ShaderConversion
                                 return;
                             }
                         }
-                        rewrite.Report.NormalizedDirectionProperty = NormalizedDirection.Find(prepared.Tree, rewrite.OutputPrograms);
+                        rewrite.Report.NormalizedDirectionProperty = NormalizedDirection.Find(prepared.Tree, rewrite.OutputProgramViews);
                         reports.Add(rewrite.Report);
                         fileRewrites.Add(info.PathId, rewrite);
                         payload ??= prepared.Tree.WriteToByteArray(assets.file.Header.Endianness);
@@ -821,9 +821,15 @@ namespace ShaderConversion
                         || requirement.Unity2021MonoSource != null);
                     var tree = ReadShaderField(manager, assets, assets.file.GetAssetInfo(pair.Key), shaderTemplates,
                         verifyProgramsOnly: !standalonePlayer);
-                    var programs = LegacyUnlitRule.Programs(tree, LegacyUnlitRule.EntrySize(tree), converted: true, version: after.UnityVersion);
-                    Check(programs.Count == pair.Value.OutputPrograms.Count && programs.Zip(pair.Value.OutputPrograms, (a, b) => a.SequenceEqual(b)).All(equal => equal), "Patched shader programs changed during serialization.");
-                    Check(programs.Take(pair.Value.OriginalPrograms.Count).Zip(pair.Value.OriginalPrograms, (a, b) => a.SequenceEqual(b)).All(equal => equal), "Original shader programs changed.");
+                    var programs = ShaderProgramLayout.Read(tree, LegacyUnlitRule.EntrySize(tree), after.UnityVersion, converted: true).TargetProgramViews;
+                    var outputPrograms = pair.Value.OutputProgramViews;
+                    Check(programs.Count == outputPrograms.Count, "Patched shader programs changed during serialization.");
+                    for (int i = 0; i < outputPrograms.Count; i++)
+                        Check(programs[i].Span.SequenceEqual(outputPrograms[i].Span), "Patched shader programs changed during serialization.");
+                    var originalPrograms = pair.Value.OriginalProgramViews;
+                    Check(programs.Count >= originalPrograms.Count, "Original shader programs changed.");
+                    for (int i = 0; i < originalPrograms.Count; i++)
+                        Check(programs[i].Span.SequenceEqual(originalPrograms[i].Span), "Original shader programs changed.");
                     bool mixedBackends = ShaderFields.Items(tree, "platforms").Count > 1;
                     if (standalonePlayer || mixedBackends)
                     {

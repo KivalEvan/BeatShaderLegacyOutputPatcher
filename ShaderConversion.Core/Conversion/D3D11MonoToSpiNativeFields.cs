@@ -148,19 +148,25 @@ namespace ShaderConversion.Core
             var code = DxbcProgramModel.ShaderSection(sections);
             var shader = DecodeShader(code.Data);
             DxbcProgramModel.RequireStage(shader.Version, 0);
+            var relocated = new List<Instruction>(shader.Instructions.Length);
             foreach (var instruction in shader.Instructions)
-            foreach (var operand in instruction.Operands)
             {
-                foreach (var index in operand.Indices)
-                    Require(index.Relative == null || !index.Relative.Walk().Any(x => x.Kind == Input),
-                        "Indirect capture input cannot be relocated");
-                if (operand.Kind != Input) continue;
-                Require(operand.Indices.Length == 1 && operand.Indices[0].Relative == null, "Unexpected capture input index");
-                var register = operand.Indices[0];
-                if (register.Immediate == face.Register) instruction.Words[register.WordOffset] = eye.Register;
-                else if (register.Immediate == eye.Register) instruction.Words[register.WordOffset] = face.Register;
+                uint[] words = null;
+                foreach (var operand in instruction.Operands)
+                {
+                    foreach (var index in operand.Indices)
+                        Require(index.Relative == null || !index.Relative.Walk().Any(x => x.Kind == Input),
+                            "Indirect capture input cannot be relocated");
+                    if (operand.Kind != Input) continue;
+                    Require(operand.Indices.Length == 1 && operand.Indices[0].Relative == null, "Unexpected capture input index");
+                    var register = operand.Indices[0];
+                    if (register.Immediate != face.Register && register.Immediate != eye.Register) continue;
+                    words ??= instruction.Words.ToArray();
+                    words[register.WordOffset] = register.Immediate == face.Register ? eye.Register : face.Register;
+                }
+                relocated.Add(words == null ? instruction : DecodeOwnedInstruction(words));
             }
-            code.Data = EncodeShader(shader.Version, new List<Instruction>(shader.Instructions));
+            code.Data = EncodeShader(shader.Version, relocated);
             return SerializeContainer(sections);
         }
 
@@ -270,7 +276,7 @@ namespace ShaderConversion.Core
                     words.AddRange(instruction.Suffix);
                     RequireLimit(words.Count <= 127, "Native field rewrite exceeds the instruction length field");
                     words[0] = words[0] & 0x80ffffffu | (uint)words.Count << 24;
-                    output.Add(DecodeInstruction(words.ToArray()));
+                    output.Add(DecodeOwnedInstruction(words.ToArray()));
                 }
                 else output.Add(instruction);
                 if (!strideInserted && instruction.Opcode == And && IsRegister(instruction.Operands[0], Temp, temporary))
