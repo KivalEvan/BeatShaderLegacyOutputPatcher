@@ -10,7 +10,12 @@
     <TargetFramework>net11.0</TargetFramework>
     <PublishAot>true</PublishAot>
     <OptimizationPreference>Speed</OptimizationPreference>
+    <!-- Link both collectors. The runtime selects one before Main starts. -->
+    <IlcLinkServerGC>true</IlcLinkServerGC>
   </PropertyGroup>
+  <ItemGroup Condition="'$(NativeAot)' == 'true'">
+    <IlcArg Include="--runtimeopt:GCHeapCount=4" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../ShaderConversion/ShaderConversion.csproj" />
   </ItemGroup>

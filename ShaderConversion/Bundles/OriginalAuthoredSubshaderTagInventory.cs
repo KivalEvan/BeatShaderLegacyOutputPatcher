@@ -13,6 +13,7 @@ namespace ShaderConversion
         internal static ISet<string> Read(AssetsManager manager, BundleFileInstance bundle, CancellationToken token)
         {
             var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var shaderKeys = new List<string>();
             for (int index = 0; index < bundle.file.BlockAndDirInfo.DirectoryInfos.Count; index++)
             {
                 token.ThrowIfCancellationRequested();
@@ -23,6 +24,12 @@ namespace ShaderConversion
                     token.ThrowIfCancellationRequested();
                     Require(file.file.Metadata.TypeTreeEnabled,
                         "Authored primary identity requires inspectable Shader and Material tag metadata across the archive");
+                    shaderKeys.Clear();
+                    if (SerializedShaderTagReader.TryRead(manager, file, info, shaderKeys))
+                    {
+                        keys.UnionWith(shaderKeys);
+                        continue;
+                    }
                     var tree = manager.GetBaseField(file, info);
                     foreach (var sub in Items(Field(tree, "m_ParsedForm"), "m_SubShaders"))
                     {

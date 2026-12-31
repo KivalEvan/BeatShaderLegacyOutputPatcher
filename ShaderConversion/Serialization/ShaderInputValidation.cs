@@ -139,7 +139,8 @@ namespace ShaderConversion
                     }
                     string Name(long index)
                     {
-                        RequireValid(names.TryGetValue(index, out var name), "Missing shader name index " + index);
+                        if (!names.TryGetValue(index, out var name))
+                            throw new ShaderValidationException("Missing shader name index " + index);
                         return name;
                     }
                     foreach (var stage in entrySize == 8

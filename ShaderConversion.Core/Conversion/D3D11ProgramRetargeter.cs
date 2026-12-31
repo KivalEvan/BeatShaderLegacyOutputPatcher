@@ -522,7 +522,7 @@ namespace ShaderConversion.Core
                         Require((operand.Kind == Temp || operand.Kind == Output || operand.Kind == OutputDepth || operand.Kind == IndexableTemp || operand.Kind == Null && (opcode == 77 || opcode == Imul || opcode == Udiv))
                             && (operand.Kind == Null || operand.Selection == 0 && operand.Modifier == 0), "Invalid instruction destination");
                     else Require(operand.Kind != Output && operand.Kind != OutputDepth && operand.Kind != Null && (operand.Kind != Temp && operand.Kind != Input && operand.Kind != Cb && operand.Kind != ImmediateCb && operand.Kind != IndexableTemp || operand.Selection == 1 || operand.Selection == 2), "Invalid instruction source");
-                    foreach (var nested in operand.Walk())
+                    foreach (var nested in operand.Traverse())
                     {
                         if (nested.Kind == Temp) RequireValid(IsRegister(nested, Temp) && nested.Indices[0].Immediate < temporaryCount, "Undeclared temporary");
                         else if (nested.Kind == IndexableTemp)
@@ -810,7 +810,7 @@ namespace ShaderConversion.Core
                 {
                     if (IsDeclaration(instruction.Opcode)) continue;
                     foreach (var operand in instruction.Operands)
-                    foreach (var nested in operand.Walk())
+                    foreach (var nested in operand.Traverse())
                         yield return nested;
                 }
             }

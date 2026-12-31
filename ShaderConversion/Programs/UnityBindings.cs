@@ -213,9 +213,11 @@ namespace ShaderConversion
                 RequireLimit(count <= 1024, "Invalid or duplicate Unity parameter group");
                 var edit = bufferEdits?.SingleOrDefault(e => e.SourceName == group);
                 AssetTypeValueField metadata = null;
-                RequireValid(group == "" || metadataBuffers.TryGetValue(group, out metadata), "Envelope has an undeclared parameter group " + group);
+                if (group != "" && !metadataBuffers.TryGetValue(group, out metadata))
+                    throw new ShaderValidationException("Envelope has an undeclared parameter group " + group);
                 if (group == "") Require(size == 0 && count == 0, "Unsupported loose Unity parameters");
-                else RequireValid(Number(metadata, "m_Size") == size, "Envelope constant-buffer size mismatch: " + group);
+                else if (Number(metadata, "m_Size") != size)
+                    throw new ShaderValidationException("Envelope constant-buffer size mismatch: " + group);
                 var parameters = group == "" ? EmptyFields : Named(Items(metadata, "m_VectorParams"), Items(metadata, "m_MatrixParams"));
                 seenParameters.Clear();
                 var removed = 0;
@@ -223,8 +225,10 @@ namespace ShaderConversion
                 {
                     var parameterStart = cursor; var parameterName = String(); var fieldsOffset = cursor;
                     var fields = ReadLayout();
-                    RequireValid(parameters.TryGetValue(parameterName, out var parameter) && seenParameters.Add(parameterName), "Envelope parameter mismatch: " + parameterName);
-                    RequireValid(fields.Equals(MetadataLayout(parameter)), "Envelope parameter layout mismatch: " + parameterName);
+                    if (!parameters.TryGetValue(parameterName, out var parameter) || !seenParameters.Add(parameterName))
+                        throw new ShaderValidationException("Envelope parameter mismatch: " + parameterName);
+                    if (!fields.Equals(MetadataLayout(parameter)))
+                        throw new ShaderValidationException("Envelope parameter layout mismatch: " + parameterName);
                     if (edit != null && edit.ParameterOffsets.TryGetValue(parameterName, out var targetOffset))
                     {
                         if (targetOffset.HasValue) { if (targetOffset.Value != fields.Offset) Word(fieldsOffset + 20, targetOffset.Value); }
@@ -351,8 +355,10 @@ namespace ShaderConversion
                 var start = cursor; var binding = String(); var end = cursor; var kind = Integer(); var slot = Integer();
                 if (kind == 1)
                 {
-                    Require(Integer() == 0, "Unsupported Unity constant-buffer binding layout: " + binding);
-                    RequireValid(buffers.TryGetValue(binding, out var buffer) && Number(buffer, "m_Index") == slot && seenBuffers.Add(binding), "Envelope constant-buffer slot mismatch: " + binding);
+                    if (Integer() != 0)
+                        throw new UnsupportedShaderException("Unsupported Unity constant-buffer binding layout: " + binding);
+                    if (!buffers.TryGetValue(binding, out var buffer) || Number(buffer, "m_Index") != slot || !seenBuffers.Add(binding))
+                        throw new ShaderValidationException("Envelope constant-buffer slot mismatch: " + binding);
                     var edit = bufferEdits?.SingleOrDefault(e => e.SourceName == binding);
                     if (edit?.ReplacementGroup?.Length == 0)
                     {
@@ -364,7 +370,8 @@ namespace ShaderConversion
                 else if (kind == 0)
                 {
                     var fieldsOffset = cursor; var a = Integer(); var b = program.Version == 201609010 ? 0 : Integer();
-                    RequireValid(textures.TryGetValue(binding, out var texture) && Number(texture, "m_Index") == slot && seenTextures.Add(binding), "Envelope texture slot mismatch: " + binding);
+                    if (!textures.TryGetValue(binding, out var texture) || Number(texture, "m_Index") != slot || !seenTextures.Add(binding))
+                        throw new ShaderValidationException("Envelope texture slot mismatch: " + binding);
                     // Only edit an authenticated texture entry, never a matching byte sequence in another field.
                     if (textureAlias is { } alias && binding == alias.Source)
                     {
@@ -376,12 +383,14 @@ namespace ShaderConversion
                     var dimension = (int)Number(texture, "m_Dim"); var sampler = (int)Number(texture, "m_SamplerIndex"); var multisampled = ShaderSerializationSchema.MultisampledTexture(texture) ? 1 : 0;
                     if (program.Version == 201609010 || program.Version == 201708220)
                     {
-                        RequireValid(a == (dimension | (sampler << 8)) && b == multisampled, "Legacy envelope texture layout mismatch: " + binding);
+                        if (a != (dimension | (sampler << 8)) || b != multisampled)
+                            throw new ShaderValidationException("Legacy envelope texture layout mismatch: " + binding);
                         if (arrayTextures?.Contains(binding) == true) Word(fieldsOffset, 5 | (sampler << 8));
                     }
                     else
                     {
-                        RequireValid(a == sampler && b == (dimension << 1 | multisampled), "Envelope texture layout mismatch: " + binding);
+                        if (a != sampler || b != (dimension << 1 | multisampled))
+                            throw new ShaderValidationException("Envelope texture layout mismatch: " + binding);
                         if (arrayTextures?.Contains(binding) == true) Word(fieldsOffset + 4, 10);
                     }
                     if (mainShadow && textureAlias.HasValue && binding == textureAlias.Value.Source)

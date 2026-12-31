@@ -59,6 +59,15 @@ dotnet publish ConversionCli -c Release -r linux-x64 -p:NativeAot=true
 
 `NativeAot` sets `PublishAot` on the executable only. The published CLI runs without a separate .NET runtime and accepts the same arguments as the managed CLI. Both retain the [optional liblzma decoder](CONVERSION.md#1-establish-the-input-and-its-limits).
 
+The NativeAOT CLI uses workstation GC by default. For allocation-heavy conversions, opt into Server GC for a single process with the following command.
+
+```fish
+env DOTNET_gcServer=1 ./ConversionCli/bin/Release/net11.0/linux-x64/publish/ConversionCli \
+    "/path/to/input.saber" "/path/to/converted.saber"
+```
+
+The runtime selects the collector before the CLI reads arguments. The published default limits Server GC to four heaps, or fewer when fewer processors are available. A single processor uses workstation GC. An explicit `DOTNET_GCHeapCount` overrides the published setting. Server GC can increase peak memory, especially when several conversions run at once. The library and Unity host retain their own GC settings.
+
 The CLI [JSON context](../ConversionCli/CliJsonContext.cs) generates a write-only serializer for the stdout report. Keep generated property metadata for the streamed measurement sidecar. When testing it, check the JSON file and standard error even after a successful conversion. The [proof comparer generator](../ShaderConversion.Generators/ProofEqualityGenerator.cs) follows the public properties used in Unity 2021 preservation checks. Both run at build time. If a new proof descriptor triggers `BSLOP001`, define how to compare its contents before using it in a report.
 
 ## Build the game projects

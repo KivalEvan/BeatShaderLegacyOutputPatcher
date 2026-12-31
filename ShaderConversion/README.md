@@ -2153,6 +2153,8 @@ Standalone and dependency-graph conversion reuse successful DXBC parsing facts d
 
 Structural planning reuses UI Detail and instancing classifications while the pass's stage records are unchanged. Replacing a stage's records clears these classifications before the next stage. Each variant still gets its own binding plan and occurrence checks.
 
+When authored primary selection needs the archive's reserved tag keys, the converter can read just the tag maps of recognized little-endian Shader objects. It checks the layout and bounds of skipped fields and collects each SubShader's keys before its pass keys. Only a complete read contributes keys. Replaced objects, unsupported layouts and incomplete scans use the full reader. Material overrides still use the full reader.
+
 Ordinary DXBC retargeting and linked tessellation conversion can also reuse successful stage results within the same owner. A hit requires identical input bytes and the same ordered plan, including masks, ranges and instancing contracts. Tessellation also requires the same stage and eye carrier. Each occurrence gets independent program bytes and a separate report for its program index and hashes. Every tessellation tuple still checks its links. Native global remaps and special vertex-ID and double-wide conversions bypass this result cache.
 
 Each input can retain up to eight stage results within the existing owner budget. Further plans run normally. The `dxbc.cache.retarget.*` and `dxbc.cache.tessellation.*` counters distinguish requests, hits, admissions and byte-budget bypasses.

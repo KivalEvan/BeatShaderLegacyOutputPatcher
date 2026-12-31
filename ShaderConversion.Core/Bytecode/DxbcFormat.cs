@@ -86,6 +86,43 @@ namespace ShaderConversion.Core
                     if (index.Relative != null)
                         foreach (var nested in index.Relative.Walk()) yield return nested;
             }
+
+            internal OperandTraversal Traverse() => new OperandTraversal(this);
+
+            internal struct OperandTraversal : IDisposable
+            {
+                private readonly Operand root;
+                private bool returnedRoot;
+                private IEnumerator<Operand> relativeWalk;
+
+                internal OperandTraversal(Operand root)
+                {
+                    this.root = root;
+                    returnedRoot = false;
+                    relativeWalk = null;
+                }
+
+                public OperandTraversal GetEnumerator() => this;
+                public Operand Current => relativeWalk == null ? root : relativeWalk.Current;
+
+                public bool MoveNext()
+                {
+                    if (!returnedRoot)
+                    {
+                        returnedRoot = true;
+                        return true;
+                    }
+                    if (relativeWalk == null)
+                    {
+                        if (!root.HasRelativeIndex) return false;
+                        relativeWalk = root.Walk().GetEnumerator();
+                        relativeWalk.MoveNext(); // Skip the root already returned above.
+                    }
+                    return relativeWalk.MoveNext();
+                }
+
+                public void Dispose() => relativeWalk?.Dispose();
+            }
         }
 
         internal sealed class Instruction
@@ -306,8 +343,9 @@ namespace ShaderConversion.Core
             var selection = (int)((token >> 2) & 3);
             var kind = (int)((token >> 12) & 0xff);
             var dimensions = (int)((token >> 20) & 3);
-            Require(kind == Temp || kind == Input || kind == Output || kind == IndexableTemp || kind == Immediate32 || kind == Cb || kind == ImmediateCb
-                || kind == Sampler || kind == Resource || kind == PrimitiveId || kind == OutputDepth || kind == Null, "Unsupported operand type " + kind);
+            if (!(kind == Temp || kind == Input || kind == Output || kind == IndexableTemp || kind == Immediate32 || kind == Cb || kind == ImmediateCb
+                || kind == Sampler || kind == Resource || kind == PrimitiveId || kind == OutputDepth || kind == Null))
+                throw new UnsupportedProgramException("Unsupported operand type " + kind);
             // oDepth is a scalar, unindexed special output, never a numbered o# register.
             if (kind == OutputDepth) RequireValid(token == 0xc001u, "Invalid scalar depth-output operand encoding");
             Require(components <= 2 && (components != 0 || kind == Sampler || kind == Resource || kind == PrimitiveId || kind == Null), "Unsupported operand component count");
