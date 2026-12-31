@@ -24,6 +24,7 @@ namespace ShaderConversion.Core
             internal DxbcFormat.Shader Shader;
             internal DxbcFormat.SignatureElement[] Signature;
             internal DxbcIntegerAddressAnalysis.ReadFacts IntegerAddressReads;
+            internal CachedStageConversion Conversions;
             internal Dictionary<Original2021PlanKey, StageConversionReport> Original2021Preservations;
             internal Dictionary<Original2021PlanKey, D3D11Original2021Source.LinkSource> Original2021LinkSources;
             internal bool Checksum;

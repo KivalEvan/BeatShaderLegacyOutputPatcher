@@ -122,22 +122,28 @@ namespace ShaderConversion.Core
 
         private static void ValidateKnownBindings(List<Instruction> instructions, uint version, bool complete)
         {
-            RequireValid(!instructions.Any(i => i.Opcode == Cut) || version >> 16 == 2, "CUT requires a geometry stage");
-            var buffers = new Dictionary<uint, Tuple<uint, bool>>();
-            foreach (var instruction in instructions.Where(i => i.Opcode == DclCb))
+            if (version >> 16 != 2)
+                foreach (var instruction in instructions)
+                    RequireValid(instruction.Opcode != Cut, "CUT requires a geometry stage");
+
+            var buffers = new Dictionary<uint, (uint Rows, bool Dynamic)>();
+            foreach (var instruction in instructions)
             {
+                if (instruction.Opcode != DclCb) continue;
                 var operand = instruction.Operands[0];
-                if (operand.Kind != Cb || operand.Modifier != 0 || operand.Indices.Any(i => i.Relative != null)) continue;
+                if (operand.Kind != Cb || operand.Modifier != 0 || operand.HasRelativeIndex) continue;
                 var slot = operand.Indices[0].Immediate; var rows = operand.Indices[1].Immediate;
                 RequireValid(slot < 15 && rows > 0 && !buffers.ContainsKey(slot), "Invalid or duplicate constant-buffer declaration");
                 RequireLimit(rows <= 4096, "Constant-buffer declaration exceeds the 4096-row limit");
-                buffers.Add(slot, Tuple.Create(rows, (instruction.Words[0] & 0x800u) != 0));
+                buffers.Add(slot, (rows, (instruction.Words[0] & 0x800u) != 0));
             }
             // These are the same understood direct bounds as the retargeter's
             // access validator. No relative value or draw range is inferred here.
-            foreach (var operand in instructions.Where(i => !IsDeclaration(i.Opcode)).SelectMany(i => i.Operands.SelectMany(o => o.Walk())).Where(o => o.Kind == Cb))
-                RequireValid(buffers.TryGetValue(operand.Indices[0].Immediate, out var buffer)
-                    && operand.Indices[1].Immediate < buffer.Item1 && (operand.Indices[1].Relative == null || buffer.Item2), "Undeclared buffer row or indexing mode");
+            foreach (var instruction in instructions)
+            {
+                if (IsDeclaration(instruction.Opcode)) continue;
+                foreach (var operand in instruction.Operands) ValidateBufferOperand(operand, buffers);
+            }
 
             ValidateResourceInfo(instructions);
 
@@ -145,18 +151,36 @@ namespace ShaderConversion.Core
             // Unknown encodings or SM5 resource forms cannot establish their absence.
             if (!complete || (version & 0xffffu) != 0x40u) return;
             var resources = new HashSet<uint>(); var samplers = new HashSet<uint>();
-            foreach (var instruction in instructions.Where(i => i.Opcode == 88 || i.Opcode == 90))
+            foreach (var instruction in instructions)
             {
+                if (instruction.Opcode != 88 && instruction.Opcode != 90) continue;
                 var operand = instruction.Operands[0]; bool resource = instruction.Opcode == 88;
                 if (!IsRegister(operand, resource ? Resource : Sampler)) return;
                 uint slot = operand.Indices[0].Immediate;
                 RequireValid(slot < (resource ? 128u : 16u) && (resource ? resources : samplers).Add(slot), "Invalid or duplicate texture/sampler declaration");
             }
-            foreach (var operand in instructions.Where(i => !IsDeclaration(i.Opcode)).SelectMany(i => i.Operands.SelectMany(o => o.Walk())))
+            foreach (var instruction in instructions)
             {
-                if (IsRegister(operand, Resource)) RequireValid(resources.Contains(operand.Indices[0].Immediate), "Undeclared texture resource");
-                if (IsRegister(operand, Sampler)) RequireValid(samplers.Contains(operand.Indices[0].Immediate), "Undeclared sampler");
+                if (IsDeclaration(instruction.Opcode)) continue;
+                foreach (var operand in instruction.Operands) ValidateResourceOperand(operand, resources, samplers);
             }
+        }
+
+        private static void ValidateBufferOperand(Operand operand, Dictionary<uint, (uint Rows, bool Dynamic)> buffers)
+        {
+            if (operand.Kind == Cb)
+                RequireValid(buffers.TryGetValue(operand.Indices[0].Immediate, out var buffer)
+                    && operand.Indices[1].Immediate < buffer.Rows && (operand.Indices[1].Relative == null || buffer.Dynamic), "Undeclared buffer row or indexing mode");
+            foreach (var index in operand.Indices)
+                if (index.Relative != null) ValidateBufferOperand(index.Relative, buffers);
+        }
+
+        private static void ValidateResourceOperand(Operand operand, HashSet<uint> resources, HashSet<uint> samplers)
+        {
+            if (IsRegister(operand, Resource)) RequireValid(resources.Contains(operand.Indices[0].Immediate), "Undeclared texture resource");
+            if (IsRegister(operand, Sampler)) RequireValid(samplers.Contains(operand.Indices[0].Immediate), "Undeclared sampler");
+            foreach (var index in operand.Indices)
+                if (index.Relative != null) ValidateResourceOperand(index.Relative, resources, samplers);
         }
     }
 

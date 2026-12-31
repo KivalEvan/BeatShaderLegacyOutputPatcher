@@ -46,10 +46,9 @@ namespace ShaderConversion
             Require(new[] { "progGeometry", "progHull", "progDomain" }.All(s => Items(Field(pass, s), "m_SubPrograms").Count == 0), "Unqualified original UI Detail stage");
         }
 
-        internal static LegacyUiDetailProfile CreateIfPresent(AssetTypeValueField record, int stage, bool stereo, string version,
-            AssetTypeValueField pass, Func<long, string> name, Dictionary<string, AssetTypeValueField> properties)
+        internal static LegacyUiDetailProfile Create(AssetTypeValueField record, int stage, bool stereo,
+            Func<long, string> name, Dictionary<string, AssetTypeValueField> properties)
         {
-            if (!IsPresent(pass, version, name)) return null;
             bool vertex = stage == 1;
             var keys = Items(record, "m_KeywordIndices").Select(k => name(Number(k))).ToArray();
             Require((stage == 0 || vertex) && keys.All(k => k == Stereo || k == Clip || k == Alpha) && keys.Contains(Stereo) == stereo

@@ -147,6 +147,18 @@ namespace ShaderConversion.Core
             private readonly Dictionary<uint, int> written, consumedInputs;
             private readonly StageInput[] inputFacts;
 
+            internal bool MatchesStage(OriginalTessellationStagePlan other)
+                => other != null && plan.Stage == other.Stage && plan.EyeControlPointRegister == other.EyeControlPointRegister;
+
+            internal long RetainedBytes()
+            {
+                long size = 512L + DxbcParsingScope.SignatureBytes(inputs) + DxbcParsingScope.SignatureBytes(outputs)
+                    + DxbcParsingScope.SignatureBytes(patch) + 96L * (written.Count + consumedInputs.Count);
+                if (inputFacts != null)
+                    foreach (var input in inputFacts) size += 192L + 2L * input.Semantic.Length;
+                return size;
+            }
+
             private QualifiedStageLink(Program source, OriginalTessellationStagePlan plan)
             {
                 this.plan = plan;
@@ -167,9 +179,23 @@ namespace ShaderConversion.Core
                 link = null;
                 try
                 {
+                    // Reuse the immutable evidence for one stage only. Every authored
+                    // tuple still passes through RequireMatchingPlans and ValidateQualified.
+                    var scope = keepLink ? DxbcParsingScope.Current : null;
+                    var key = scope == null ? default : new DxbcParsingScope.ByteKey(program);
+                    var cached = scope == null ? null : CachedStageConversion.Find(key, plan.Native, plan);
+                    if (cached != null)
+                    {
+                        link = cached.Link;
+                        return cached.CopyResult();
+                    }
                     var source = Qualify(program, plan);
                     var result = ConvertQualified(program, plan, source);
-                    if (keepLink && result.Success) link = new QualifiedStageLink(source, plan);
+                    if (keepLink && result.Success)
+                    {
+                        link = new QualifiedStageLink(source, plan);
+                        if (scope != null) CachedStageConversion.Store(key, plan.Native, result, link);
+                    }
                     return result;
                 }
                 catch (UnsupportedProgramException e) { return new StageConversionResult(null, null, new[] { e.Message }, e.Kind); }
@@ -244,16 +270,7 @@ namespace ShaderConversion.Core
             if (plan.Stage != 0)
                 Require(!result.Inputs.Concat(plan.Stage == 4 ? new SignatureElement[0] : result.Outputs).Any(s => s.Register == plan.EyeControlPointRegister),
                     "Tessellation eye carrier collides with original control-point signature");
-            foreach (var instruction in result.Shader.Instructions)
-            foreach (var operand in instruction.Operands.SelectMany(o => o.Walk()).Where(o => Eye(o, native)))
-                Require(!DxbcTessellationFormat.IsDeclaration(instruction.Opcode) || instruction.Opcode == DclCb,
-                    "Original tessellation eye appears in an unknown declaration");
-            foreach (var instruction in result.Shader.Instructions.Where(i => !DxbcTessellationFormat.IsDeclaration(i.Opcode)))
-            foreach (var operand in instruction.Operands.SelectMany(o => o.Walk()).Where(o => Eye(o, native)))
-                Require(instruction.Operands.Contains(operand) && operand.Modifier == 0 && ScalarX(operand)
-                    && operand.Indices.All(i => i.Relative == null) && operand.Indices[1].Immediate == 0
-                    && native.EyeLocations.Any(e => e.Component == 0 && e.Row == 0 && e.Register == operand.Indices[0].Immediate),
-                    "Original tessellation eye requires an unmodified direct scalar Int32 x read");
+            ValidateEyeOperands(result.Shader.Instructions, native);
             if (plan.Stage == 0 || plan.Stage == 1)
             {
                 var check = D3D11ProgramRetargeter.Convert(bytes, IdentityPlan(native));
@@ -275,6 +292,37 @@ namespace ShaderConversion.Core
             return result;
         }
 
+        private static void ValidateEyeOperands(Instruction[] instructions, ProgramRetargetingPlan native)
+        {
+            if (native.EyeLocations.Count == 0) return;
+
+            // Check all declarations before reporting any malformed executable read.
+            foreach (var instruction in instructions)
+            {
+                if (!DxbcTessellationFormat.IsDeclaration(instruction.Opcode) || instruction.Opcode == DclCb) continue;
+                foreach (var operand in instruction.Operands) ValidateEyeOperand(instruction, operand, native, true);
+            }
+            foreach (var instruction in instructions)
+            {
+                if (DxbcTessellationFormat.IsDeclaration(instruction.Opcode)) continue;
+                foreach (var operand in instruction.Operands) ValidateEyeOperand(instruction, operand, native, false);
+            }
+        }
+
+        private static void ValidateEyeOperand(Instruction instruction, Operand operand, ProgramRetargetingPlan native, bool declaration)
+        {
+            if (Eye(operand, native))
+            {
+                Require(!declaration, "Original tessellation eye appears in an unknown declaration");
+                Require(instruction.Operands.Contains(operand) && operand.Modifier == 0 && ScalarX(operand)
+                    && !operand.HasRelativeIndex && operand.Indices[1].Immediate == 0
+                    && native.EyeLocations.Any(e => e.Component == 0 && e.Row == 0 && e.Register == operand.Indices[0].Immediate),
+                    "Original tessellation eye requires an unmodified direct scalar Int32 x read");
+            }
+            foreach (var index in operand.Indices)
+                if (index.Relative != null) ValidateEyeOperand(instruction, index.Relative, native, declaration);
+        }
+
         private static Program Read(byte[] bytes, int stage)
         {
             var sections = ParseContainer((byte[])bytes.Clone()); ValidateChecksum(bytes);
@@ -292,7 +340,18 @@ namespace ShaderConversion.Core
         {
             var instructions = source.Shader.Instructions;
             void Declaration(int opcode, uint control)
-            { var found = instructions.Where(i => i.Opcode == opcode).ToArray(); Require(found.Length == 1 && found[0].Words.SequenceEqual(new[] { 0x1000000u | (uint)opcode | control << 11 }), "Unqualified original tessellation declaration " + opcode); }
+            {
+                uint expectedWord = 0x1000000u | (uint)opcode | control << 11;
+                bool found = false;
+                foreach (var instruction in instructions)
+                {
+                    if (instruction.Opcode != opcode) continue;
+                    if (found || instruction.Words.Length != 1 || instruction.Words[0] != expectedWord)
+                        throw new UnsupportedProgramException("Unqualified original tessellation declaration " + opcode);
+                    found = true;
+                }
+                if (!found) throw new UnsupportedProgramException("Unqualified original tessellation declaration " + opcode);
+            }
             Declaration(147, 3); Declaration(149, 2);
             Require(source.Patch.Length >= 4 && source.Patch.Take(4).Select((s, i) => s.Register == i && s.ComponentType == 3 && s.Mask == 1
                 && s.SystemValue == (i == 3 ? 14u : 13u) && s.SemanticIndex == (i == 3 ? 0u : (uint)i)
@@ -367,7 +426,7 @@ namespace ShaderConversion.Core
                 if (instruction.Opcode == DclInput)
                 {
                     var operand = instruction.Operands[0];
-                    RequireValid(operand.Modifier == 0 && operand.Indices.All(i => i.Relative == null), "Modified tessellation input declaration");
+                    RequireValid(operand.Modifier == 0 && !operand.HasRelativeIndex, "Modified tessellation input declaration");
                     uint register; int mask;
                     if (operand.Kind == ControlPoint)
                     {
@@ -428,26 +487,20 @@ namespace ShaderConversion.Core
                 Require(outMasks.TryGetValue(write.Key, out int mask) && (write.Value & ~mask) == 0, "Original tessellation writes undeclared output components");
             foreach (var instruction in body)
             {
-                var rewritten = new List<uint[]>();
-                foreach (var operand in instruction.Operands)
+                var operands = instruction.Operands;
+                var rewritten = operands.Length == 0 ? Array.Empty<uint[]>() : new uint[operands.Length][];
+                for (int i = 0; i < operands.Length; i++)
                 {
-                    foreach (var nested in operand.Walk())
-                    {
-                        if (nested.Kind == ControlPoint)
-                            Require(nested.Indices.Length == 2 && nested.Indices.All(i => i.Relative == null) && nested.Indices[0].Immediate < 3
-                                && cpMasks.ContainsKey(nested.Indices[1].Immediate), "Original control-point read exceeds its phase declaration");
-                        if (nested.Kind == PatchConstant) Require(nested.Indices.Length == 1 && nested.Indices[0].Relative == null && patchMasks.ContainsKey(nested.Indices[0].Immediate), "Undeclared original phase patch read");
-                        if (nested.Kind == DomainPoint) Require(domainRegister >= 0 && nested.Indices.Length == 0 && nested.Modifier == 0, "Undeclared original Domain location");
-                        if (nested.Kind == ForkId) Require(forkRegister >= 0 && nested.Indices.Length == 0 && nested.Modifier == 0, "Undeclared original fork instance id");
-                    }
-                    if (operand.Kind == ControlPoint) rewritten.Add(Normalize(operand, Input, operand.Indices[1].Immediate));
-                    else if (operand.Kind == PatchConstant) rewritten.Add(Normalize(operand, Input, (uint)patchRegisters[operand.Indices[0].Immediate]));
-                    else if (operand.Kind == DomainPoint) rewritten.Add(Normalize(operand, Input, (uint)domainRegister));
-                    else if (operand.Kind == ForkId) rewritten.Add(Normalize(operand, Input, (uint)forkRegister, true));
-                    else if (operand.Kind == Output && operand.Indices[0].Relative != null) rewritten.Add(Normalize(operand, Output, operand.Indices[0].Immediate));
-                    else rewritten.Add(operand.Words);
+                    var operand = operands[i];
+                    ValidatePhaseOperand(operand, cpMasks, patchMasks, domainRegister, forkRegister);
+                    if (operand.Kind == ControlPoint) rewritten[i] = Normalize(operand, Input, operand.Indices[1].Immediate);
+                    else if (operand.Kind == PatchConstant) rewritten[i] = Normalize(operand, Input, (uint)patchRegisters[operand.Indices[0].Immediate]);
+                    else if (operand.Kind == DomainPoint) rewritten[i] = Normalize(operand, Input, (uint)domainRegister);
+                    else if (operand.Kind == ForkId) rewritten[i] = Normalize(operand, Input, (uint)forkRegister, true);
+                    else if (operand.Kind == Output && operand.Indices[0].Relative != null) rewritten[i] = Normalize(operand, Output, operand.Indices[0].Immediate);
+                    else rewritten[i] = operand.Words;
                 }
-                var changed = NewInstruction(instruction.Opcode, rewritten.ToArray(), instruction.Suffix);
+                var changed = NewInstruction(instruction.Opcode, rewritten, instruction.Suffix);
                 changed.Words[0] |= instruction.Words[0] & 0x00fff800u;
                 normalized.Add(DxbcFormat.DecodeInstruction(changed.Words));
             }
@@ -462,6 +515,19 @@ namespace ShaderConversion.Core
             foreach (var input in check.Report.OriginalInputs.Where(i => cpMasks.ContainsKey(i.Register)))
             { AddWrite(source.DeclaredInputs, input.Register, input.DeclaredMask); AddWrite(source.ConsumedInputs, input.Register, input.ConsumedMask); }
             RequireValid(check.Program.SequenceEqual(fake), "Original tessellation phase native validation changed its validation image");
+        }
+
+        private static void ValidatePhaseOperand(Operand operand, Dictionary<uint, int> cpMasks, Dictionary<uint, int> patchMasks,
+            int domainRegister, int forkRegister)
+        {
+            if (operand.Kind == ControlPoint)
+                Require(operand.Indices.Length == 2 && !operand.HasRelativeIndex && operand.Indices[0].Immediate < 3
+                    && cpMasks.ContainsKey(operand.Indices[1].Immediate), "Original control-point read exceeds its phase declaration");
+            if (operand.Kind == PatchConstant) Require(operand.Indices.Length == 1 && operand.Indices[0].Relative == null && patchMasks.ContainsKey(operand.Indices[0].Immediate), "Undeclared original phase patch read");
+            if (operand.Kind == DomainPoint) Require(domainRegister >= 0 && operand.Indices.Length == 0 && operand.Modifier == 0, "Undeclared original Domain location");
+            if (operand.Kind == ForkId) Require(forkRegister >= 0 && operand.Indices.Length == 0 && operand.Modifier == 0, "Undeclared original fork instance id");
+            foreach (var index in operand.Indices)
+                if (index.Relative != null) ValidatePhaseOperand(index.Relative, cpMasks, patchMasks, domainRegister, forkRegister);
         }
 
         private static Dictionary<uint, int> ProveForkWrites(Instruction[] body, int count, Dictionary<uint, int> declarations, Instruction[] ranges)
@@ -550,7 +616,13 @@ namespace ShaderConversion.Core
         private static ProgramRetargetingPlan IdentityPlan(ProgramRetargetingPlan native)
             => new ProgramRetargetingPlan(native.Stage, native.Buffers, native.Textures, native.Samplers, new BufferScalarLocation[0], null, new StereoRowMapping[0], false, false);
         private static bool Eye(Operand operand, ProgramRetargetingPlan native)
-            => operand.Kind == Cb && native.EyeLocations.Any(e => operand.Indices.Length == 2 && e.Register == operand.Indices[0].Immediate);
+        {
+            if (operand.Kind != Cb || operand.Indices.Length != 2) return false;
+            var locations = native.EyeLocations;
+            for (int i = 0; i < locations.Count; i++)
+                if (locations[i].Register == operand.Indices[0].Immediate) return true;
+            return false;
+        }
         private static uint[] Cp(uint register, bool declaration, uint point, Operand original = null)
         {
             uint token = 2u | (declaration ? 0x10u : original == null || original.Selection == 2 ? 0xau : 6u) | (uint)ControlPoint << 12 | 2u << 20;

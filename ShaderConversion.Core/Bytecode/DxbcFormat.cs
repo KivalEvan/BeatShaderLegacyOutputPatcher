@@ -69,6 +69,16 @@ namespace ShaderConversion.Core
             internal OperandIndex[] Indices;
             internal uint[] Literals;
 
+            internal bool HasRelativeIndex
+            {
+                get
+                {
+                    foreach (var index in Indices)
+                        if (index.Relative != null) return true;
+                    return false;
+                }
+            }
+
             internal IEnumerable<Operand> Walk()
             {
                 yield return this;

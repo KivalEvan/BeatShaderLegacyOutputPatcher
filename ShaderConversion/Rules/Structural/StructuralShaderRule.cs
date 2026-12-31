@@ -71,6 +71,20 @@ namespace ShaderConversion
             internal bool QualifiedStandaloneSource;
             internal OriginalAuthoredSubshaderSelectionRule.Context OwnPrograms;
             internal Dictionary<AssetTypeValueField, int[]> InstanceLinks;
+
+            private bool? uiDetail, simpleObjectInstancing, sourceInstancing;
+
+            internal bool HasUiDetail => uiDetail ??= LegacyUiDetailProfile.IsPresent(Tree, SourceVersion, Name);
+            internal bool HasSimpleObjectInstancing => simpleObjectInstancing ??= OriginalSimpleObjectInstancingProfile.IsPass(Tree, SourceVersion, Name);
+            internal bool HasSourceInstancing => sourceInstancing ??= OriginalSourceInstancingProfile.IsPass(Tree, SourceVersion, Name);
+
+            internal void ReplaceStageRecords(Stage stage, List<AssetTypeValueField> records)
+            {
+                ReplaceArray(stage.Array, records);
+                // Each classification reads the live pass cohort, including other stages.
+                uiDetail = simpleObjectInstancing = sourceInstancing = null;
+            }
+
             internal string Name(long index)
             {
                 if (!NameMap.TryGetValue(index, out var value))
@@ -526,7 +540,7 @@ namespace ShaderConversion
                 }
                 if (pass.FresnelPackedCapture)
                     requirements.Add(LegacyFresnelPackedCaptureProfile.DrawRequirement(pass.SubShaderIndex, pass.PassIndex, pass.SourceVersion));
-                bool uiDetail = LegacyUiDetailProfile.IsPresent(pass.Tree, version, pass.Name);
+                bool uiDetail = pass.HasUiDetail;
                 if (uiDetail)
                 {
                     Require(subshaders.Count == 1 && originalPasses.Length == 1, "Original UI Detail requires one complete executable pass");
@@ -640,7 +654,7 @@ namespace ShaderConversion
                                 { StructuralInlineSampler = new OriginalStructuralInlineSamplerData(occurrence, OriginalSourceInlineSamplers.Read(source)) });
                         records.Add(record); output.Add(target.Encode()); conversions.Add(converted.Report);
                     }
-                    ReplaceArray(stage.Array, records);
+                    pass.ReplaceStageRecords(stage, records);
                 }
                 if (retainedCubemap)
                     requirements.Add(new ShaderRuntimeRequirement("RetainedStereoCubemapSelection", CubemapKeyword,
@@ -1041,7 +1055,7 @@ namespace ShaderConversion
                 properties.ContainsKey(LegacyVertexLightingProfile.CountSemantic), pass.SourceSchema,
                 pass.SourceSchema == null ? 0 : pass.OriginalEnvelopeVersion(checked((int)Number(record, "m_BlobIndex"))));
             var spriteFamily = OriginalSpriteInstancingProfile.IsPass(pass.Tree, pass.SourceVersion, pass.Name);
-            var sourceInstanceFamily = OriginalSourceInstancingProfile.IsPass(pass.Tree, pass.SourceVersion, pass.Name);
+            var sourceInstanceFamily = pass.HasSourceInstancing;
             var instanceStage = spriteFamily ? OriginalSpriteInstancingProfile.CreateIfPresent(record, stage, stereo, pass.SourceVersion, pass.Tree, pass.Name, properties,
                 pass.InstanceLinks != null && pass.InstanceLinks.TryGetValue(record, out var spriteLinks) ? spriteLinks : null, originalDxbc)
                 : sourceInstanceFamily ? OriginalSourceInstancingProfile.CreateIfPresent(record, stage, stereo, pass.SourceVersion, pass.Tree, pass.Name, properties,
@@ -1061,7 +1075,7 @@ namespace ShaderConversion
                     pass.InstanceLinks != null && pass.InstanceLinks.TryGetValue(record, out var materialLinks) ? materialLinks : null, originalDxbc);
                 if (instanceStage != null) OriginalMaterialInstancingProfile.AddRequirements(instanceStage, pass.SubShaderIndex, pass.PassIndex, requirements);
             }
-            var simpleInstance = !materialInstance && OriginalSimpleObjectInstancingProfile.IsPass(pass.Tree, pass.SourceVersion, pass.Name);
+            var simpleInstance = !materialInstance && pass.HasSimpleObjectInstancing;
             if (simpleInstance)
             {
                 instanceStage = OriginalSimpleObjectInstancingProfile.CreateIfPresent(record, stage, stereo, pass.SourceVersion, pass.Tree, pass.Name,
@@ -1156,7 +1170,7 @@ namespace ShaderConversion
             if (standardLighting != null) requirements.Add(standardLighting.Requirement(pass.SubShaderIndex, pass.PassIndex));
             var forwardLighting = LegacyForwardLightingProfile.CreateIfPresent(record, stage, stereo, cubemap, pass.SourceVersion, pass.Tree, pass.Name, properties, pass.ForwardFamily);
             if (forwardLighting != null) requirements.Add(forwardLighting.Requirement(pass.SubShaderIndex, pass.PassIndex));
-            var uiDetail = LegacyUiDetailProfile.CreateIfPresent(record, stage, stereo, pass.SourceVersion, pass.Tree, pass.Name, properties);
+            var uiDetail = pass.HasUiDetail ? LegacyUiDetailProfile.Create(record, stage, stereo, pass.Name, properties) : null;
             var uiClip = LegacyUiClipProfile.CreateIfPresent(record, stage, stereo, cubemap, pass.SourceVersion,
                 pass.UiClipSource ?? pass.Tree, pass.Name, properties);
             if (uiClip != null)

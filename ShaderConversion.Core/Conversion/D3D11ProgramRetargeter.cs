@@ -44,7 +44,21 @@ namespace ShaderConversion.Core
         {
             if (program == null) throw new ArgumentNullException(nameof(program));
             if (plan == null) throw new ArgumentNullException(nameof(plan));
-            try { return Rewrite((byte[])program.Clone(), plan, originalVertexId, globals, typedOriginalVertexId, doubleWide); }
+            try
+            {
+                var bytes = (byte[])program.Clone();
+                // Only the ordinary route is determined by the bytes and binding plan.
+                // Native global remaps and special input modes have additional context.
+                if (DxbcParsingScope.Current == null || globals != null || originalVertexId || typedOriginalVertexId || doubleWide)
+                    return Rewrite(bytes, plan, originalVertexId, globals, typedOriginalVertexId, doubleWide);
+
+                var key = new DxbcParsingScope.ByteKey(bytes);
+                var cached = CachedStageConversion.Find(key, plan);
+                if (cached != null) return cached.CopyResult();
+                var result = Rewrite(bytes, plan, false);
+                CachedStageConversion.Store(key, plan, result);
+                return result;
+            }
             catch (UnsupportedProgramException exception) { return new StageConversionResult(null, null, new[] { exception.Message }, exception.Kind); }
         }
 

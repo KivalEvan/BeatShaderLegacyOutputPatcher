@@ -284,6 +284,9 @@ namespace ShaderConversion.Core
     public sealed class StageConversionReport
     {
         internal StageConversionReport() { }
+        // The two stage converters expose read-only collections of immutable values.
+        // Each occurrence must still own its later program association and hashes.
+        internal StageConversionReport CopyForOccurrence() => (StageConversionReport)MemberwiseClone();
         /// <summary>Actually used unchanged native-view reads, or null when no such preservation contract was used.</summary>
         /// <remarks>Each occurrence requires the exact original view, all accessible bits and producer/draw lifetime.
         /// This does not authorize native execution or establish an in-bounds field read.</remarks>
