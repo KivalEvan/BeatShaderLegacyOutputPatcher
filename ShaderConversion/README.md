@@ -38,7 +38,7 @@ byte[] convertedBytes = conversion.BundleBytes;
 
 `Success` establishes conversion and preservation. Check the reported requirements and qualify the result in the target player before you rely on it for rendering. Load the returned bytes and instantiate assets on Unity's main thread. Your mod owns asset selection and object lifetime. The optional Unity adapter supplies a bounded set of runtime services and can share a host across mod clients. See the [Unity runtime guide](../ShaderConversion.Unity/README.md#consumer-integration).
 
-`ConvertAsync` snapshots the input and options before returning the task. The synchronous `Convert` entry point runs on the caller's thread. Each invocation owns its readers and state. Cancellation is checked between stages and can wait for an individual compression call to finish. Both entry points use bundle contents to select conversion. A loaded Unity `Shader` lacks the necessary serialized records.
+`ConvertAsync` snapshots the input and options before returning the task. The synchronous `Convert` entry point runs on the caller's thread. Both can compress eligible shader program tables on up to two workers per invocation. Each invocation owns its readers and state, applies results in archive order and joins its workers before returning a result. Cancellation is checked between stages and can wait for running compression calls to finish. Both entry points use bundle contents to select conversion. A loaded Unity `Shader` lacks the necessary serialized records.
 
 ### Direct loading
 
@@ -525,6 +525,13 @@ reference can be left untouched when its file ordinal, resource type, path and r
 Unity's built-in resources unambiguously. A virtual alias or a conflicting local member prevents
 that exemption. This establishes only that the reference cannot target a held local Shader. Other
 non-null external Shader references still prevent local recovery.
+
+Animator proof capture resolves local path IDs through the validated source snapshot.
+For mesh filters, mesh renderers, skinned mesh renderers, particle systems and their
+renderers, an ownership check can read just the leading `m_GameObject` pointer after
+validating the entire component layout. Other layouts use the full reader. Later
+checks that need more fields read the full component and count its bytes only once
+against the member budget.
 
 Each prefab can have up to 128 independent Animator proofs. A clip object is bounded
 to 64 MiB by its typed read; its streamed UInt32 curve words share that same 64 MiB

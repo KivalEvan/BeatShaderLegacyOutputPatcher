@@ -29,7 +29,7 @@ namespace ShaderConversion
                 }
 
                 int offset = checked((int)reader.Position);
-                if (!Skip(field, bytes, ref offset)) return null;
+                if (!SerializedObjectReader.SkipField(field, bytes, ref offset)) return null;
                 reader.Position = offset;
                 tree.Children.Add(new AssetTypeValueField { TemplateField = field, Children = new List<AssetTypeValueField>() });
             }
@@ -48,48 +48,6 @@ namespace ShaderConversion
                 length = segments[0];
             }
             return Number(length) > 4 ? tree : null;
-        }
-
-        // Follow AssetsTools.NET 3.0.5 ReadType with object-relative alignment.
-        // Walk even the skipped arrays to check their bounds without allocating
-        // value fields. Return to the normal reader for any unfamiliar encoding.
-        private static bool Skip(AssetTypeTemplateField field, byte[] bytes, ref int offset)
-        {
-            var type = field.ValueType;
-            if (field.IsArray || type == AssetValueType.String)
-            {
-                if (field.IsArray && (field.Children.Count != 2 ||
-                    field.Children[0].ValueType is not (AssetValueType.Int32 or AssetValueType.UInt32))) return false;
-                if (bytes.Length - offset < 4) return false;
-                int count = BitConverter.ToInt32(bytes, offset);
-                offset += 4;
-                if (count < 0 || count > bytes.Length - offset) return false;
-                if (type == AssetValueType.String || type == AssetValueType.ByteArray)
-                    offset += count;
-                else
-                    for (int i = 0; i < count; ++i)
-                        if (!Skip(field.Children[1], bytes, ref offset)) return false;
-            }
-            else if (type == AssetValueType.None)
-            {
-                foreach (var child in field.Children)
-                    if (!Skip(child, bytes, ref offset)) return false;
-            }
-            else
-            {
-                int width = type switch
-                {
-                    AssetValueType.Int8 or AssetValueType.UInt8 or AssetValueType.Bool => 1,
-                    AssetValueType.Int16 or AssetValueType.UInt16 => 2,
-                    AssetValueType.Int32 or AssetValueType.UInt32 or AssetValueType.Float => 4,
-                    AssetValueType.Int64 or AssetValueType.UInt64 or AssetValueType.Double => 8,
-                    _ => 0
-                };
-                if (width == 0 || field.Children.Count != 0 || bytes.Length - offset < width) return false;
-                offset += width;
-            }
-            if (field.IsAligned || type == AssetValueType.String) offset = (offset + 3) & ~3;
-            return (uint)offset <= bytes.Length;
         }
     }
 }

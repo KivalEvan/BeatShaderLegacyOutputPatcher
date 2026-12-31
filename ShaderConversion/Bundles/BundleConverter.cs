@@ -29,12 +29,12 @@ namespace ShaderConversion
         /// <exception cref="ArgumentNullException">The input is null.</exception>
         /// <exception cref="ArgumentOutOfRangeException">A configured resource limit is not positive.</exception>
         /// <exception cref="OperationCanceledException">Cancellation is requested.</exception>
-        /// <remarks>Concurrent calls are independent. Synchronous conversion uses the caller's thread. Unexpected implementation failures propagate.</remarks>
+        /// <remarks>Concurrent calls are independent. The caller owns conversion and publication. Eligible shader tables can compress on workers before this call returns. Unexpected implementation failures propagate.</remarks>
         public static BundleConversionResult Convert(byte[] bundleBytes, BundleConversionOptions options = null, CancellationToken cancellationToken = default)
         {
             var snapshot = SnapshotInput(bundleBytes, options, out var limits);
             if (snapshot.Length > limits.MaximumInputBytes) return Oversized(snapshot);
-            return ConvertSnapshot(snapshot, limits, cancellationToken);
+            return ConvertSnapshot(snapshot, limits, cancellationToken, overlapShaderTables: true);
         }
 
         /// <summary>Converts independent Shaders whose reported requirements the consumer elects to handle.</summary>
@@ -92,7 +92,7 @@ namespace ShaderConversion
         {
             var snapshot = SnapshotInput(bundleBytes, options, out var limits);
             if (snapshot.Length > limits.MaximumInputBytes) return Task.FromResult(Oversized(snapshot));
-            return Task.Run(() => ConvertSnapshot(snapshot, limits, cancellationToken), cancellationToken);
+            return Task.Run(() => ConvertSnapshot(snapshot, limits, cancellationToken, overlapShaderTables: true), cancellationToken);
         }
 
         // The preview retains this private immutable source for both conversion and fallback.
@@ -171,7 +171,7 @@ namespace ShaderConversion
             Action<AssetBundleFile> acceptExpanded = null, bool directLoadOnly = false,
             Func<ShaderConversionReport, string> rejectShader = null, bool recoverUnsupportedShaders = false,
             Action<AssetsManager, AssetsFileInstance, string, BundleFileInstance, string> inspectRejectedMember = null,
-            BundleUpdateOptions update = null, StandaloneScene scene = null)
+            BundleUpdateOptions update = null, StandaloneScene scene = null, bool overlapShaderTables = false)
         {
             using var measurement = ConversionMeasurements.BeginSpan("conversion.standalone");
             int renamed = 0;
@@ -231,7 +231,8 @@ namespace ShaderConversion
                     var sceneSources = scene != null && !original[index].Endianness
                         ? new Dictionary<long, AssetTypeValueField>(shaders.Count) : null;
                     var classIds = assets.file.AssetInfos.ToDictionary(info => info.PathId, info => info.GetTypeId(assets.file));
-                    bool deferProgramTable = acceptExpanded != null && Environment.ProcessorCount > 1 && shaders.Count > 1;
+                    bool deferProgramTable = (overlapShaderTables || acceptExpanded != null)
+                        && Environment.ProcessorCount > 1 && shaders.Count > 1;
                     var pending = deferProgramTable
                         ? new Queue<(AssetFileInfo Info, OriginalShaderDependencyScope.Prepared Shader, Task<ProgramBlob> Encoding, int InputBytes)>()
                         : null;
@@ -360,6 +361,9 @@ namespace ShaderConversion
                             ProgramBlob encoded;
                             using (ConversionMeasurements.BeginSpan("compression.shader-table.join"))
                                 encoded = work.Encoding.GetAwaiter().GetResult();
+                            // A running codec cannot observe cancellation. Check again
+                            // before publishing, even when this is the last queued table.
+                            token.ThrowIfCancellationRequested();
                             var rewrite = work.Shader.Rewrite;
                             rewrite.DeferredProgramTable.WriteEncoded(encoded);
                             rewrite.DeferredProgramTable = null;
@@ -645,6 +649,7 @@ namespace ShaderConversion
             internal int Type;
             internal int TypeIndex;
             internal ushort ScriptIndex;
+            internal int SourceIndex;
             internal ObjectSpan Payload;
         }
 
@@ -690,15 +695,24 @@ namespace ShaderConversion
                         snapshot.Externals.Add(stream.ToArray());
                     }
                 }
-                snapshot.Objects = new Dictionary<long, ObjectSnapshot>();
-                foreach (var info in assets.AssetInfos)
+                var infos = assets.AssetInfos;
+                snapshot.Objects = new Dictionary<long, ObjectSnapshot>(infos.Count);
+                for (int objectIndex = 0; objectIndex < infos.Count; objectIndex++)
                 {
+                    var info = infos[objectIndex];
                     Reject(!snapshot.Objects.ContainsKey(info.PathId), "InvalidBundle", "Duplicate serialized object identity.");
                     var payload = ReadObjectSpan(assets, info);
                     ValidateReadable(payload, scratch, token, "Truncated serialized object.");
-                    snapshot.Objects.Add(info.PathId, new ObjectSnapshot { Type = info.GetTypeId(assets), TypeIndex = info.TypeIdOrIndex, ScriptIndex = info.ScriptTypeIndex, Payload = payload });
+                    snapshot.Objects.Add(info.PathId, new ObjectSnapshot
+                    {
+                        SourceIndex = objectIndex, Type = info.GetTypeId(assets), TypeIndex = info.TypeIdOrIndex,
+                        ScriptIndex = info.ScriptTypeIndex, Payload = payload
+                    });
                 }
-                animatorProofBuilder?.CaptureMember(manager, assetsInstance, member.Name, token);
+                // The list is stable during capture. Later scene edits can append objects,
+                // so keep this lookup local instead of installing a persistent file index.
+                animatorProofBuilder?.CaptureMember(manager, assetsInstance, member.Name, token,
+                    id => snapshot.Objects.TryGetValue(id, out var record) ? infos[record.SourceIndex] : null);
             }
             return snapshots;
         }

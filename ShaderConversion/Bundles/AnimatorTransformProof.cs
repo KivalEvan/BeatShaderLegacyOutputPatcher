@@ -356,7 +356,8 @@ namespace ShaderConversion
         private static bool IsHierarchyTransform(int type)
             => type == (int)AssetClassID.Transform || type == (int)AssetClassID.RectTransform;
 
-        internal void CaptureMember(AssetsManager manager, AssetsFileInstance assets, string memberName, CancellationToken token)
+        internal void CaptureMember(AssetsManager manager, AssetsFileInstance assets, string memberName, CancellationToken token,
+            Func<long, AssetFileInfo> lookup)
         {
             token.ThrowIfCancellationRequested();
             if (manager == null || assets == null || !assets.file.Metadata.TypeTreeEnabled) return;
@@ -385,7 +386,7 @@ namespace ShaderConversion
             }
             catch (Exception failure) when (Unavailable(failure)) { return; }
 
-            var reader = new MemberReader(manager, assets, memberName, token);
+            var reader = new MemberReader(manager, assets, lookup, token);
             foreach (var group in entries.GroupBy(entry => entry.Address, StringComparer.Ordinal))
             {
                 token.ThrowIfCancellationRequested();
@@ -1544,15 +1545,17 @@ namespace ShaderConversion
             private readonly AssetsManager manager;
             private readonly AssetsFileInstance assets;
             private readonly CancellationToken token;
+            private readonly Func<long, AssetFileInfo> lookup;
+            private readonly Dictionary<long, PPtr> projectedOwners = new Dictionary<long, PPtr>();
             private readonly Dictionary<long, AssetTypeValueField> trees = new Dictionary<long, AssetTypeValueField>();
             // Proof reads only inspect fields. Trees in this member can share template nodes.
             private readonly Dictionary<int, AssetTypeTemplateField> templates = new Dictionary<int, AssetTypeTemplateField>();
             private long typedObjectBytes;
             internal string UnityVersion => assets.file.Metadata.UnityVersion;
             internal AnimatorLayout Layout { get; }
-            internal MemberReader(AssetsManager manager, AssetsFileInstance assets, string memberName, CancellationToken token)
+            internal MemberReader(AssetsManager manager, AssetsFileInstance assets, Func<long, AssetFileInfo> lookup, CancellationToken token)
             {
-                this.manager = manager; this.assets = assets; this.token = token;
+                this.manager = manager; this.assets = assets; this.lookup = lookup; this.token = token;
                 Layout = ClassifyAnimatorLayout(UnityVersion);
             }
 
@@ -1560,29 +1563,62 @@ namespace ShaderConversion
             internal AssetFileInfo Info(long pathId, int expectedType)
             {
                 token.ThrowIfCancellationRequested();
-                var info = assets.file.GetAssetInfo(pathId);
+                var info = lookup(pathId);
                 return info != null && ClassId(info) == expectedType ? info : null;
             }
             internal AssetFileInfo HierarchyTransformInfo(long pathId)
             {
                 token.ThrowIfCancellationRequested();
-                var info = assets.file.GetAssetInfo(pathId);
+                var info = lookup(pathId);
                 return info != null && IsHierarchyTransform(ClassId(info)) ? info : null;
             }
-            internal AssetTypeValueField Tree(AssetFileInfo info)
+
+            private bool TryGetTree(AssetFileInfo info, out AssetTypeValueField tree)
             {
                 token.ThrowIfCancellationRequested();
                 if (info == null || info.ByteSize > MaximumTypedObjectBytes)
                     throw new ProofRejected("Serialized object is absent or exceeds the bounded typed-read size.");
-                if (!trees.TryGetValue(info.PathId, out var tree))
+                if (trees.TryGetValue(info.PathId, out tree)) return true;
+
+                // A later material or activation check can require the full component.
+                // Count its serialized payload only once against the member budget.
+                if (!projectedOwners.ContainsKey(info.PathId))
                 {
                     typedObjectBytes = checked(typedObjectBytes + info.ByteSize);
                     if (typedObjectBytes > MaximumTypedMemberBytes)
                         throw new ProofRejected("Prefab Animator proof exceeds the bounded typed-member byte budget.");
-                    trees.Add(info.PathId, tree = manager.ReadObjectTree(assets, info, templates));
                 }
+                return false;
+            }
+
+            internal AssetTypeValueField Tree(AssetFileInfo info)
+            {
+                if (!TryGetTree(info, out var tree))
+                    trees.Add(info.PathId, tree = manager.ReadObjectTree(assets, info, templates));
                 return tree;
             }
+
+            private PPtr ComponentOwner(AssetFileInfo info)
+            {
+                if ((AssetClassID)ClassId(info) is not (AssetClassID.MeshRenderer or AssetClassID.MeshFilter
+                    or AssetClassID.SkinnedMeshRenderer or AssetClassID.ParticleSystem or AssetClassID.ParticleSystemRenderer))
+                    return Pointer(Field(Tree(info), "m_GameObject"));
+
+                if (projectedOwners.TryGetValue(info.PathId, out var owner)) return owner;
+                if (!TryGetTree(info, out var tree))
+                {
+                    var field = manager.ReadComponentOwner(assets, info, templates, out tree);
+                    if (field != null)
+                    {
+                        owner = Pointer(field);
+                        projectedOwners.Add(info.PathId, owner);
+                        return owner;
+                    }
+                    trees.Add(info.PathId, tree);
+                }
+                return Pointer(Field(tree, "m_GameObject"));
+            }
+
             internal AssetFileInfo GameObjectForTransform(AssetFileInfo transformInfo, AssetTypeValueField transformTree)
             {
                 var pointer = Pointer(Field(transformTree, "m_GameObject"));
@@ -1618,10 +1654,9 @@ namespace ShaderConversion
                     var pointer = Pointer(Field(entries[index], "component"));
                     if (pointer.FileId != 0 || pointer.PathId == 0)
                         throw new ProofRejected("GameObject has an external, null or unsupported component PPtr.");
-                    var componentInfo = assets.file.GetAssetInfo(pointer.PathId);
+                    var componentInfo = lookup(pointer.PathId);
                     if (componentInfo == null) throw new ProofRejected("GameObject component PPtr is missing.");
-                    var componentTree = Tree(componentInfo);
-                    var owner = Pointer(Field(componentTree, "m_GameObject"));
+                    var owner = ComponentOwner(componentInfo);
                     if (owner.FileId != 0 || owner.PathId != gameObjectInfo.PathId)
                         throw new ProofRejected("GameObject component does not point back to its exact owner.");
                     result[index] = new ComponentEntry(componentInfo, index);

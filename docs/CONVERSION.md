@@ -168,7 +168,9 @@ The [program reader](../ShaderConversion/Programs/) maps stage records to byteco
 
 A report ties the decision back to the serialized object. Stage occurrences distinguish a shared program from the passes that use it. A rejected Shader records ordered `RuleAttempts` where the dispatcher tried multiple alternatives.
 
-For an eligible expanded preparation, up to two shader tables can be compressed concurrently. The writer applies the results in archive order and copies unchanged object payloads directly. Complete standalone preparation can keep a verified expanded image for later stages. A partial preparation uses a verified packed predecessor to identify the exact objects it must hold.
+On multicore systems, `Convert`, `ConvertAsync` and eligible expanded preparation can overlap HC9 compression with work on subsequent Shaders in the same member. This requires multiple Shaders and single-platform program tables of at least 64 KiB. Each conversion queues at most two encodes with a combined limit of 64 MiB of uncompressed table data. The writer applies the results in archive order and copies unchanged object payloads directly.
+
+Complete standalone preparation can keep a verified expanded image for later stages. A partial preparation uses a verified packed predecessor to identify the exact objects it must hold.
 
 The standalone archive writer uses fast LZ4 for 128 KiB data blocks. It retains high compression when the configured output limit might require it. Shader tables and the archive directory still use high compression. Fast compression can increase the packed size.
 
