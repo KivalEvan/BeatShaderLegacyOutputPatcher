@@ -8,13 +8,13 @@ namespace ShaderConversion
 {
     internal static class SerializedObjectReader
     {
-        private enum ReadMode { Full, ShaderProgramTable, ComponentOwner }
+        private enum ReadMode { Full, ShaderProgramTable, ComponentOwner, NativeAnimationClip }
 
         internal static AssetTypeValueField ReadObjectTree(this AssetsManager manager,
             AssetsFileInstance assets, AssetFileInfo info, Dictionary<int, AssetTypeTemplateField> memberTemplates = null,
             bool verifyProgramsOnly = false)
             => Read(manager, assets, info, memberTemplates,
-                verifyProgramsOnly ? ReadMode.ShaderProgramTable : ReadMode.Full, out _);
+                verifyProgramsOnly ? ReadMode.ShaderProgramTable : ReadMode.Full, out _, out _);
 
         // Return the owner field on a selective read. On fallback, return null and
         // supply the complete component for the caller's ordinary tree cache.
@@ -22,17 +22,25 @@ namespace ShaderConversion
             AssetsFileInstance assets, AssetFileInfo info, Dictionary<int, AssetTypeTemplateField> memberTemplates,
             out AssetTypeValueField fullTree)
         {
-            fullTree = Read(manager, assets, info, memberTemplates, ReadMode.ComponentOwner, out var owner);
+            fullTree = Read(manager, assets, info, memberTemplates, ReadMode.ComponentOwner, out var owner, out _);
             return owner;
         }
+
+        // A nonempty streamedWords segment belongs to the proof-only tree returned here.
+        internal static AssetTypeValueField ReadNativeAnimationClip(this AssetsManager manager,
+            AssetsFileInstance assets, AssetFileInfo info, Dictionary<int, AssetTypeTemplateField> memberTemplates,
+            out ArraySegment<byte> streamedWords)
+            => Read(manager, assets, info, memberTemplates, ReadMode.NativeAnimationClip, out _, out streamedWords);
 
         // AssetsTools.NET 3.0.5 GetBaseField allocates an 80 KiB transfer buffer per
         // object. Read into the bounded snapshot directly, retaining object-relative
         // alignment and releasing the shared reader before interpreting the tree.
         private static AssetTypeValueField Read(AssetsManager manager, AssetsFileInstance assets, AssetFileInfo info,
-            Dictionary<int, AssetTypeTemplateField> memberTemplates, ReadMode mode, out AssetTypeValueField owner)
+            Dictionary<int, AssetTypeTemplateField> memberTemplates, ReadMode mode, out AssetTypeValueField owner,
+            out ArraySegment<byte> streamedWords)
         {
             owner = null;
+            streamedWords = default;
             if (info.IsReplacerPreviewable)
                 return manager.GetBaseField(assets, info);
 
@@ -84,6 +92,12 @@ namespace ShaderConversion
                 {
                     owner = template.Children[0].MakeValue(reader, references);
                     return null;
+                }
+                else if (mode == ReadMode.NativeAnimationClip && !file.Header.Endianness && BitConverter.IsLittleEndian
+                    && template.Type == "AnimationClip")
+                {
+                    var clip = StreamedAnimationClipReader.Read(template, reader, references, bytes, out streamedWords);
+                    if (clip != null) return clip;
                 }
                 return template.MakeValue(reader, 0L, references);
             }

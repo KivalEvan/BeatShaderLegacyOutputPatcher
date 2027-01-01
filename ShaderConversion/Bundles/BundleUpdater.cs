@@ -61,7 +61,8 @@ namespace ShaderConversion
                 MaximumInputBytes = source.MaximumInputBytes,
                 MaximumDecompressedBundleBytes = source.MaximumDecompressedBundleBytes,
                 PreferNativeUrp = source.PreferNativeUrp, AllowNativeUrpCameraDepth = source.AllowNativeUrpCameraDepth,
-                PreferOriginalPlayerCamera = source.PreferOriginalPlayerCamera
+                PreferOriginalPlayerCamera = source.PreferOriginalPlayerCamera,
+                ProgramCompressionCache = source.ProgramCompressionCache
             };
             if (shaders.MaximumInputBytes <= 0 || shaders.MaximumDecompressedBundleBytes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(options), "Resource limits must be positive.");

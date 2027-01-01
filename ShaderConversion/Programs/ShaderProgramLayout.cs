@@ -204,7 +204,7 @@ namespace ShaderConversion
         internal void WriteViews(IReadOnlyList<ReadOnlyMemory<byte>> programs)
         {
             ValidateReplacementSize(programs);
-            WriteEncoded(UnityProgramTable.Compress(BuildUncompressed(programs)));
+            WriteEncoded(UnityProgramTable.CompressOwned(BuildUncompressed(programs), ShaderProgramCompressionCache.Current));
         }
 
         // Only standalone structural conversion can hold a private tree with

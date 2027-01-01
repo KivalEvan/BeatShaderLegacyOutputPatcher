@@ -757,7 +757,7 @@ namespace ShaderConversion
         }
 
         internal static ProgramBlob Encode(IReadOnlyList<byte[]> programs, int entrySize)
-            => Compress(BuildUncompressed(programs, entrySize));
+            => CompressOwned(BuildUncompressed(programs, entrySize), ShaderProgramCompressionCache.Current);
 
         internal static byte[] BuildUncompressed(IReadOnlyList<byte[]> programs, int entrySize)
             => BuildUncompressedViews(new ProgramEntries(programs), entrySize);
@@ -782,7 +782,16 @@ namespace ShaderConversion
             return raw;
         }
 
-        internal static ProgramBlob Compress(byte[] raw)
+        // The caller relinquishes the freshly serialized table. Only the packed result escapes.
+        internal static ProgramBlob CompressOwned(byte[] raw, ShaderProgramCompressionCache cache)
+        {
+            if (cache != null && cache.TryGet(raw, out var cached)) return cached;
+            var result = Compress(raw);
+            cache?.Remember(raw, result.Compressed);
+            return result;
+        }
+
+        private static ProgramBlob Compress(byte[] raw)
         {
             int maximumCompressedLength = LZ4Codec.MaximumOutputSize(raw.Length);
             RequireLimit(maximumCompressedLength > 0, "Unable to size compressed shader program table");

@@ -160,7 +160,7 @@ namespace ShaderConversion
             options = options ?? new BundleConversionOptions();
             var limits = new BundleConversionOptions { AddUrpTags = options.AddUrpTags, AllowPartialConversion = options.AllowPartialConversion, MaximumInputBytes = options.MaximumInputBytes, MaximumDecompressedBundleBytes = options.MaximumDecompressedBundleBytes,
                 PreferNativeUrp = options.PreferNativeUrp, AllowNativeUrpCameraDepth = options.AllowNativeUrpCameraDepth,
-                PreferOriginalPlayerCamera = options.PreferOriginalPlayerCamera };
+                PreferOriginalPlayerCamera = options.PreferOriginalPlayerCamera, ProgramCompressionCache = options.ProgramCompressionCache };
             if (limits.MaximumInputBytes <= 0 || limits.MaximumDecompressedBundleBytes <= 0) throw new ArgumentOutOfRangeException(nameof(options), "Resource limits must be positive.");
             return limits;
         }
@@ -174,6 +174,8 @@ namespace ShaderConversion
             BundleUpdateOptions update = null, StandaloneScene scene = null, bool overlapShaderTables = false)
         {
             using var measurement = ConversionMeasurements.BeginSpan("conversion.standalone");
+            var compressionCache = options.ProgramCompressionCache;
+            using var compressionScope = new ShaderProgramCompressionCache.Scope(compressionCache);
             int renamed = 0;
             bool convertShaders = update?.ConvertShaders ?? true;
 
@@ -310,7 +312,7 @@ namespace ShaderConversion
                                 var raw = rewrite.DeferredProgramTable.BuildUncompressed(rewrite.OutputProgramViews);
                                 ConversionMeasurements.Add("compression.shader-table.deferred-tables");
                                 ConversionMeasurements.Add("compression.shader-table.deferred-input-bytes", raw.LongLength);
-                                pending.Enqueue((info, prepared, Task.Run(() => CompressShaderTable(raw), token), inputBytes));
+                                pending.Enqueue((info, prepared, Task.Run(() => CompressShaderTable(raw, compressionCache), token), inputBytes));
                                 pendingEncodes++;
                                 pendingInputBytes += inputBytes;
                             }
@@ -554,10 +556,10 @@ namespace ShaderConversion
             }
         }
 
-        private static ProgramBlob CompressShaderTable(byte[] raw)
+        private static ProgramBlob CompressShaderTable(byte[] raw, ShaderProgramCompressionCache cache)
         {
             using var measurement = ConversionMeasurements.BeginSpan("compression.shader-table.worker");
-            return UnityProgramTable.Compress(raw);
+            return UnityProgramTable.CompressOwned(raw, cache);
         }
 
         private static AssetsFileInstance ReadAssetsFile(AssetsManager manager, BundleFileInstance bundle, int index)

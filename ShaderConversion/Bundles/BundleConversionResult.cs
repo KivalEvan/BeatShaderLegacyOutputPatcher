@@ -7,6 +7,9 @@ namespace ShaderConversion
     /// <summary>Configuration for the verified Unity 6000.3 / URP 17.3 D3D11 target.</summary>
     public sealed class BundleConversionOptions
     {
+        /// <summary>Optional caller-owned cache for repeated HC9 program tables within a batch. Disabled by default.</summary>
+        public ShaderProgramCompressionCache ProgramCompressionCache { get; set; }
+
         /// <summary>Whether to add UniversalPipeline and SRPDEFAULTUNLIT tags when neither tag already exists. Default: false.</summary>
         /// <remarks>Tags are optional routing metadata, not evidence that shader conversion succeeded. Existing tags are preserved when false.</remarks>
         public bool AddUrpTags { get; set; }

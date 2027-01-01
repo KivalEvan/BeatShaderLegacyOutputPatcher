@@ -40,6 +40,22 @@ byte[] convertedBytes = conversion.BundleBytes;
 
 `ConvertAsync` snapshots the input and options before returning the task. The synchronous `Convert` entry point runs on the caller's thread. Both can compress eligible shader program tables on up to two workers per invocation. Each invocation owns its readers and state, applies results in archive order and joins its workers before returning a result. Cancellation is checked between stages and can wait for running compression calls to finish. Both entry points use bundle contents to select conversion. A loaded Unity `Shader` lacks the necessary serialized records.
 
+### Converting a batch
+
+When several bundles share shaders, reuse a caller-owned cache for the batch. The default is no cache.
+
+```csharp
+using var cache = new ShaderProgramCompressionCache();
+var options = new BundleConversionOptions { ProgramCompressionCache = cache };
+foreach (byte[] source in bundles)
+{
+    var result = await BundleConverter.ConvertAsync(source, options);
+    HandleResult(result);
+}
+```
+
+Only byte-identical serialized program tables can reuse HC9 output. Every conversion still performs its own validation and owns its output. The cache accepts tables from 16 KiB through 4 MiB and retains at most 128 entries and 32 MiB of combined raw and compressed data. Concurrent calls can share it. Disposal releases the entries and turns subsequent accesses into uncached compression.
+
 ### Direct loading
 
 Call `BundleConverter.ConvertForDirectLoad` on your preparation worker if your mod only accepts complete conversions with no extra shader runtime services. It verifies the complete output archive and preserves non-Shader objects. For a conversion admitted by this route, the returned bytes match ordinary conversion for the same route. The caller still owns native loading and rendering verification.

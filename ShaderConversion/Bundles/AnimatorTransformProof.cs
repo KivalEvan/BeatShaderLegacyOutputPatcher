@@ -1058,7 +1058,7 @@ namespace ShaderConversion
             IReadOnlyList<BindingTarget> animatorDescendants)
         {
             if (info.ByteSize > MaximumTypedObjectBytes) throw new ProofRejected("AnimationClip exceeds the bounded typed-read size.");
-            var clip = reader.Tree(info);
+            var clip = reader.NativeAnimationClip(info, out var streamedWords);
             bool legacyBinding = reader.UnityVersion.StartsWith("2018.1.", StringComparison.Ordinal)
                 || reader.UnityVersion.StartsWith("2018.2.", StringComparison.Ordinal);
             if (legacyBinding)
@@ -1207,11 +1207,11 @@ namespace ShaderConversion
             if (mappings.Count != 0 && referenceChannels == null)
                 throw new ProofRejected("AnimationClip has unused object-reference mappings.");
             ValidateClipPointers(clip, mappingField, scriptSlots);
-            ValidateNativeTransformClip(clip, bindings, curveComponents, legacyBinding, referenceChannels, mappings.Count);
+            ValidateNativeTransformClip(clip, streamedWords, bindings, curveComponents, legacyBinding, referenceChannels, mappings.Count);
             return new AnimatorTransformClipProof(info.PathId, String(Field(clip, "m_Name")), bindings, events.Count != 0, requirements);
         }
 
-        private static void ValidateNativeTransformClip(AssetTypeValueField clip,
+        private static void ValidateNativeTransformClip(AssetTypeValueField clip, ArraySegment<byte> streamedWords,
             IReadOnlyList<AnimatorTransformBindingProof> bindings, int curveComponents, bool legacyBinding,
             HashSet<int> referenceChannels, int mappingCount)
         {
@@ -1219,11 +1219,12 @@ namespace ShaderConversion
             var nativeClip = Field(Field(muscle, "m_Clip"), "data");
             var streamed = Field(nativeClip, "m_StreamedClip");
             int streamedCurves = checked((int)Number(Field(streamed, "curveCount")));
-            var streamedData = ArrayItems(Field(streamed, "data"));
+            var streamedItems = ArrayItems(Field(streamed, "data"));
+            var streamedData = new StreamedCurveWords(streamedItems, streamedWords);
             var constants = ArrayItems(Field(Field(nativeClip, "m_ConstantClip"), "data"));
             if (streamedCurves < 0 || streamedCurves > curveComponents || constants.Count != curveComponents - streamedCurves
                 || streamedData.Count > MaximumStreamedCurveWords
-                || streamedData.Any(value => value.Value == null || value.Value.ValueType != AssetValueType.UInt32))
+                || streamedWords.Array == null && streamedItems.Any(value => value.Value == null || value.Value.ValueType != AssetValueType.UInt32))
                 throw new ProofRejected("AnimationClip streamed curve count or dense sample payload is unsupported.");
             var denseClip = Field(nativeClip, "m_DenseClip");
             if (Number(Field(denseClip, "m_CurveCount")) != 0
@@ -1295,7 +1296,23 @@ namespace ShaderConversion
                 throw new ProofRejected("AnimationClip object-reference index is outside its local mapping table.");
         }
 
-        private static void ValidateMixedStreamFrames(IReadOnlyList<AssetTypeValueField> words, int streamedCurves,
+        private readonly struct StreamedCurveWords
+        {
+            private readonly List<AssetTypeValueField> fields;
+            private readonly ArraySegment<byte> bytes;
+
+            internal StreamedCurveWords(List<AssetTypeValueField> fields, ArraySegment<byte> bytes)
+            {
+                this.fields = fields;
+                this.bytes = bytes;
+            }
+
+            internal int Count => bytes.Array == null ? fields.Count : bytes.Count / sizeof(uint);
+            internal uint this[int index] => bytes.Array == null ? Unsigned(fields[index])
+                : BitConverter.ToUInt32(bytes.Array, bytes.Offset + index * sizeof(uint));
+        }
+
+        private static void ValidateMixedStreamFrames(StreamedCurveWords words, int streamedCurves,
             HashSet<int> referenceChannels, int mappingCount)
         {
             // Frame header is time and key count. Each key has a scalar index and four coefficient words.
@@ -1306,8 +1323,8 @@ namespace ShaderConversion
             uint previousTime = 0;
             while (cursor + 2 <= words.Count)
             {
-                uint rawTime = Unsigned(words[cursor++]);
-                uint keys = Unsigned(words[cursor++]);
+                uint rawTime = words[cursor++];
+                uint keys = words[cursor++];
                 if (rawTime == infinity && keys == 0 && cursor == words.Count && seen == streamedCurves)
                     return;
                 if ((rawTime & 0x7fffffff) >= infinity || keys == 0 || keys > 2 * streamedCurves
@@ -1322,16 +1339,16 @@ namespace ShaderConversion
                 uint previousIndex = uint.MaxValue;
                 for (int i = 0; i < keys; i++)
                 {
-                    uint index = Unsigned(words[cursor]);
+                    uint index = words[cursor];
                     if (index >= streamedCurves)
                         throw new ProofRejected("AnimationClip stream points outside its curve range.");
                     if (referenceChannels != null && referenceChannels.Contains((int)index))
                     {
                         // Object curves are stepped. A polynomial could produce an invalid index between keys.
                         for (int k = 1; k < keyWords - 1; k++)
-                            if ((Unsigned(words[cursor + k]) & 0x7fffffffu) != 0)
+                            if ((words[cursor + k] & 0x7fffffffu) != 0)
                                 throw new ProofRejected("AnimationClip object-reference key must use step interpolation.");
-                        var sample = new CurveWord { Bits = Unsigned(words[cursor + keyWords - 1]) };
+                        var sample = new CurveWord { Bits = words[cursor + keyWords - 1] };
                         ValidateReferenceIndex(sample.Value, mappingCount);
                     }
                     if (lastFrameByCurve[index] == frame)
@@ -1340,11 +1357,11 @@ namespace ShaderConversion
                         // Preserve both polynomials in their original order. The fourth
                         // coefficient is the value at this frame and must agree exactly.
                         if (frame == 1 || index != previousIndex
-                            || Unsigned(words[cursor - 1]) != Unsigned(words[cursor + keyWords - 1]))
+                            || words[cursor - 1] != words[cursor + keyWords - 1])
                             throw new ProofRejected("AnimationClip has conflicting or nonadjacent keys for one curve.");
                         for (int k = 1; k < keyWords; k++)
-                            if ((Unsigned(words[cursor - keyWords + k]) & 0x7fffffff) >= infinity
-                                || (Unsigned(words[cursor + k]) & 0x7fffffff) >= infinity)
+                            if ((words[cursor - keyWords + k] & 0x7fffffff) >= infinity
+                                || (words[cursor + k] & 0x7fffffff) >= infinity)
                                 throw new ProofRejected("AnimationClip has non-finite paired curve coefficients.");
                         previousIndex = uint.MaxValue; // A third occurrence is not a pair.
                     }
@@ -1548,6 +1565,8 @@ namespace ShaderConversion
             private readonly Func<long, AssetFileInfo> lookup;
             private readonly Dictionary<long, PPtr> projectedOwners = new Dictionary<long, PPtr>();
             private readonly Dictionary<long, AssetTypeValueField> trees = new Dictionary<long, AssetTypeValueField>();
+            // A projected clip has an empty array field paired with raw words. Only the native proof reads it.
+            private Dictionary<long, (AssetTypeValueField Tree, ArraySegment<byte> Words)> nativeClips;
             // Proof reads only inspect fields. Trees in this member can share template nodes.
             private readonly Dictionary<int, AssetTypeTemplateField> templates = new Dictionary<int, AssetTypeTemplateField>();
             private long typedObjectBytes;
@@ -1580,9 +1599,9 @@ namespace ShaderConversion
                     throw new ProofRejected("Serialized object is absent or exceeds the bounded typed-read size.");
                 if (trees.TryGetValue(info.PathId, out tree)) return true;
 
-                // A later material or activation check can require the full component.
-                // Count its serialized payload only once against the member budget.
-                if (!projectedOwners.ContainsKey(info.PathId))
+                // A subsequent check can need the full object. Count a successfully
+                // projected payload only once against the member budget.
+                if (!projectedOwners.ContainsKey(info.PathId) && nativeClips?.ContainsKey(info.PathId) != true)
                 {
                     typedObjectBytes = checked(typedObjectBytes + info.ByteSize);
                     if (typedObjectBytes > MaximumTypedMemberBytes)
@@ -1594,7 +1613,30 @@ namespace ShaderConversion
             internal AssetTypeValueField Tree(AssetFileInfo info)
             {
                 if (!TryGetTree(info, out var tree))
+                {
                     trees.Add(info.PathId, tree = manager.ReadObjectTree(assets, info, templates));
+                    nativeClips?.Remove(info.PathId);
+                }
+                return tree;
+            }
+
+            internal AssetTypeValueField NativeAnimationClip(AssetFileInfo info, out ArraySegment<byte> streamedWords)
+            {
+                streamedWords = default;
+                if (TryGetTree(info, out var tree)) return tree;
+                if (nativeClips != null && nativeClips.TryGetValue(info.PathId, out var clip))
+                {
+                    streamedWords = clip.Words;
+                    return clip.Tree;
+                }
+
+                tree = manager.ReadNativeAnimationClip(assets, info, templates, out streamedWords);
+                if (streamedWords.Array == null) trees.Add(info.PathId, tree);
+                else
+                {
+                    nativeClips ??= new Dictionary<long, (AssetTypeValueField, ArraySegment<byte>)>();
+                    nativeClips.Add(info.PathId, (tree, streamedWords));
+                }
                 return tree;
             }
 
