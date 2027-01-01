@@ -232,7 +232,7 @@ namespace ShaderConversion
                 foreach (var field in buffer.Fields)
                 {
                     if (field.Rows == 1 && field.ArrayElements == 0 && BundleConverter.IsPackedMeshUserGlobal(field.BindingName)) continue;
-                    // A mixed globals bank can contain material controls alongside chart values.
+                    // A mixed globals bank can contain material controls alongside global values.
                     // Only the material declaration can establish their shape and ownership.
                     if (exclusiveMeshMaterials && (field.BindingName is "_Alpha" or "_Bloom" or "_Cutout" or "_Color") &&
                         field.Rows == 1 && field.ArrayElements == 0 && field.UnityNumericType == 0 && field.StructureName == null &&

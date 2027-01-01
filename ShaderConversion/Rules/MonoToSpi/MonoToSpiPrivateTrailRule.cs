@@ -110,7 +110,7 @@ namespace ShaderConversion
                             && envelope.Keywords.SequenceEqual(keys) && envelope.LocalKeywords.Length == 0, "Private trail metadata/envelope mismatch");
                         RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[(int)index]), "Original private trail envelope cannot round-trip");
                         // Complete metadata/envelope agreement must precede every edit.
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Original private trail binding mismatch");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Original private trail binding mismatch");
                         Plan(record, vertex, p, Name);
                     }
                 }
@@ -307,7 +307,7 @@ namespace ShaderConversion
                         AppendKeywords(record, p == 0 ? new[] { spi, marker } : new[] { marker });
                         SetNumber(Field(record, "m_BlobIndex"), output.Count);
                         if (p == 0) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | 1L << 11 | (vertex ? 1L << 21 : 0));
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Added private trail bindings disagree");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Added private trail bindings disagree");
                         output.Add(envelope.Encode()); records.Add(record); conversions.Add(converted.Report);
                     }
                     ReplaceArray(array, records);

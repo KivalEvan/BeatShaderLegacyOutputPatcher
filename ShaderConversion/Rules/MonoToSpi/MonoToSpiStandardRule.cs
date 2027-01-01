@@ -139,7 +139,7 @@ namespace ShaderConversion
                             RequireValid(envelope.Version == 201806140 && envelope.ProgramType == (vertex ? 15 : 17) && envelope.Keywords.SequenceEqual(keys)
                                 && envelope.LocalKeywords.SequenceEqual(localKeys), "Original MONO Standard metadata/envelope mismatch");
                             RequirePreserved(envelope.Encode().AsSpan().SequenceEqual(source.Layout.TargetProgramViews[(int)index].Span), "Original MONO Standard envelope cannot round-trip");
-                            RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Original MONO Standard binding mismatch");
+                            UnityBindings.ValidateUnchanged(envelope, record, Name, "Original MONO Standard binding mismatch");
                             ps.Stages.Add(new StageSource { Record = record, Vertex = vertex,
                                 Profile = MonoToSpiStandardProfile.Create(record, vertex, mode == "SHADOWCASTER", version, pass, Name, properties, s, p, source.LinearFog) });
                         }
@@ -299,7 +299,7 @@ namespace ShaderConversion
                         envelope.Dxbc = converted.Program; envelope.Keywords = envelope.Keywords.Concat(shadow ? new[] { Compatibility } : new[] { Spi, Compatibility }).ToArray();
                         AppendKeywords(record, shadow ? new[] { marker } : new[] { spi, marker }); SetNumber(Field(record, "m_BlobIndex"), output.Count);
                         if (!shadow) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | 1L << 11 | (vertex ? 1L << 21 : 0));
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Added Standard bindings disagree");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Added Standard bindings disagree");
                         stage.Added = converted.Program; stage.Report = converted.Report; output.Add(envelope.Encode()); records.Add(record); reports.Add(converted.Report);
                         foreach (var buffer in profile.Buffers) buffers[buffer.BindingName] = buffer;
                         requirements.AddRange(profile.Requirements);

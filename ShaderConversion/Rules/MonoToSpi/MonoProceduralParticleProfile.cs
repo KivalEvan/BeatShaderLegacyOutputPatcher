@@ -126,8 +126,7 @@ namespace ShaderConversion
                             && envelope.LocalKeywords.SequenceEqual(Items(record, "m_LocalKeywordIndices").Select(k => Name(Number(k)))),
                             "Original MONO particle metadata/envelope selector mismatch");
                         RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[blob]), "Original MONO particle envelope cannot round-trip");
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>(), qualified.Plan.ProceduralParticle)
-                            .SequenceEqual(envelope.Bindings), "Original MONO particle metadata/envelope binding mismatch");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Original MONO particle metadata/envelope binding mismatch", qualified.Plan.ProceduralParticle);
                         return qualified;
                     }).ToArray();
                 }

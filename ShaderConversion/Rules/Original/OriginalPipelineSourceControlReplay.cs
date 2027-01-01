@@ -81,7 +81,7 @@ namespace ShaderConversion
                         && program.LocalKeywords.SequenceEqual(local), "Original pipeline replay source metadata/envelope differs");
                     var layout = OriginalSpiPipelineSourceLayout.Read(record, Name, stage.Item2, global.Contains("STEREO_INSTANCING_ON"),
                         global.Contains("INSTANCING_ON"), global.Contains("PROCEDURAL_INSTANCING_ON"), program.Dxbc);
-                    RequirePreserved(UnityBindings.Rewrite(program, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(program.Bindings),
+                    UnityBindings.ValidateUnchanged(program, record, Name,
                         "Original pipeline replay native bindings differ");
                     entries.Add(new Entry { Record = record, Program = program, Index = index, Stage = stage.Item2,
                         Tier = checked((int)Number(record, "m_ShaderHardwareTier")), Model = program.ProgramType % 2 == 0 ? 5 : 4,

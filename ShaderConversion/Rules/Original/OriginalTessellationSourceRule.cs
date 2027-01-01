@@ -106,7 +106,7 @@ namespace ShaderConversion
                             var v = new Variant { Record = record, Array = array, Stage = stage.Item2, Index = index, Global = global, Local = local, Stereo = global.Any(i => Name(i) == Sps) };
                             var envelope = envelopes[index];
                             RequireValid(envelope.ProgramType == Number(record, "m_GpuProgramType") && envelope.Keywords.SequenceEqual(global.Select(Name)) && envelope.LocalKeywords.SequenceEqual(local.Select(Name)), "Original tessellation source metadata/envelope mismatch");
-                            RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Original tessellation source native bindings changed");
+                            UnityBindings.ValidateUnchanged(envelope, record, Name, "Original tessellation source native bindings changed");
                             Require(Number(record, "m_ShaderHardwareTier") >= 0 && Number(record, "m_ShaderHardwareTier") <= 3, "Original tessellation source hardware tier is unsupported");
                             v.Plan = Plan(v, Name, version, pass, properties, envelope.Dxbc);
                             if (tessellation)

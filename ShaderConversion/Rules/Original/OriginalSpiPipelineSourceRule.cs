@@ -123,8 +123,8 @@ namespace ShaderConversion
                         Require(!procedural || ShaderSerializationSchema.ProceduralInstancing(pass), "Original pipeline procedural selector lacks its retained pass capability");
                         v.Layout = OriginalSpiPipelineSourceLayout.Read(record, Name, v.Stage, v.Stereo, global.Contains("INSTANCING_ON"), procedural, envelope.Dxbc);
                         var resource = v.Layout.Structured == null ? null : new OriginalProceduralParticleInstancingPlan(v.Layout.Plan.BaseBuffer.Value, false, false, v.Stereo);
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>(), resource).SequenceEqual(envelope.Bindings),
-                            "Original pipeline native binding bytes differ"); variants.Add(v);
+                        UnityBindings.ValidateUnchanged(envelope, record, Name,
+                            "Original pipeline native binding bytes differ", resource); variants.Add(v);
                     }
                     foreach (int stage in chain)
                     {

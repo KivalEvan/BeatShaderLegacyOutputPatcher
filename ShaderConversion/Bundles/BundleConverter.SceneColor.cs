@@ -49,9 +49,12 @@ namespace ShaderConversion
             internal MissingAuxiliaryShadowProfile ShadowProfile;
             internal DirectionalLightingPlan Directional;
             internal TextScalePlan TextScale;
+            internal AssetTypeValueField InputArchive;
+            internal Dictionary<string, long> InputAddresses;
             private readonly SortedDictionary<long, AssetTypeValueField> shadowCandidates = new SortedDictionary<long, AssetTypeValueField>();
             internal void ExcludeFullscreen(long shader)
             {
+                cameraCandidates?.Remove(shader);
                 if (shader == trailShader) CheckTrailQueue = false;
                 TextScale?.Exclude(shader);
                 eyeCandidates.Remove(shader);
@@ -107,6 +110,7 @@ namespace ShaderConversion
             internal bool AllowBlitDepth;
             internal HashSet<long> BlitDepthReaders;
             internal StereoRenderingInputs ReservedInputs { get; private set; }
+            internal bool NativeUrpOnly { get; private set; }
             internal bool Contains(long id) => records.ContainsKey(id);
             internal void RecordMaterialReference(long id)
             {
@@ -114,12 +118,14 @@ namespace ShaderConversion
             }
 
             internal void Read(AssetsManager manager, AssetsFileInstance assets, MemberSnapshot member, CancellationToken token,
-                IReadOnlyDictionary<long, AssetTypeValueField> originals = null)
+                IReadOnlyDictionary<long, AssetTypeValueField> originals = null, bool preferNativeUrp = false)
             {
                 // Standalone conversion can already have staged replacements. Always
                 // qualify aliases and UsePass siblings against the same source trees.
+                var templates = originals == null ? new Dictionary<int, AssetTypeTemplateField>() : null;
+                using var fingerprints = ShaderSerializationSchema.ReuseOwnedTemplateFingerprints();
                 AssetTypeValueField Source(long id) => originals != null ? originals[id]
-                    : manager.GetBaseField(assets, assets.file.GetAssetInfo(id));
+                    : manager.ReadObjectTree(assets, assets.file.GetAssetInfo(id), templates);
 
                 if (AdditionalForeground != null && (assets.file.GetAssetsOfType(AssetClassID.Camera).Count != 0 ||
                     assets.file.GetAssetsOfType(AssetClassID.ReflectionProbe).Count != 0 ||
@@ -130,26 +136,29 @@ namespace ShaderConversion
                 var packedShaders = new List<long>();
                 var externals = ShadowProfile == null ? null :
                     assets.file.Metadata.Externals.Select(e => e.PathName.Replace('\\', '/')).ToArray();
-                foreach (var info in assets.file.GetAssetsOfType(AssetClassID.Shader))
+                var shaders = assets.file.GetAssetsOfType(AssetClassID.Shader);
+                var nativeShaders = preferNativeUrp ? new NativeUrpShaders() : null;
+                foreach (var info in shaders)
                 {
                     token.ThrowIfCancellationRequested();
-                    var shader = originals != null ? originals[info.PathId] : manager.GetBaseField(assets, info);
+                    var shader = originals != null ? originals[info.PathId] : manager.ReadObjectTree(assets, info, templates);
                     Require(ShaderSerializationSchema.TryRead(shader, out var schema), "Unrecognized serialized shader");
                     if (schema.IsPlayer) packedShaders.Add(info.PathId);
                     var form = Field(shader, "m_ParsedForm");
-                    foreach (var prop in Items(Field(form, "m_PropInfo"), "m_Props")) properties.Add(Text(prop, "m_Name"));
-                    TextScale?.Consider(info.PathId, form);
-                    foreach (var pair in ShaderSerializationSchema.NonModifiableTextures(shader)) properties.Add(Text(pair, "first"));
                     var subs = Items(form, "m_SubShaders");
+                    bool native = nativeShaders?.Observe(info.PathId, shader, form, subs, schema.IsPlayer) == true;
+                    if (!native) TextScale?.Consider(info.PathId, form);
+                    foreach (var prop in Items(Field(form, "m_PropInfo"), "m_Props")) properties.Add(Text(prop, "m_Name"));
+                    foreach (var pair in ShaderSerializationSchema.NonModifiableTextures(shader)) properties.Add(Text(pair, "first"));
                     Directional?.ObserveLayeredShaderTags(subs);
                     if (CheckTrailQueue)
-                        foreach (var sub in subs) ObserveTrailQueue(info.PathId, sub, subs.Count == 1 && !schema.IsPlayer);
-                    bool canProduce = DiscoverLayers && !schema.IsPlayer;
+                        foreach (var sub in subs) ObserveTrailQueue(info.PathId, sub, !native && subs.Count == 1 && !schema.IsPlayer);
+                    bool canProduce = !native && DiscoverLayers && !schema.IsPlayer;
                     if ((canProduce || HasForeground || LateParticles) && subs.Count == 1)
                         ObserveLayerShader(info.PathId, subs[0], canProduce);
-                    bool eligible = repairStaticEyes && !schema.IsPlayer && subs.Count == 1;
+                    bool eligible = !native && repairStaticEyes && !schema.IsPlayer && subs.Count == 1;
                     bool originalMono = false;
-                    var requested = schema.IsPlayer ? StereoProgramRepairs.None : Repairs;
+                    var requested = native || schema.IsPlayer ? StereoProgramRepairs.None : Repairs;
                     foreach (var sub in subs)
                     {
                         var passes = Items(sub, "m_Passes");
@@ -215,6 +224,7 @@ namespace ShaderConversion
                             });
                         }
                     }
+                    if (native) continue;
                     if (Directional != null && sharedViewport && repairStaticEyes && !member.Endianness && !schema.IsPlayer &&
                         records.TryGetValue(info.PathId, out var color) && color.Index == 0 &&
                         (!color.Unnamed || Directional.CanProjectUnlit) &&
@@ -238,6 +248,7 @@ namespace ShaderConversion
                         TryOmitMissingAuxiliaryShadow(shader, ShadowProfile, externals))
                         shadowCandidates.Add(info.PathId, shader);
                 }
+                NativeUrpOnly = nativeShaders?.Covers(assets.file, member, shaders.Count, token) == true;
                 // Keep the ordinary material walk free of trail queue lookups.
                 if (trailShader == 0) CheckTrailQueue = false;
                 if (records.Count != 0 && packedShaders.Count != 0)
@@ -315,6 +326,17 @@ namespace ShaderConversion
                     Directional.SpotResourceFileId = 0;
                 if (Reserved(StereoBlitResult.FullscreenCameraBuffer))
                     ReservedInputs |= StereoRenderingInputs.FullscreenCamera;
+                if (SceneCamera)
+                {
+                    if (Reserved(StereoBlitResult.SceneCameraBuffer))
+                        ReservedInputs |= StereoRenderingInputs.SceneCamera;
+                    foreach (var mention in mentions)
+                        if (StereoBlitRule.IsSceneMatrix(mention.Key))
+                            (cameraCandidates ??= new SortedSet<long>()).UnionWith(mention.Value);
+                    if (nativeShaders != null) cameraCandidates?.ExceptWith(nativeShaders.Tagged);
+                    if (cameraCandidates?.Count > 0 && PackedShaderReservesAlias(StereoBlitResult.SceneCameraBuffer))
+                        cameraCandidates = null;
+                }
                 if (Directional != null && (Reserved(DirectionalLightingPlan.BufferName) || Reserved(DirectionalLightingPlan.ColorName)))
                     ReservedInputs |= StereoRenderingInputs.DirectionalLighting;
                 if (Directional != null && StereoDirectionalLightingRequirement.PunctualNames.Any(Reserved))
@@ -509,11 +531,11 @@ namespace ShaderConversion
                 return (long)basis + offset;
             }
 
-            internal void RecordOwner(long id, long materialId, AssetTypeValueField material, bool chartSkybox)
+            internal void RecordOwner(long id, long materialId, AssetTypeValueField material, bool declaredSkybox)
             {
                 TextScale?.Record(id, materialId, material);
                 if (Prefix != null) RecordPrefixMaterial(id, materialId, material);
-                Directional?.RecordMaterial(id, materialId, material, chartSkybox);
+                Directional?.RecordMaterial(id, materialId, material, declaredSkybox);
                 if (!records.TryGetValue(id, out var c)) return;
                 ++c.Owners;
                 bool enabled = true;
@@ -524,7 +546,7 @@ namespace ShaderConversion
                 {
                     int queue = RenderQueue(Number(material, "m_CustomRenderQueue"), c.Queue);
                     Require(queue >= 0, "Unknown scene-color reader queue");
-                    if (LateParticles && (queue != 3000 || chartSkybox || Overrides(material))) c.OtherOwner = true;
+                    if (LateParticles && (queue != 3000 || declaredSkybox || Overrides(material))) c.OtherOwner = true;
                     if (queue >= FirstTransparent) firstLateReader = Math.Min(firstLateReader, queue);
                     else
                     {

@@ -168,8 +168,7 @@ namespace ShaderConversion
             var structured = layout.Plan.StructuredBufferRegister.HasValue
                 ? new OriginalProceduralParticleInstancingPlan(layout.Plan.BaseBuffer.Value, false, false, layout.Plan.Stereo)
                 : null;
-            RequirePreserved(UnityBindings.Rewrite(program, record, name, new BufferBindingEdit[0], new HashSet<string>(), structured)
-                .SequenceEqual(program.Bindings), "Original procedural SPI native bindings cannot round-trip");
+            UnityBindings.ValidateUnchanged(program, record, name, "Original procedural SPI native bindings cannot round-trip", structured);
         }
 
         internal static OriginalUnadmittedNativeBuffer Read(AssetTypeValueField group, Func<long, string> name, string version)

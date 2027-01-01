@@ -14,15 +14,15 @@ BSLOP can run in a tool or inside a mod while a level loads. It inspects the ori
 
 BSLOP adapts the bundle to the current game. If a new game version changes how its own objects render, leave that behavior intact. Record the difference separately when [comparing versions](verification/release-cases.md).
 
-**Prefab mods** can [prepare a saber, note, wall or environment](docs/RENDERING.md#prepare-before-loading) from the original bundle in one call. The Unity adapter shares the scene planner's checks for [static mesh passes](docs/RENDERING.md#static-mesh-scene-inputs). Beat Shader Runtime can supply camera inputs to eligible draws without a chart.
+**Prefab mods** can [prepare a saber, note, wall or environment](docs/RENDERING.md#prepare-before-loading) when they need to control individual renderers. The Unity adapter shares the scene planner’s [static mesh checks](docs/RENDERING.md#static-mesh-scene-inputs).
 
-**Vivify** uses the [chart-aware loader](Integrations/Vivify/README.md#which-bundle-loads) for Windows 2021 bundles. It verifies the original checksum, prepares the selected chart in memory and leaves the map files untouched. Vivify and other mods that own a renderer feature can request scene inputs from [ShaderConversion.URP](ShaderConversion.URP/README.md).
+**Mods that load a whole bundle** can use [`CompatibleAssetBundle`](ShaderConversion.URP/README.md#load-a-bundle) with a file, byte array or stream. Each has a synchronous and asynchronous entry point. The shared library checks the original CRC when supplied, preserves native URP shaders and supplies scene inputs for converted shaders. [Vivify](Integrations/Vivify/README.md#which-bundle-loads) uses the checked file call. [CustomSabersLite](Integrations/CustomSabersLite/README.md) uses the same library through SabersCore for legacy `.saber` files and `.whacker` streams. Native `.saber2` stays on SabersCore’s own loader.
 
 **0.1.0 · experimental** · Runtime target **Beat Saber 1.47.0** (build 38915), Unity 6000.3.19f1, URP 17.3 with Render Graph, Windows Direct3D 11. Shader coverage depends on the compiled programs, serialized layout and available inputs.
 
 [Conversion coverage](docs/COVERAGE.md) · [Architecture](docs/ARCHITECTURE.md) · [Conversion pipeline](docs/CONVERSION.md) · [Rendering pipeline](docs/RENDERING.md) · [Build from source](docs/DEVELOPMENT.md) · [Verification](verification/README.md)
 
-Start with the **portable converter** for an individual bundle. Mod authors can [choose a loading path](#choose-an-integration) based on who owns the objects and cameras. For a Vivify chart, use the [Vivify integration](Integrations/Vivify/README.md) so the converter sees the actual effect order and texture bindings.
+Start with the **portable converter** for offline inspection. Mod authors can [choose a loading path](#choose-an-integration) based on whether they need a standard Unity bundle, per-renderer control or an explicit plan for their own draws.
 
 The repository contains source and tests. Building the Unity adapter, shared runtime or preview requires the [stereo depth shader setup](ShaderConversion.Unity/README.md#preview-depth-utility). The CLI, managed tests and Vivify integration build independently of that step.
 
@@ -53,12 +53,11 @@ flowchart TD
     Input["Original UnityFS bytes"] --> Tool["Convert for inspection"]
     Input --> Direct["Try direct loading"]
     Input --> Prepared["Prepare prefab inputs"]
-    Input --> Chart["Prepare with chart events"]
-    Chart --> Vivify["Vivify loads and schedules effects"]
-    Input --> Scene["Custom mod prepares a scene"]
-    Scene --> Shared["ShaderConversion.URP<br/>Requested camera inputs"]
-    Vivify --> Shared
-    Shared --> Views["Check each target view"]
+    Input --> Loader["Shared bundle loader"]
+    Loader --> Assets["Standard AssetBundle for Vivify or another mod"]
+    Loader --> Shared["ShaderConversion.URP<br/>Requested camera inputs"]
+    Assets --> Views["Check each target view"]
+    Shared --> Views
     Tool --> Report["Bytes and diagnostics"]
     Direct -->|Service-free| Load["Mod loads the archive"]
     Prepared -->|Load and bind| Host["Unity adapter and runtime host"]
@@ -69,8 +68,9 @@ flowchart TD
 | Goal | Start with |
 | --- | --- |
 | Convert or inspect a bundle in a tool | [`BundleConverter.ConvertAsync`](ShaderConversion/README.md#start-here) and the .NET Standard 2.0 libraries. |
-| Supply scene color, depth or lighting from a mod's own renderer feature | [Shared URP inputs](ShaderConversion.URP/README.md). Each mod keeps its own asset handles and shares the installed producer library. |
-| Load Windows 2021 Vivify scenes and fullscreen effects in Beat Saber 1.47 | [Vivify integration](Integrations/Vivify/README.md), [stereo preparation contract](docs/VIVIFY.md) and [scene limitations](docs/COVERAGE.md#what-still-blocks-a-load-or-draw). |
+| Load a bundle with automatic input management | [Shared URP loader](ShaderConversion.URP/README.md#load-a-bundle). Keep the bundle through the last draw or [transfer ownership to a prefab cache](ShaderConversion.URP/README.md#cache-an-extracted-prefab). |
+| Load legacy sabers in CustomSabersLite on Beat Saber 1.47 | [SabersCore integration](Integrations/CustomSabersLite/README.md) and its native URP controls. |
+| Use the loader with Windows 2021 Vivify scenes on Beat Saber 1.47 | [Vivify integration](Integrations/Vivify/README.md), [scene compatibility](docs/VIVIFY.md) and [limits](docs/COVERAGE.md#what-still-blocks-a-load-or-draw). |
 | Load only a complete conversion that needs no extra shader services | [`BundleConverter.ConvertForDirectLoad`](docs/CONVERSION.md#choosing-an-entry-point). A rejection can still qualify for a prepared route. |
 | Handle a bundle without shaders or explicitly strip serialized scripts | [`BundleUpdater`](ShaderConversion/Bundles/BundleUpdater.cs). Script removal is opt-in and cannot recreate the original behavior. |
 | Bind prepared prefab groups, manage camera registrations or handle partial rendering | [Integrate a consuming mod](RuntimeMod/README.md#prepared-consumer-flow) with the [Unity adapter](ShaderConversion.Unity/README.md#prepared-compatibility-groups). |
@@ -106,7 +106,7 @@ Check `result.Success` before using `result.BundleBytes`. If your mod needs a pr
 
 A **prefab** registration reports **Working**, **Degraded** or **Blocked** for each group of renderers that must share a decision. For example, a blade can keep drawing while a separate unsupported effect is held. `Ready` reports whether the chosen path can run now.
 
-**Vivify** logs [which bytes Unity loaded](docs/VIVIFY.md#read-the-setup-log). A level can load while a particular effect still differs. Check the [particle body and trail](docs/VIVIFY.md#particle-renderers), [font and atlas](docs/VIVIFY.md#textmeshpro-fonts), [lighting](docs/VIVIFY.md#which-lighting-settings-apply) and [fullscreen requests](docs/VIVIFY.md#read-the-result) at their authored times in both eyes.
+**Shared loads** log [which bytes Unity loaded](docs/VIVIFY.md#read-the-setup-log). Check [particles](docs/VIVIFY.md#particle-renderers), [text](docs/VIVIFY.md#textmeshpro-fonts), [lighting](docs/VIVIFY.md#which-lighting-settings-apply) and [fullscreen sources](docs/VIVIFY.md#fullscreen-sources-and-history) in both eyes. A successful load alone cannot establish visual parity.
 
 ## Develop and verify
 

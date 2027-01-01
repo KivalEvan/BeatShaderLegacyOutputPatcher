@@ -202,7 +202,7 @@ namespace ShaderConversion
                         Require(type == (stage.Item2 == 1 ? 15 : 17) || type == (stage.Item2 == 1 ? 16 : 18), "Original MONO instance banks require original SM4/SM5 stages");
                         int tier = checked((int)Number(record, "m_ShaderHardwareTier")); RequireValid(tier >= 0 && tier <= 3, "Invalid original MONO instance bank hardware tier");
                         RequireValid(envelope.ProgramType == type && envelope.Keywords.SequenceEqual(g) && envelope.LocalKeywords.SequenceEqual(l), "Original MONO instance bank metadata/envelope mismatch");
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                        UnityBindings.ValidateUnchanged(envelope, record, Name,
                             "Original MONO instance bank bindings do not round-trip");
                         var item = new Stage { Record = record, Records = Array(Field(Field(pass, stage.Item1), "m_SubPrograms")), Envelope = envelope,
                             Index = index, Kind = stage.Item2, Tier = tier, Global = g, Local = l,
@@ -372,7 +372,7 @@ namespace ShaderConversion
                         }
                         CompleteRecord(record, envelope, stage.Converted.Program, stage.Kind == 1, output.Count, keywordField,
                             spi, marker, staticStereoSource, stage.StaticStereoSelector);
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Original MONO instance added bank bindings differ");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Original MONO instance added bank bindings differ");
                         ReplaceArray(stage.Records, stage.Records.Children.Concat(new[] { record }).ToList());
                         stage.Converted.Report.AssociatePrograms(stage.Index, stage.Envelope.Dxbc, stage.Converted.Program);
                         output.Add(envelope.Encode()); reports.Add(stage.Converted.Report);

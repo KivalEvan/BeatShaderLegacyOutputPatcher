@@ -29,6 +29,64 @@ namespace ShaderConversion
         private static readonly Dictionary<string, AssetTypeValueField> EmptyFields =
             new Dictionary<string, AssetTypeValueField>(StringComparer.Ordinal);
 
+        private sealed class BindingIndex
+        {
+            internal readonly Dictionary<string, AssetTypeValueField> Fields = new Dictionary<string, AssetTypeValueField>(StringComparer.Ordinal);
+            internal readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
+
+            internal void Clear()
+            {
+                Fields.Clear();
+                Seen.Clear();
+            }
+        }
+
+        // A name resolver can re-enter inspection. Remove the cached scratch until this
+        // call ends, and never retain field references or unusually large tables.
+        private sealed class Scratch : IDisposable
+        {
+            [ThreadStatic] private static Scratch available;
+            private const int MaximumRetainedEntries = 256;
+            private bool oversized;
+
+            internal readonly BindingIndex Groups = new BindingIndex();
+            internal readonly BindingIndex Parameters = new BindingIndex();
+            internal readonly BindingIndex Structures = new BindingIndex();
+            internal readonly BindingIndex Members = new BindingIndex();
+            internal readonly BindingIndex Buffers = new BindingIndex();
+            internal readonly BindingIndex Textures = new BindingIndex();
+            internal readonly BindingIndex Structured = new BindingIndex();
+            internal readonly HashSet<long> Samplers = new HashSet<long>();
+
+            internal static Scratch Rent()
+            {
+                var scratch = available ?? new Scratch();
+                available = null;
+                return scratch;
+            }
+
+            internal void Prepare(BindingIndex index, int count)
+            {
+                // Each seen name must exist in its map, except for the one loose group.
+                if (count > MaximumRetainedEntries) oversized = true;
+                index.Fields.Clear();
+            }
+
+            public void Dispose()
+            {
+                if (oversized || Samplers.Count > MaximumRetainedEntries || available != null) return;
+                Groups.Clear();
+                Parameters.Clear();
+                Structures.Clear();
+                Members.Clear();
+                Buffers.Clear();
+                Textures.Clear();
+                Structured.Clear();
+                Samplers.Clear();
+                available = this;
+            }
+        }
+
         private sealed class Edit
         {
             internal int Start, End;
@@ -40,9 +98,21 @@ namespace ShaderConversion
             IReadOnlyList<BufferBindingEdit> bufferEdits, ISet<string> arrayTextures,
             OriginalProceduralParticleInstancingPlan proceduralParticle = null)
         {
-            Require(proceduralParticle == null || proceduralParticle is { ResourceRegister: 0, ElementStrideBytes: 56 },
+            return Inspect(program, record, name, bufferEdits, arrayTextures, IsParticleVertex(proceduralParticle), copyOutput: true, null);
+        }
+
+        private static bool IsParticleVertex(OriginalProceduralParticleInstancingPlan particle)
+        {
+            Require(particle == null || particle is { ResourceRegister: 0, ElementStrideBytes: 56 },
                 "Unqualified original particle buffer contract");
-            return Inspect(program, record, name, bufferEdits, arrayTextures, proceduralParticle != null, copyOutput: true, null);
+            return particle != null;
+        }
+
+        internal static void ValidateUnchanged(UnityProgram program, AssetTypeValueField record, Func<long, string> name,
+            string message, OriginalProceduralParticleInstancingPlan proceduralParticle = null)
+        {
+            Inspect(program, record, name, null, null, IsParticleVertex(proceduralParticle), copyOutput: false, null,
+                unchangedMessage: message);
         }
 
         // Older readers bind Rewrite by name and invoke the six-parameter signature.
@@ -113,10 +183,11 @@ namespace ShaderConversion
             bool particleVertex, bool copyOutput,
             (string Source, string Target, int Slot)? textureAlias,
             (string Name, int ByteSize, int Slot, RuntimeBufferParameter Vector, byte[] Encoded)? addition = null,
-            string removeCapture = null, bool mainShadow = false)
+            string removeCapture = null, bool mainShadow = false, string unchangedMessage = null)
         {
             Require(program.Version == 201609010 || program.Version == 201708220 || program.Version == 201802150 || program.Version == 201806140,
                 "Unsupported Unity binding serialization version");
+            using var scratch = Scratch.Rent();
             var data = program.Bindings;
             var cursor = 0;
             List<Edit> edits = null;
@@ -179,11 +250,12 @@ namespace ShaderConversion
             var groups = Integer();
             RequireValid(groups >= 1, "Invalid Unity parameter group count");
             RequireLimit(groups <= 32, "Invalid Unity parameter group count");
-            Dictionary<string, AssetTypeValueField> Named(IReadOnlyList<AssetTypeValueField> fields, IReadOnlyList<AssetTypeValueField> additional = null)
+            Dictionary<string, AssetTypeValueField> Named(BindingIndex index, IReadOnlyList<AssetTypeValueField> fields,
+                IReadOnlyList<AssetTypeValueField> additional = null)
             {
                 int count = fields.Count + (additional?.Count ?? 0);
-                if (count == 0) return EmptyFields;
-                var named = new Dictionary<string, AssetTypeValueField>(count, StringComparer.Ordinal);
+                scratch.Prepare(index, count);
+                var named = index.Fields;
                 int nullNames = 0;
                 for (int i = 0; i < fields.Count; i++) Add(fields[i]);
                 if (additional != null)
@@ -199,12 +271,12 @@ namespace ShaderConversion
                     else named[key] = field;
                 }
             }
-            var metadataBuffers = Named(Items(record, "m_ConstantBuffers"));
+            var metadataBuffers = Named(scratch.Groups, Items(record, "m_ConstantBuffers"));
             foreach (var buffer in metadataBuffers.Values) UnityConstantBufferStructures.Validate(buffer, name);
-            var seenGroups = new HashSet<string>(StringComparer.Ordinal);
-            var seenParameters = new HashSet<string>(StringComparer.Ordinal);
-            var seenStructures = new HashSet<string>(StringComparer.Ordinal);
-            var seenMembers = new HashSet<string>(StringComparer.Ordinal);
+            var seenGroups = scratch.Groups.Seen;
+            var seenParameters = scratch.Parameters.Seen;
+            var seenStructures = scratch.Structures.Seen;
+            var seenMembers = scratch.Members.Seen;
             for (var groupIndex = 0; groupIndex < groups; groupIndex++)
             {
                 var start = cursor; var group = String(); var end = cursor;
@@ -218,7 +290,7 @@ namespace ShaderConversion
                 if (group == "") Require(size == 0 && count == 0, "Unsupported loose Unity parameters");
                 else if (Number(metadata, "m_Size") != size)
                     throw new ShaderValidationException("Envelope constant-buffer size mismatch: " + group);
-                var parameters = group == "" ? EmptyFields : Named(Items(metadata, "m_VectorParams"), Items(metadata, "m_MatrixParams"));
+                var parameters = group == "" ? EmptyFields : Named(scratch.Parameters, Items(metadata, "m_VectorParams"), Items(metadata, "m_MatrixParams"));
                 seenParameters.Clear();
                 var removed = 0;
                 for (var parameterIndex = 0; parameterIndex < count; parameterIndex++)
@@ -262,7 +334,7 @@ namespace ShaderConversion
                 if (structureFields != null)
                     RequireValid(structures == structureFields.Count, "Envelope structured parameter count mismatch");
                 RequireLimit(structures <= 1024, "Unity structured parameter budget exceeded");
-                var metadataStructures = structureFields == null ? EmptyFields : Named(structureFields);
+                var metadataStructures = structureFields == null ? EmptyFields : Named(scratch.Structures, structureFields);
                 seenStructures.Clear();
                 int totalMembers = 0;
                 for (int structureIndex = 0; structureIndex < structures; structureIndex++)
@@ -274,7 +346,7 @@ namespace ShaderConversion
                     RequireValid(offset == Number(structure, "m_Index") && arraySize == Number(structure, "m_ArraySize")
                         && stride == Number(structure, "m_StructSize") && members >= 0, "Envelope constant-buffer struct layout mismatch");
                     RequireLimit(members <= 1024 - totalMembers, "Unity structured member budget exceeded"); totalMembers += members;
-                    var memberMetadata = Named(Items(structure, "m_VectorMembers"), Items(structure, "m_MatrixMembers"));
+                    var memberMetadata = Named(scratch.Members, Items(structure, "m_VectorMembers"), Items(structure, "m_MatrixMembers"));
                     seenMembers.Clear();
                     for (int memberIndex = 0; memberIndex < members; memberIndex++)
                     {
@@ -340,16 +412,18 @@ namespace ShaderConversion
             var bindingCount = Integer();
             RequireValid(bindingCount >= 0, "Invalid Unity binding count");
             RequireLimit(bindingCount <= 1024, "Invalid Unity binding count");
-            var buffers = Named(Items(record, "m_ConstantBufferBindings"));
-            var textures = Named(Items(record, "m_TextureParams"));
-            var structured = Named(Items(record, "m_BufferParams"));
+            var buffers = Named(scratch.Buffers, Items(record, "m_ConstantBufferBindings"));
+            var textures = Named(scratch.Textures, Items(record, "m_TextureParams"));
+            var structured = Named(scratch.Structured, Items(record, "m_BufferParams"));
             if (particleVertex)
                 Require((program.Version == 201806140 || program.Version == 201802150 || program.Version == 201708220) && program.ProgramType == 16 && structured.Count == 1
                     && structured.TryGetValue("unity_ParticleInstanceData", out var particleBuffer)
                     && Number(particleBuffer, "m_Index") == 0, "Unqualified original particle envelope resource metadata");
-            var seenBuffers = new HashSet<string>(StringComparer.Ordinal); var seenTextures = new HashSet<string>(StringComparer.Ordinal); var seenSamplers = new HashSet<long>();
+            var seenBuffers = scratch.Buffers.Seen;
+            var seenTextures = scratch.Textures.Seen;
+            var seenSamplers = scratch.Samplers;
             bool renamedTexture = false, removedTexture = false;
-            var seenStructured = new HashSet<string>(StringComparer.Ordinal);
+            var seenStructured = scratch.Structured.Seen;
             for (var index = 0; index < bindingCount; index++)
             {
                 var start = cursor; var binding = String(); var end = cursor; var kind = Integer(); var slot = Integer();
@@ -442,18 +516,39 @@ namespace ShaderConversion
                 ++removedBindings;
             }
             if (removedBindings != addedGroups) Word(bindingCountOffset, bindingCount - removedBindings + addedGroups);
+            if (unchangedMessage != null) RequirePreserved(edits == null, unchangedMessage);
             if (!copyOutput) return null;
             if (edits == null) return (byte[])data.Clone();
-            using (var output = new MemoryStream())
+            return ApplyEdits(data, edits);
+        }
+
+        private static byte[] ApplyEdits(byte[] data, List<Edit> edits)
+        {
+            // Stable order matters for multiple insertions at the same offset.
+            var ordered = edits.OrderBy(edit => edit.Start).ToArray();
+            int copied = 0;
+            long size = data.Length;
+            foreach (var edit in ordered)
             {
-                var copied = 0;
-                foreach (var edit in edits.OrderBy(e => e.Start))
-                {
-                    RequirePreserved(edit.Start >= copied && edit.End >= edit.Start, "Overlapping Unity binding edits");
-                    output.Write(data, copied, edit.Start - copied); output.Write(edit.Bytes, 0, edit.Bytes.Length); copied = edit.End;
-                }
-                output.Write(data, copied, data.Length - copied); return output.ToArray();
+                RequirePreserved(edit.Start >= copied && edit.End >= edit.Start && edit.End <= data.Length,
+                    "Overlapping Unity binding edits");
+                size += edit.Bytes.Length - (edit.End - edit.Start);
+                copied = edit.End;
             }
+            var output = new byte[checked((int)size)];
+            copied = 0;
+            int written = 0;
+            foreach (var edit in ordered)
+            {
+                int unchanged = edit.Start - copied;
+                Buffer.BlockCopy(data, copied, output, written, unchanged);
+                written += unchanged;
+                Buffer.BlockCopy(edit.Bytes, 0, output, written, edit.Bytes.Length);
+                written += edit.Bytes.Length;
+                copied = edit.End;
+            }
+            Buffer.BlockCopy(data, copied, output, written, data.Length - copied);
+            return output;
         }
     }
 }

@@ -161,14 +161,17 @@ namespace ShaderConversion
                 // Blend state can match a particle pass on an ordinary mesh. Only
                 // an actual particle owner requires the generated-stream layout.
                 bool meshOnly = repairForwardEyes && !candidate.MonoParticleOwner;
-                bool objectMatrix = false, viewProjection = false;
+                int objectMatrixBytes = 0;
+                bool viewProjection = false;
+                static bool OnlyObjectMatrix(OriginalSpsSourceBuffer buffer) =>
+                    buffer.Layout.Members.Count == 1 && buffer.Layout.Members[0].Parameter.Semantic == "unity_ObjectToWorld";
                 foreach (var buffer in sourceVertex.Buffers)
                 {
                     var members = buffer.Layout.Members;
                     switch (buffer.Layout.SourceBufferName)
                     {
                         case "UnityPerDraw":
-                            objectMatrix = members.Count == 1 && members[0].Parameter.Semantic == "unity_ObjectToWorld";
+                            if (OnlyObjectMatrix(buffer)) objectMatrixBytes = buffer.Layout.ByteSize;
                             break;
                         case "UnityPerFrame":
                             viewProjection = members.Count == 1 && members[0].Parameter.Semantic == "unity_MatrixVP";
@@ -180,12 +183,16 @@ namespace ShaderConversion
                         default: throw new UnsupportedShaderException("Unexpected native unlit MONO vertex buffer");
                     }
                 }
-                Require(objectMatrix && viewProjection, "Native unlit MONO needs object and view-projection matrices");
+                Require(objectMatrixBytes > 0 && viewProjection, "Native unlit MONO needs object and view-projection matrices");
+                // Both stages of a non-instanced mesh can read the same eye-independent transform.
+                // The stage validators below check its type, offset and actual DXBC reads.
                 Require(sourcePixel.Buffers.All(buffer => buffer.Layout.SourceBufferName == "$Globals" ||
+                    meshOnly && buffer.Layout.SourceBufferName == "UnityPerDraw" &&
+                        buffer.Layout.ByteSize == objectMatrixBytes && OnlyObjectMatrix(buffer) ||
                     buffer.Layout.SourceBufferName == "UnityPerCamera" && buffer.Layout.Members.All(member =>
                         member.Parameter.Semantic is "_Time" or "_SinTime" or "_CosTime")) && sourcePixel.Textures.All(texture =>
                         texture.UnityDimension == 2 && fields.ContainsKey(texture.BindingName)),
-                    "Native unlit MONO fragment needs ordinary material bindings and native time");
+                    "Native unlit MONO fragment requires material inputs, native time or a matching mesh transform");
                 ValidateUnlitStage(candidate, ps.Record, ps.Program, sourcePixel, 0, false, Name, fields, false);
                 RequireLink(D3D11OriginalSpiPipelineSource.ValidateLink(new[] { vs.Program.Dxbc, ps.Program.Dxbc },
                     new[] { sourceVertex.Plan, sourcePixel.Plan }, out _));

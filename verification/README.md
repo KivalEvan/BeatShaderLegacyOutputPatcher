@@ -46,11 +46,17 @@ Use the [standalone Unity harness](StandaloneUnity/README.md) before changing a 
 
 Change one input at a time. Verify the proposed rule on a second independently authored example and an unaffected control. Keep a missing dependency, a reported approximation and a rendering failure separate in the results.
 
+## Check the shared loader
+
+Run the [file, memory and stream calls](../ShaderConversion.URP/README.md#load-a-bundle) synchronously and asynchronously against the same original. Check a converted case and an unchanged case. Compare the bytes, asset names and required inputs with a correct CRC and with the CRC omitted. Reject zero, a mismatch and malformed input. Confirm a nonzero stream offset, short reads, seekable position restoration and forward-only consumption. Release the stream before using the loaded assets.
+
+Cancel before the read, during a read and while a native load is pending. Verify that the task reports cancellation, no unpublished bundle or input owner survives and a fresh load succeeds. Keep the player rendering during worker preparation. Check both eyes with two independent owners and after each unload.
+
 ## Check a Vivify chart
 
-1. Check the converter pair and `Vivify.dll` loaded by the game. Use the [normal loader](../Integrations/Vivify/README.md#use-the-integration) with the exact map revision, characteristic and difficulty.
-2. Exercise [stereo preparation](../docs/VIVIFY.md#before-the-level) on the original bytes with the chart's actual requests, capabilities and writers. A general CLI conversion cannot reproduce the chart plan. Verify rejection of an incorrect source CRC. Compare output byte hashes, blockers, binding names, per-request decisions and repair counters on repeat runs.
-3. Compare the [setup line](../docs/VIVIFY.md#read-the-setup-log) to the plan. Check the declared source CRC, the original or converted load path and the byte count. Separate menu loading from gameplay checks. Count shared material/pass requests once per chart and report repeated event callbacks separately.
+1. Check the converter pair, `ShaderConversion.URP.dll` and `Vivify.dll` loaded by the game. Use the [normal loader](../Integrations/Vivify/README.md#use-the-integration) with the exact map revision, characteristic and difficulty.
+2. Hold the target fixed and load the same source for two difficulties with different effects. Compare prepared byte hashes, input requirements and binding names. Vivify passes only the path and original CRC. Verify rejection of an incorrect CRC and confirm an ordinary `Unload(true)` releases its producers.
+3. Compare the [setup line](../docs/VIVIFY.md#read-the-setup-log) with the original CRC, chosen image and byte count. Check that a no-input bundle leaves no renderer feature. Overlap two different input owners, release them in both orders and check teardown and a fresh load. Keep menu and gameplay results separate.
 4. At the authored cue, check simulation or event state, the selected pass and the output in each eye. Compare a moving effect to a control that changes only that effect. Save the full frame if a center sample is inconclusive. Identify overlapping events that cannot be separated.
 
 ## What to measure

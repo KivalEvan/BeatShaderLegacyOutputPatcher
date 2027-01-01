@@ -63,7 +63,7 @@ namespace ShaderConversion
                 RequireValid(envelope.Version == 201806140 && envelope.ProgramType == (i == 0 ? 15 : 17)
                     && envelope.Keywords.Length == 0 && envelope.LocalKeywords.Length == 0, "Static particle original metadata/envelope differs");
                 RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[i]), "Static particle original envelope cannot round-trip");
-                RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                UnityBindings.ValidateUnchanged(envelope, record, Name,
                     "Static particle original metadata/envelope bindings differ");
                 plans[i] = MonoToSpiStaticParticleProfile.Plan(record, i == 0, Name);
             }
@@ -102,7 +102,7 @@ namespace ShaderConversion
                 }
                 envelope.Dxbc = results[i].Program; envelope.Keywords = new[] { Spi, Compatibility }; AppendKeywords(record, new[] { spi, marker });
                 SetNumber(Field(record, "m_ShaderRequirements"), 33 | 1L << 11 | (i == 0 ? 1L << 21 : 0));
-                RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                UnityBindings.ValidateUnchanged(envelope, record, Name,
                     "Static particle added metadata/envelope bindings differ");
                 SetNumber(Field(record, "m_BlobIndex"), output.Count); output.Add(envelope.Encode()); ReplaceArray(array, new List<AssetTypeValueField> { old, record });
             }

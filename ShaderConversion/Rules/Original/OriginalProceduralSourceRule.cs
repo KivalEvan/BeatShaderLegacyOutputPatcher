@@ -118,7 +118,7 @@ namespace ShaderConversion
                             RequireValid(envelope.ProgramType == Number(record, "m_GpuProgramType") && envelope.Keywords.SequenceEqual(global.Select(Name)) && envelope.LocalKeywords.SequenceEqual(local.Select(Name)), "Original procedural source metadata/envelope mismatch");
                             Require(Number(record, "m_ShaderHardwareTier") >= 0 && Number(record, "m_ShaderHardwareTier") <= 3, "Original procedural source hardware tier is unsupported");
                             v.Plan = Plan(v, Name, version, pass, properties, envelope.Dxbc);
-                            RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>(), v.Plan.ProceduralParticle).SequenceEqual(envelope.Bindings), "Original procedural source native bindings changed");
+                            UnityBindings.ValidateUnchanged(envelope, record, Name, "Original procedural source native bindings changed", v.Plan.ProceduralParticle);
 
                             v.Conversion = v.Stereo ? D3D11OriginalProceduralSource.Convert(envelope.Dxbc, v.Plan, true) : D3D11ProgramRetargeter.Convert(envelope.Dxbc, v.Plan);
                             RequireProgram(v.Conversion.RejectionKind, "Original procedural source " + stage.Item1 + " program" + index + " DXBC: " + string.Join("; ", v.Conversion.Diagnostics));

@@ -15,8 +15,8 @@ Start with the original UnityFS bytes. Pick one row according to what your calle
 | Decide separately which independent Shader reports to accept | `BundleConverter.ConvertIndependentShaders` | Enables partial conversion. Return `null` from `rejectShader` to accept a candidate, or a reason to keep its original bytes. A local dependency closure needs joint admission and is held on this route. |
 | Upgrade serialized fields, process shader-free bundles or remove scripts | `BundleUpdater.Update` or `UpdateAsync` | Field upgrades and script removal are opt-in. Set `ConvertShaders = false` to preserve all shader payloads. |
 | Bind live inputs or isolate individual groups in a mod | [Prepare a standalone asset](RENDERING.md#prepare-before-loading) | With `UrpCompatible` and the default conversion options, this call includes [static mesh scene analysis](RENDERING.md#static-mesh-scene-inputs). Load the final archive with its matching object addresses. |
-| Supply live scene inputs from a custom mod | [Stereo scene plan and shared URP library](../ShaderConversion.URP/README.md) | Use the original bytes and the actual fullscreen draws. An empty draw list still permits mesh, lighting and scene-color analysis. |
-| Own a chart's fullscreen draws and camera passes | [Prepare stereo rendering](VIVIFY.md) | Pass the original archive and the actual material addresses and pass indices. Retain the returned binding requirements with the prepared bytes. |
+| Load a custom scene through Unity | [Shared URP loader](../ShaderConversion.URP/README.md#load-a-bundle) | Supply a file, byte array or stream and the original CRC when available. Keep the returned Unity bundle alive until the last draw. |
+| Own a renderer feature with known fullscreen draws | [Prepare stereo rendering](VIVIFY.md#before-the-level) | The optional explicit API accepts material addresses and pass indices. Keep the resulting requirements with the prepared bytes. |
 
 `DirectLoadUnavailable` describes the direct route. A mod with runtime services can retry the **original** input through preparation. A direct rejection can occur before the converter examines the rest of the archive.
 
@@ -105,7 +105,7 @@ Count the draws required by the consumer. A shader can retain every compiled pro
 | Consumer | How to verify it |
 | --- | --- |
 | Scene mesh or particle | Check the selected [URP pass tags](https://docs.unity3d.com/6000.3/Documentation/Manual/urp/urp-shaders/urp-shaderlab-pass-tags.html). The [forward adapter](../ShaderConversion/Bundles/BundleConverter.DirectionalLighting.cs) can assign up to three distinct tags to compatible color draws in source order. Untagged passes compete for `SRPDefaultUnlit`. |
-| Fullscreen effect | Follow the [chart's material and pass indices](VIVIFY.md#before-the-level). The host can repeat, omit or reorder draws and bind different textures between them. |
+| Fullscreen effect | Keep source and draw ownership with the host. Only the [explicit API](VIVIFY.md#before-the-level) uses caller-supplied material addresses and pass indices. |
 | Depth, shadow or light pass | Check the responsible renderer event and its inputs. An additive light pass depends on light selection. A shadow caster writes a different target. |
 | Scene-color capture | Compare the [snapshot and its consumer](VIVIFY.md#a-transparent-draw-before-refraction). Earlier draws must be present and later draws excluded at the moment of capture. |
 
@@ -191,7 +191,7 @@ A mismatch returns `PreservationFailure` without bytes. Archive compression and 
 
 ## Interpret a result
 
-The table describes `BundleConversionResult` from the ordinary conversion API. For a chart, [`StereoBlitResult`](VIVIFY.md#read-the-result) has a separate contract. Check `InputBlocker` and `SceneColorBlocker` first. With both clear, a null `BundleBytes` means to load the original archive. Keep the returned plan even then. A fullscreen decision applies only to the requested material and pass.
+The table describes `BundleConversionResult` from the ordinary conversion API. For a scene plan, [`StereoBlitResult`](VIVIFY.md#read-the-result) has a separate contract. Check `InputBlocker` and `SceneColorBlocker` first. With both clear, a null `BundleBytes` means to load the original archive. Keep the returned plan even then. A fullscreen decision applies only to the requested material and pass.
 
 | `Success` | `HasOutput` | `IsPartial` | Meaning for the caller |
 | --- | --- | --- | --- |

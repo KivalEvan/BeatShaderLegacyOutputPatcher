@@ -27,6 +27,17 @@ namespace ShaderConversion
                 assembly is "BeatSaber.ViewSystem" or "BeatSaber.ViewSystem.dll" ? TextOwner.Ui : TextOwner.Unknown;
         }
 
+        private static AssetFileInfo LocalComponentScript(AssetsFile file, MemberSnapshot member, int typeIndex)
+        {
+            var type = file.Metadata.TypeTreeTypes[typeIndex];
+            var scripts = file.Metadata.ScriptTypes;
+            if (type.TypeId != (int)AssetClassID.MonoBehaviour || type.IsStrippedType || type.IsRefType ||
+                type.ScriptTypeIndex == ushort.MaxValue || type.ScriptTypeIndex >= scripts.Count) return null;
+            var script = scripts[type.ScriptTypeIndex];
+            return script.FileId == 0 && member.Objects.TryGetValue(script.PathId, out var owner) &&
+                owner.Type == (int)AssetClassID.MonoScript ? file.GetAssetInfo(script.PathId) : null;
+        }
+
         // FormerlySerializedAs is editor-only. Resolve the actual local MonoScript and
         // change only the expected type metadata. Publication still checks all payloads.
         private static int UpgradeSerializedFields(AssetsManager manager, AssetsFileInstance assets,
@@ -37,21 +48,16 @@ namespace ShaderConversion
             var file = assets.file;
             if (!file.Metadata.TypeTreeEnabled) return 0;
             var types = file.Metadata.TypeTreeTypes;
-            var scripts = file.Metadata.ScriptTypes;
             for (int i = 0; i < types.Count; ++i)
             {
                 token.ThrowIfCancellationRequested();
+                var script = LocalComponentScript(file, member, i);
+                if (script == null) continue;
                 var type = types[i];
-                if (type.TypeId != (int)AssetClassID.MonoBehaviour || type.IsStrippedType || type.IsRefType ||
-                    type.ScriptTypeIndex == ushort.MaxValue || type.ScriptTypeIndex >= scripts.Count) continue;
-                var script = scripts[type.ScriptTypeIndex];
-                if (script.FileId != 0 || !member.Objects.TryGetValue(script.PathId, out var owner) ||
-                    owner.Type != (int)AssetClassID.MonoScript) continue;
-
                 var tree = type.TypeBlob;
                 var fields = FindTextFields(tree);
                 if (!fields.material.Legacy && (fontOnly || !fields.glyphs.Legacy && !fields.wrapping.Legacy)) continue;
-                var role = TextScript(manager.ReadObjectTree(assets, file.GetAssetInfo(script.PathId)));
+                var role = TextScript(manager.ReadObjectTree(assets, script));
                 if (fontOnly && role != TextOwner.Font) continue;
                 int renamed = UpgradeTextFields(tree, role, fields);
                 if (renamed == 0) continue;

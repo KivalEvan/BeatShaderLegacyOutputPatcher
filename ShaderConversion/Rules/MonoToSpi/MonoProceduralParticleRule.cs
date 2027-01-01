@@ -108,8 +108,7 @@ namespace ShaderConversion
                         AppendKeywords(record, shadow ? new[] { marker } : new[] { spi, marker });
                         SetNumber(Field(record, "m_BlobIndex"), output.Count);
                         if (!shadow) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | 1L << 11 | (vertex ? 1L << 21 : 0));
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>(), source.Plan.ProceduralParticle)
-                            .SequenceEqual(envelope.Bindings), "Added MONO particle envelope/binding disagreement");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Added MONO particle envelope/binding disagreement", source.Plan.ProceduralParticle);
                         output.Add(envelope.Encode()); records.Add(record); conversions.Add(converted.Report);
                     }
                     ReplaceArray(array, records);

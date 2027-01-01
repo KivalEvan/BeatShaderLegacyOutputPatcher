@@ -380,7 +380,7 @@ namespace ShaderConversion
                         envelope.Dxbc = stage.Converted.Program; envelope.Keywords = envelope.Keywords.Concat(shadow ? new[] { Marker } : new[] { Spi, Marker }).ToArray();
                         AppendKeywords(record, keywordField, shadow ? new[] { marker } : new[] { spi, marker });
                         if (!shadow) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | 1L << 11 | (vertex ? 1L << 21 : 0) | (stage.CaptureTextureRegister.HasValue ? 1L << 10 : 0));
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings), "Added static MONO envelope/metadata binding mismatch");
+                        UnityBindings.ValidateUnchanged(envelope, record, Name, "Added static MONO envelope/metadata binding mismatch");
                         SetNumber(Field(record, "m_BlobIndex"), output.Count); output.Add(envelope.Encode()); records.Add(record);
                         stage.Converted.Report.AssociatePrograms(stage.Program, stage.Envelope.Dxbc, stage.Converted.Program);
                         reports.Add(stage.Converted.Report);

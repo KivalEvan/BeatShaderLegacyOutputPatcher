@@ -498,7 +498,7 @@ namespace ShaderConversion
                     var reopened = expandedOutput == null
                         ? Load(verificationManager, output, "output.bundle", options, token)
                         : verificationManager.LoadBundleFile(expandedOutput, "output.unpacked.bundle", false);
-                    if (expandedOutput == null) outputReader = SelectCanonicalReader(reopened, output, options, token);
+                    if (expandedOutput == null) outputReader = SelectCanonicalReader(reopened, output, options, token, ownedOutput: true);
                     else
                     {
                         Reject(reopened.file.BlockAndDirInfo.BlockInfos.Sum(block => (long)block.DecompressedSize)
@@ -749,13 +749,13 @@ namespace ShaderConversion
         }
 
         private static ReaderOverride SelectCanonicalReader(BundleFileInstance bundle, byte[] bytes,
-            BundleConversionOptions options, CancellationToken token)
+            BundleConversionOptions options, CancellationToken token, bool ownedOutput = false)
         {
             // Capture retains the existing duplicate-member diagnostic for this invalid case.
             var names = new HashSet<string>(StringComparer.Ordinal);
             if (bundle.file.BlockAndDirInfo.DirectoryInfos.Any(member => !names.Add(member.Name))) return null;
             var canonical = BundleScriptVerificationStream.TryForCanonicalSource(bytes, bundle.file,
-                options.MaximumDecompressedBundleBytes, token);
+                options.MaximumDecompressedBundleBytes, token, ownedOutput);
             if (canonical == null) return null;
             var replacement = new AssetsFileReader(canonical);
             var owner = new ReaderOverride { Bundle = bundle, Original = bundle.file.DataReader, Replacement = replacement };

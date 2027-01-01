@@ -82,7 +82,7 @@ namespace ShaderConversion
                             && envelope.Keywords.SequenceEqual(selector.Global) && envelope.LocalKeywords.SequenceEqual(selector.Local),
                             "Advanced unlit metadata/envelope selector mismatch");
                         RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[index]), "Original advanced unlit envelope cannot round-trip");
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                        UnityBindings.ValidateUnchanged(envelope, record, Name,
                             "Original advanced unlit metadata/envelope bindings disagree");
                         plans[index] = MonoToSpiAdvancedUnlitProfile.Plan(record, p, vertex, selector, Name);
                     }
@@ -149,7 +149,7 @@ namespace ShaderConversion
                         }
                         envelope.Dxbc = results[index].Program; envelope.Keywords = envelope.Keywords.Concat(new[] { Spi, Compatibility }).ToArray();
                         AppendKeywords(record, new[] { spi, marker }); SetNumber(Field(record, "m_ShaderRequirements"), 227 | 1L << 11 | (vertex ? 1L << 21 : 0));
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                        UnityBindings.ValidateUnchanged(envelope, record, Name,
                             "Added advanced unlit metadata/envelope bindings disagree");
                         SetNumber(Field(record, "m_BlobIndex"), output.Count); output.Add(envelope.Encode()); records.Add(record); reports.Add(results[index].Report);
                     }

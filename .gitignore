@@ -76,6 +76,7 @@ TestResults/
 *.avatar
 *.vivify
 *.patch
+!/Integrations/CustomSabersLite/SabersCore-1.47.patch
 !/Integrations/Vivify/Vivify-1.47.patch
 
 # Local tools and editor state

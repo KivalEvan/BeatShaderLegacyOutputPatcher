@@ -109,7 +109,7 @@ The project builds the portable library from source by default. To link a prebui
 
 ### Vivify preview
 
-Follow the [separate build instructions](../Integrations/Vivify/README.md#build-from-source) for `Integrations/Vivify/Vivify.csproj`. Supply the patched checkout through `VivifyDir`, the game through `BeatSaberDir` and, if needed, an alternate mod reference directory through `PluginsDir`. The integration calls the managed converter and schedules the shared URP inputs alongside its own effects. It requires neither `ShaderConversion.Unity.dll` nor `BeatShaderRuntime.dll`.
+Follow the [separate build instructions](../Integrations/Vivify/README.md#build-from-source) for `Integrations/Vivify/Vivify.csproj`. Supply the patched checkout through `VivifyDir`, the game through `BeatSaberDir` and, if needed, an alternate mod reference directory through `PluginsDir`. The integration calls the shared loader once during bundle loading. The library owns the converter and renderer feature. It requires neither `ShaderConversion.Unity.dll` nor `BeatShaderRuntime.dll`.
 
 Use one matching converter pair and one copy of the URP library across the game. See the [Vivify setup check](VIVIFY.md#read-the-setup-log) to confirm which loading path ran.
 

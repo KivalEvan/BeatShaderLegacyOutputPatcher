@@ -221,6 +221,9 @@ namespace ShaderConversion
         /// snapshot at the end of ordinary transparents. Supply both eyes. Distance ties
         /// within the queue and host transparency can differ from an immediate grab.</summary>
         TransparentParticleColor = 16384,
+        /// <summary>Keep the actual two-eye camera basis available to fragments while a draw
+        /// temporarily replaces Unity's view matrices. Vertex placement stays with Unity.</summary>
+        SceneCamera = 32768,
     }
 
     /// <summary>Optional changes to authored program behavior. None are implied by live inputs.</summary>
@@ -275,7 +278,7 @@ namespace ShaderConversion
         PreserveUnlitGlobals = 128,
         /// <summary>For native scene-color draws on a host that supplies no Udon
         /// light volumes, select the compiled disabled branch. The host must exclude
-        /// current and later providers, including chart writes. Other inputs remain live.</summary>
+        /// current and later providers, including runtime writes. Other inputs remain live.</summary>
         DisableUnprovidedLightVolumes = 256,
         /// <summary>With NativeForwardVariants, allow the stock URP environment RGB in
         /// reflection-disabled fragments that read only legacy indirect specular RGB.
@@ -416,6 +419,7 @@ namespace ShaderConversion
         public int DestinationLayer { get; }
         /// <summary>Apply the same verified field upgrades as BundleUpdateOptions.UpgradeSerializedFields.</summary>
         public bool UpgradeSerializedFields { get; }
+        internal bool PreferNativeUrp { get; }
         internal IReadOnlyCollection<string> SkyboxMaterials { get; }
         internal LightRecordCameraFilter LightRecords { get; }
         internal Predicate<string> FeedbackWriter { get; }
@@ -427,7 +431,7 @@ namespace ShaderConversion
         public StereoSceneCompatibility(int sourceLayer, int destinationLayer)
             : this(sourceLayer, destinationLayer, null) { }
 
-        /// <summary>Also declare all material addresses assigned as a skybox for the chart's lifetime.
+        /// <summary>Also declare all material addresses assigned as a skybox during the bundle's lifetime.
         /// Use the exact bundle addresses and keep the collection stable during conversion.</summary>
         public StereoSceneCompatibility(int sourceLayer, int destinationLayer, IReadOnlyCollection<string> skyboxMaterials)
             : this(sourceLayer, destinationLayer, skyboxMaterials, null) { }
@@ -453,7 +457,8 @@ namespace ShaderConversion
 
         private StereoSceneCompatibility(int sourceLayer, int destinationLayer, IReadOnlyCollection<string> skyboxMaterials,
             LightRecordCameraFilter lightRecords, Predicate<string> feedbackWriter, bool upgradeSerializedFields,
-            IReadOnlyCollection<string> opaqueForeground, Func<string, string> captureBackground = null, Func<string, float, bool> enclosingSky = null)
+            IReadOnlyCollection<string> opaqueForeground, Func<string, string> captureBackground = null,
+            Func<string, float, bool> enclosingSky = null, bool preferNativeUrp = false)
         {
             if ((uint)sourceLayer >= 32) throw new ArgumentOutOfRangeException(nameof(sourceLayer));
             if ((uint)destinationLayer >= 32) throw new ArgumentOutOfRangeException(nameof(destinationLayer));
@@ -463,10 +468,17 @@ namespace ShaderConversion
             LightRecords = lightRecords;
             FeedbackWriter = feedbackWriter;
             UpgradeSerializedFields = upgradeSerializedFields;
+            PreferNativeUrp = preferNativeUrp;
             OpaqueForeground = opaqueForeground;
             CaptureBackground = captureBackground;
             EnclosingSky = enclosingSky;
         }
+
+        /// <summary>For unindexed bundle loads, leave explicitly Universal Pipeline shaders
+        /// to the player. Source integrity checks and serialized field upgrades still apply.</summary>
+        public StereoSceneCompatibility WithNativeUrpPassthrough() =>
+            new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
+                UpgradeSerializedFields, OpaqueForeground, CaptureBackground, EnclosingSky, true);
 
         /// <summary>When also offering OpaqueCaptureOrder, supply additional
         /// foreground-only prefab addresses, or an empty collection to use just
@@ -475,7 +487,7 @@ namespace ShaderConversion
         /// A stock opaque copy still approximates the first visible named capture.</summary>
         public StereoSceneCompatibility WithOpaqueForeground(IReadOnlyCollection<string> additionalPrefabs) =>
             new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
-                UpgradeSerializedFields, additionalPrefabs ?? throw new ArgumentNullException(nameof(additionalPrefabs)), CaptureBackground, EnclosingSky);
+                UpgradeSerializedFields, additionalPrefabs ?? throw new ArgumentNullException(nameof(additionalPrefabs)), CaptureBackground, EnclosingSky, PreferNativeUrp);
 
         /// <summary>Extend a proven LayeredSceneColor route to an isolated pair of prefabs.
         /// Given the exact reader address, return its only earlier background address or null.
@@ -484,7 +496,7 @@ namespace ShaderConversion
         /// Treat this as an approximation since tied transparent queues can sort by distance.</summary>
         public StereoSceneCompatibility WithCaptureBackground(Func<string, string> resolveBackground) =>
             new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
-                UpgradeSerializedFields, OpaqueForeground, resolveBackground ?? throw new ArgumentNullException(nameof(resolveBackground)), EnclosingSky);
+                UpgradeSerializedFields, OpaqueForeground, resolveBackground ?? throw new ArgumentNullException(nameof(resolveBackground)), EnclosingSky, PreferNativeUrp);
 
         /// <summary>Opt in to an ordering approximation for one nested, inward-facing sky pair.
         /// The callback receives the prefab address and a conservative inner radius in prefab
@@ -494,12 +506,15 @@ namespace ShaderConversion
         public StereoSceneCompatibility WithEnclosingSky(Func<string, float, bool> stablePrefab) =>
             new StereoSceneCompatibility(SourceLayer, DestinationLayer, SkyboxMaterials, LightRecords, FeedbackWriter,
                 UpgradeSerializedFields, OpaqueForeground, CaptureBackground,
-                stablePrefab ?? throw new ArgumentNullException(nameof(stablePrefab)));
+                stablePrefab ?? throw new ArgumentNullException(nameof(stablePrefab)), PreferNativeUrp);
     }
 
     /// <summary>Private bundle copy when a pass or serialized type changed and a status per request.</summary>
     public sealed class StereoBlitResult
     {
+        /// <summary>Every embedded shader selected the native URP route. No legacy render inputs were prepared.</summary>
+        public bool NativeUrp { get; internal set; }
+
         /// <summary>When non-null, the requested scene-color contract could not be established.
         /// Do not load this bundle on the SPI path. Original bytes remain unchanged.</summary>
         public string SceneColorBlocker { get; internal set; }
@@ -540,6 +555,11 @@ namespace ShaderConversion
         /// <summary>Number of verified field renames across serialized type definitions, including font materials.</summary>
         public int RemappedSerializedFields { get; internal set; }
 
+        /// <summary>Exported prefabs with local camera target or text dependencies that
+        /// require setup before the first instance is created.</summary>
+        public (string Address, bool Camera, bool Text)[] InputPrefabs { get; internal set; } =
+            System.Array.Empty<(string, bool, bool)>();
+
         /// <summary>Number of legacy TMP font type definitions whose material field was renamed.
         /// Each definition can cover several fonts and text components.</summary>
         public int RemappedFontMaterialTypes { get; internal set; }
@@ -579,6 +599,8 @@ namespace ShaderConversion
         /// <summary>Private 1088-byte camera bank. Fullscreen quad VP at rows 24–31, scene projection at 32–39,
         /// inverse projection at 40–47, positive-forward camera-to-world at 56–63 and eye origins at 64–65.</summary>
         public const string FullscreenCameraBuffer = "BSLOP_FullscreenCamera";
+        /// <summary>Read-only camera fields for qualified fragments. Contains no draw placement.</summary>
+        public const string SceneCameraBuffer = "BSLOP_SceneCamera";
         /// <summary>Private prepass texture for shaders that read legacy opaque depth.</summary>
         public const string OpaqueDepthTexture = "BSLOP_OpaqueDepthTexture";
         /// <summary>Private LightMode for the optional OpaqueCaptureOrder draw list.</summary>

@@ -91,7 +91,7 @@ namespace ShaderConversion
                         RequireValid(envelope.Version == 201806140 && envelope.ProgramType == Number(record, "m_GpuProgramType")
                             && envelope.Keywords.SequenceEqual(keys) && envelope.LocalKeywords.Length == 0, "Multipass surface metadata/envelope mismatch");
                         RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[index]), "Original multipass surface envelope cannot round-trip");
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                        UnityBindings.ValidateUnchanged(envelope, record, Name,
                             "Original multipass surface envelope bindings disagree");
                         var plan = MonoToSpiMultipassSurfaceProfile.Plan(record, vertex, passIndex, keys.Contains("SHADOWS_CUBE"), Name);
                         var proof = D3D11MonoMultipassSurfaceContract.Validate(envelope.Dxbc, plan, passIndex, passIndex == 3 && keys.Contains("SHADOWS_CUBE"));
@@ -169,7 +169,7 @@ namespace ShaderConversion
                         envelope.Dxbc = converted.Program; envelope.Keywords = envelope.Keywords.Concat(viewer ? new[] { Spi, Compatibility } : new[] { Compatibility }).ToArray();
                         AppendKeywords(record, viewer ? new[] { spi, marker } : new[] { marker });
                         if (viewer) SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | 1L << 11 | (vertex ? 1L << 21 : 0));
-                        RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                        UnityBindings.ValidateUnchanged(envelope, record, Name,
                             "Added multipass surface bindings disagree");
                         var bytes = envelope.Encode();
                         if (added.TryGetValue(sourceIndex, out int index)) RequirePreserved(output[index].SequenceEqual(bytes), "Shared original alias has conflicting added semantics");

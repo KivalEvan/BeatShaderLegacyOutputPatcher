@@ -1,0 +1,259 @@
+diff --git a/SabersCore/Models/CustomSaberData.cs b/SabersCore/Models/CustomSaberData.cs
+--- a/SabersCore/Models/CustomSaberData.cs
++++ b/SabersCore/Models/CustomSaberData.cs
+@@ -1,4 +1,6 @@
+-﻿namespace SabersCore.Models;
++﻿using ShaderConversion.URP;
++
++namespace SabersCore.Models;
+ 
+ public class CustomSaberData(
+     CustomSaberMetadata metadata,
+@@ -7,6 +9,14 @@
+     public CustomSaberMetadata Metadata { get; } = metadata;
+     public ISaberPrefab Prefab { get; } = customSaberPrefab;
+ 
++    internal CachedAssetInputs? Inputs { get; init; }
++
++    internal void Track(SaberInstanceSet instance)
++    {
++        Inputs?.Track(instance.LeftSaber?.GameObject);
++        Inputs?.Track(instance.RightSaber?.GameObject);
++    }
++
+     public void Dispose()
+     {
+         Prefab.Dispose();
+diff --git a/SabersCore/Services/SaberInstanceFactory.cs b/SabersCore/Services/SaberInstanceFactory.cs
+--- a/SabersCore/Services/SaberInstanceFactory.cs
++++ b/SabersCore/Services/SaberInstanceFactory.cs
+@@ -31,7 +31,9 @@
+         }
+ 
+         var saberData = await sabersLoader.GetSaberData(meta.SaberFile, true, token);
+-        return saberData.Prefab?.Instantiate() ?? CreateNewDefaultSaberSet();
++        var instance = saberData.Prefab?.Instantiate() ?? CreateNewDefaultSaberSet();
++        if (saberData is CustomSaberData source) source.Track(instance);
++        return instance;
+     }
+ 
+     public async Task<SaberInstanceSet> ReplaceTrailsWithOther(SaberInstanceSet saberInstance, string? saberHash, CancellationToken token)
+@@ -49,6 +51,7 @@
+ 
+         var leftTrails = newSaberData.Prefab.GetTrailsForType(SaberType.SaberA);
+         var rightTrails = newSaberData.Prefab.GetTrailsForType(SaberType.SaberB);
++        if (newSaberData is CustomSaberData source) source.Track(saberInstance);
+         return saberInstance.WithTrails(leftTrails, rightTrails);
+     }
+ 
+diff --git a/SabersCore/Services/SaberFileManager.cs b/SabersCore/Services/SaberFileManager.cs
+--- a/SabersCore/Services/SaberFileManager.cs
++++ b/SabersCore/Services/SaberFileManager.cs
+@@ -75,12 +75,7 @@
+         }
+     }
+     
+-    private static string[] SaberFileTypes => [
+-        // todo: enable legacy file types after implementing shader patches
+-        // "saber",
+-        // "whacker",
+-        "saber2"
+-    ];
++    private static readonly string[] SaberFileTypes = ["saber", "whacker", "saber2"];
+ 
+     private IEnumerable<FileInfo> EnumerateSaberFiles() =>
+         SaberFileTypes.SelectMany(type => 
+diff --git a/SabersCore/Directory.Build.props b/SabersCore/Directory.Build.props
+--- a/SabersCore/Directory.Build.props
++++ b/SabersCore/Directory.Build.props
+@@ -20,7 +20,6 @@
+   <ItemGroup>
+     <DependsOn Include="BSIPA" Version="^4.3.0"/>
+     <DependsOn Include="SiraUtil" Version="^3.5.0"/>
+-    <DependsOn Include="AssetBundleLoadingTools" Version="^1.2.0"/>
+     <DependsOn Include="AssetComponents" Version="^0.1.0"/>
+   </ItemGroup>
+   
+diff --git a/SabersCore/SabersCore.csproj b/SabersCore/SabersCore.csproj
+--- a/SabersCore/SabersCore.csproj
++++ b/SabersCore/SabersCore.csproj
+@@ -42,9 +42,9 @@
+     </ItemGroup>
+ 
+     <ItemGroup>
+-        <Reference Include="AssetBundleLoadingTools">
++        <Reference Include="ShaderConversion.URP">
+             <Private>false</Private>
+-            <HintPath>$(BeatSaberDir)\Plugins\AssetBundleLoadingTools.dll</HintPath>
++            <HintPath>$(BeatSaberDir)\Libs\ShaderConversion.URP.dll</HintPath>
+         </Reference>
+         <Reference Include="AssetComponents">
+             <HintPath>$(BeatSaberDir)\Libs\AssetComponents.dll</HintPath>
+diff --git a/SabersCore/Utilities/Common/BundleLoading.cs b/SabersCore/Utilities/Common/BundleLoading.cs
+--- a/SabersCore/Utilities/Common/BundleLoading.cs
++++ b/SabersCore/Utilities/Common/BundleLoading.cs
+@@ -1,18 +1,12 @@
+ ﻿using System.IO;
+ using System.Threading.Tasks;
+-using AssetBundleLoadingTools.Utilities;
+ using UnityEngine;
+ 
+ namespace SabersCore.Utilities.Common;
+ 
+-/// <summary>
+-/// Uses AssetBundleExtensions to greatly simplify async <seealso cref="AssetBundle"/> loading
+-/// </summary>
++// Native URP stream loading for .saber2. Legacy formats use BSLOP.
+ internal static class BundleLoading
+ {
+-    public static async Task<AssetBundle?> LoadBundle(string path) =>
+-        await AssetBundleExtensions.LoadFromFileAsync(path);
+-
+     public static async Task<AssetBundle?> LoadBundle(Stream stream)
+     {
+         if (!stream.CanRead || !stream.CanSeek)
+@@ -20,7 +14,6 @@
+ 
+         await Task.CompletedTask;
+         return AssetBundle.LoadFromStream(stream);
+-        //return await AssetBundleExtensions.LoadFromStreamAsync(stream);
+     }
+ 
+     private static async Task<AssetBundle?> CopyStreamAndLoadBundle(Stream stream)
+@@ -29,13 +22,11 @@
+         await stream.CopyToAsync(memoryStream);
+         await Task.CompletedTask;
+         return AssetBundle.LoadFromStream(memoryStream);
+-        // return await AssetBundleExtensions.LoadFromStreamAsync(memoryStream);
+     }
+ 
+     public static async Task<T?> LoadAsset<T>(AssetBundle bundle, string assetPath) where T : Object
+     {
+         await Task.CompletedTask;
+         return bundle.LoadAsset<T>(assetPath);
+-        // return await AssetBundleExtensions.LoadAssetAsync<T>(bundle, assetPath);
+     }
+ }
+diff --git a/SabersCore/Services/Legacy/SaberLoader.cs b/SabersCore/Services/Legacy/SaberLoader.cs
+--- a/SabersCore/Services/Legacy/SaberLoader.cs
++++ b/SabersCore/Services/Legacy/SaberLoader.cs
+@@ -5,6 +5,7 @@
+ using SabersCore.Models;
+ using SabersCore.Utilities.Common;
+ using SabersCore.Utilities.Extensions;
++using ShaderConversion.URP;
+ using UnityEngine;
+ 
+ namespace SabersCore.Services;
+@@ -35,22 +36,23 @@
+ 
+             Plugin.Log.Debug($"Attempting to load saber file - {saberFile.FileInfo.Name}");
+ 
+-            bundle = await BundleLoading.LoadBundle(saberFile.FileInfo.FullName);
++            bundle = await CompatibleAssetBundle.LoadFromFileAsync(saberFile.FileInfo.FullName);
+ 
+             if (bundle == null)
+             {
+                 return new NoSaberData(saberFile, SaberLoaderError.NullBundle);
+             }
+ 
+-            saberPrefab = await BundleLoading.LoadAsset<GameObject>(bundle, "_CustomSaber");
++            saberPrefab = bundle.LoadAsset<GameObject>("_CustomSaber");
+ 
+             if (saberPrefab == null)
+             {
+-                bundle.Unload(true);
+                 return new NoSaberData(saberFile, SaberLoaderError.NullAsset);
+             }
+ 
+             var saberDescriptor = saberPrefab.GetComponent<SaberDescriptor>();
++            if (saberDescriptor == null)
++                return new NoSaberData(saberFile, SaberLoaderError.NullAsset);
+             saberPrefab.hideFlags |= HideFlags.DontUnloadUnusedAsset;
+             saberPrefab.name += $" {saberDescriptor.SaberName}";
+ 
+@@ -69,18 +71,20 @@
+             var hasTrails = CustomTrailUtils.GetTrailsFromLegacySaber(saberPrefab).Any();
+             var metadata = new CustomSaberMetadata(saberFile, SaberLoaderError.None, descriptor, hasTrails); 
+             var customSaberPrefab = new LegacyCustomSaberPrefab(saberPrefab);
+-            return new CustomSaberData(metadata, customSaberPrefab);
++            return new CustomSaberData(metadata, customSaberPrefab)
++            {
++                Inputs = CompatibleAssetBundle.UnloadForCache(bundle, saberPrefab)
++            };
+         }
+-        catch (Exception ex)
++        catch (Exception ex) when (ex is not OperationCanceledException and not System.IO.DirectoryNotFoundException)
+         {
+-            if (bundle != null) bundle.Unload(true);
+             Plugin.Log.Error($"Encountered a problem while trying to load file - {saberFile.FileInfo.Name}\n{ex}");
+-            throw;
++            return new NoSaberData(saberFile, SaberLoaderError.Unknown);
+         }
+         finally
+         {
+             if (saberPrefab != null) saberPrefab.hideFlags &= ~HideFlags.DontUnloadUnusedAsset;
+-            if (bundle != null) bundle.Unload(false);
++            if (bundle != null) bundle.Unload(true);
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/SabersCore/Services/Legacy/WhackerLoader.cs b/SabersCore/Services/Legacy/WhackerLoader.cs
+--- a/SabersCore/Services/Legacy/WhackerLoader.cs
++++ b/SabersCore/Services/Legacy/WhackerLoader.cs
+@@ -6,6 +6,7 @@
+ using SabersCore.Models;
+ using SabersCore.Utilities.Common;
+ using SabersCore.Utilities.Extensions;
++using ShaderConversion.URP;
+ using UnityEngine;
+ using Object = UnityEngine.Object;
+ 
+@@ -68,18 +69,17 @@
+             }
+ 
+             await using var bundleStream = bundleEntry.Open();
+-            bundle = await BundleLoading.LoadBundle(bundleStream);
++            bundle = await CompatibleAssetBundle.LoadFromStreamAsync(bundleStream);
+ 
+             if (bundle == null)
+             {
+                 return new NoSaberData(saberFile, SaberLoaderError.NullBundle);
+             }
+ 
+-            saberPrefab = await BundleLoading.LoadAsset<GameObject>(bundle, "_Whacker");
++            saberPrefab = bundle.LoadAsset<GameObject>("_Whacker");
+ 
+             if (saberPrefab == null)
+             {
+-                bundle.Unload(true);
+                 return new NoSaberData(saberFile, SaberLoaderError.NullAsset);
+             }
+ 
+@@ -96,18 +96,20 @@
+             var hasTrails = CustomTrailUtils.GetTrailsFromWhacker(saberPrefab).Any();
+             var metadata = new CustomSaberMetadata(saberFile, SaberLoaderError.None, descriptor, hasTrails);
+             var whackerPrefab = new WhackerPrefab(saberPrefab);
+-            return new CustomSaberData(metadata, whackerPrefab);
++            return new CustomSaberData(metadata, whackerPrefab)
++            {
++                Inputs = CompatibleAssetBundle.UnloadForCache(bundle, saberPrefab)
++            };
+         }
+-        catch (Exception ex)
++        catch (Exception ex) when (ex is not OperationCanceledException and not System.IO.DirectoryNotFoundException)
+         {
+-            if (bundle != null) bundle.Unload(true);
+             Plugin.Log.Error($"Encountered a problem while trying to load file - {saberFile.FileInfo.Name}\n{ex}");
+-            throw;
++            return new NoSaberData(saberFile, SaberLoaderError.Unknown);
+         }
+         finally
+         {
+             if (saberPrefab != null) saberPrefab.hideFlags &= ~HideFlags.DontUnloadUnusedAsset;
+-            if (bundle != null) bundle.Unload(false);
++            if (bundle != null) bundle.Unload(true);
+         }
+     }
+ 

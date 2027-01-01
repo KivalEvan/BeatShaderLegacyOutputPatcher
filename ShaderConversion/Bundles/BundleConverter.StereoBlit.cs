@@ -142,7 +142,7 @@ namespace ShaderConversion
                 StereoRenderingInputs.OffscreenLighting | StereoRenderingInputs.OffscreenSelfSampling |
                 StereoRenderingInputs.FullscreenOpaqueDepth | StereoRenderingInputs.ReflectionLighting |
                 StereoRenderingInputs.OpaqueCaptureOrder | StereoRenderingInputs.FullscreenDepthNormals |
-                StereoRenderingInputs.TransparentParticleColor;
+                StereoRenderingInputs.TransparentParticleColor | StereoRenderingInputs.SceneCamera;
             if ((availableInputs & (StereoRenderingInputs.PunctualLighting | StereoRenderingInputs.DirectionalLighting))
                 == StereoRenderingInputs.PunctualLighting)
                 throw new ArgumentException("Punctual passes require the directional base path", nameof(availableInputs));
@@ -211,12 +211,14 @@ namespace ShaderConversion
                       CheckTrailQueue = directional?.NativeVariants == true && unlit &&
                           (programRepairs & StereoProgramRepairs.NativeParticlePasses) != 0,
                       LateParticles = sharedViewport && repairStaticEyes && (availableInputs & StereoRenderingInputs.TransparentParticleColor) != 0,
+                      SceneCamera = sharedViewport && !member.Endianness && (availableInputs & StereoRenderingInputs.SceneCamera) != 0,
                       AllowBlitDepth = sharedViewport && draws.Count != 0 && (availableInputs & StereoRenderingInputs.FullscreenOpaqueDepth) != 0,
                       DiscoverLayers = prefix == null && sharedViewport && (availableInputs & StereoRenderingInputs.LayeredSceneColor) != 0,
                       TextScale = (programRepairs & StereoProgramRepairs.LegacyTextScale) != 0 ? new TextScalePlan(programRepairs, sharedViewport && repairStaticEyes) : null,
                       Repairs = programRepairs &
                         (StereoProgramRepairs.LayerParity | StereoProgramRepairs.CameraArrayBounds |
                          StereoProgramRepairs.PreferPhysicalCameraEye | StereoProgramRepairs.PointTopology) } : null;
+                bool changed = false;
                 SortedDictionary<long, SortedDictionary<int, List<int>>> groups;
                 HashSet<long> blendOwners;
                 var normalsOverrides = sharedViewport && draws.Count != 0 &&
@@ -225,11 +227,17 @@ namespace ShaderConversion
                     ? OrderedLightRecords.TryFind(manager, assets, member, token) : null;
                 try
                 {
-                    captures?.Read(manager, assets, member, token);
+                    captures?.Read(manager, assets, member, token,
+                        preferNativeUrp: sceneCompatibility.PreferNativeUrp && draws.Count == 0);
                     if (captures != null && (captures.ReservedInputs & availableInputs) != 0)
                     {
                         result.InputBlocker = "Source already owns a requested private binding. Prepare from original bytes.";
                         return result;
+                    }
+                    if (captures?.NativeUrpOnly == true)
+                    {
+                        result.NativeUrp = true;
+                        return Finish();
                     }
                     groups = ReadSceneOwners(manager, assets, member, draws, result.Status, captures, records,
                         sceneCompatibility, availableInputs, normalsOverrides, token, out blendOwners);
@@ -240,7 +248,7 @@ namespace ShaderConversion
                     result.SceneColorBlocker = e.Message;
                     return result;
                 }
-                bool changed = result.RemovedGrabPasses != 0 || result.RepairedEyeShaders != 0 || result.RemovedShadowPasses != 0
+                changed = result.RemovedGrabPasses != 0 || result.RepairedEyeShaders != 0 || result.RemovedShadowPasses != 0
                     || result.PointTopologyPrograms != 0 || result.BoundedCameraPrograms != 0 || result.LayerParityPrograms != 0;
                 void CommitObject(AssetFileInfo info, AssetTypeValueField value)
                 {
@@ -417,11 +425,7 @@ namespace ShaderConversion
                             foreach (int request in draw.Value) result.Status[request] = outcome;
                         }
                         if (initial == programs.Count) continue;
-                        layout.Write(programs);
-                        var reread = ShaderProgramLayout.Read(shader, schema.EntrySize, member.UnityVersion, true).TargetPrograms;
-                        RequirePreserved(programs.Count == reread.Count, "Fullscreen program table length changed");
-                        for (int i = 0; i < programs.Count; ++i)
-                            RequirePreserved(programs[i].SequenceEqual(reread[i]), "Fullscreen program replay mismatch");
+                        WriteCameraPrograms(shader, schema, member.UnityVersion, layout, programs);
                         CommitObject(info, shader);
                         result.AlignedFullscreenLayers += aligned;
                         if (retainedGlobal) result.PreservedGlobalPasses++;
@@ -462,37 +466,108 @@ namespace ShaderConversion
                     result.DrawBeforeOpaqueCopy = captures.TryPreparePrefix(manager, assets, member, result, source, CommitObject);
                 if (result.DrawBeforeOpaqueCopy && captures.DiscoverLayers)
                     result.RequiredInputs |= StereoRenderingInputs.LayeredSceneColor;
-                if (sceneCompatibility.UpgradeSerializedFields || (programRepairs & StereoProgramRepairs.LegacyTextMeshProMaterial) != 0)
+                return Finish();
+
+                StereoBlitResult Finish()
                 {
-                    result.RemappedSerializedFields = UpgradeSerializedFields(manager, assets, member, token,
-                        fontOnly: !sceneCompatibility.UpgradeSerializedFields, out int fontMaterials);
-                    result.RemappedFontMaterialTypes = fontMaterials;
+                    if (sceneCompatibility.UpgradeSerializedFields || (programRepairs & StereoProgramRepairs.LegacyTextMeshProMaterial) != 0)
+                    {
+                        result.RemappedSerializedFields = UpgradeSerializedFields(manager, assets, member, token,
+                            fontOnly: !sceneCompatibility.UpgradeSerializedFields, out int fontMaterials);
+                        result.RemappedFontMaterialTypes = fontMaterials;
+                    }
+                    if (!result.NativeUrp)
+                    {
+                        if (sceneCompatibility.SourceLayer != sceneCompatibility.DestinationLayer)
+                            result.RemappedLayerObjects = TryRemapDedicatedCameraLayer(sceneCompatibility, manager, assets, member, CommitObject, token);
+                        captures?.BindSceneCamera(manager, assets, member, result, CommitObject, token);
+                        if (captures?.InputArchive != null)
+                            FindInputPrefabs(manager, assets, captures, member, result, token);
+                    }
+                    if (!changed && result.RemappedSerializedFields == 0) return result;
+                    var scratch = new byte[StreamBufferSizeBytes];
+                    foreach (var info in file.AssetInfos)
+                    {
+                        if (info.Replacer == null)
+                            info.Replacer = new BundleScriptStripper.BorrowedObjectReplacer(member.Objects[info.PathId].Payload, scratch, token);
+                    }
+                    bundle.file.BlockAndDirInfo.DirectoryInfos[index].SetNewData(file);
+                    byte[] output = BundleScriptStripper.WriteConvertedBundle(bundle.file,
+                        (int)Math.Min(int.MaxValue, limits.MaximumDecompressedBundleBytes), limits.MaximumInputBytes, token);
+                    var verified = Load(check, output, "stereo.bundle", limits, token);
+                    // Changed objects have explicit expected serialized bytes. No verification exemptions.
+                    Verify(original, Capture(check, verified, token), new Dictionary<string, Dictionary<long, ShaderRewrite>>(),
+                        check, verified, token, out _);
+                    result.BundleBytes = output;
+                    return result;
                 }
-                if (sceneCompatibility.SourceLayer != sceneCompatibility.DestinationLayer)
-                    result.RemappedLayerObjects = TryRemapDedicatedCameraLayer(sceneCompatibility, manager, assets, member, CommitObject, token);
-                if (!changed && result.RemappedSerializedFields == 0) return result;
-                var scratch = new byte[StreamBufferSizeBytes];
-                foreach (var info in file.AssetInfos)
-                {
-                    if (info.Replacer == null)
-                        info.Replacer = new BundleScriptStripper.BorrowedObjectReplacer(member.Objects[info.PathId].Payload, scratch, token);
-                }
-                bundle.file.BlockAndDirInfo.DirectoryInfos[index].SetNewData(file);
-                byte[] output = BundleScriptStripper.WriteConvertedBundle(bundle.file,
-                    (int)Math.Min(int.MaxValue, limits.MaximumDecompressedBundleBytes), limits.MaximumInputBytes, token);
-                var verified = Load(check, output, "stereo.bundle", limits, token);
-                // Changed objects have explicit expected serialized bytes. No verification exemptions.
-                Verify(original, Capture(check, verified, token), new Dictionary<string, Dictionary<long, ShaderRewrite>>(),
-                    check, verified, token, out _);
-                result.BundleBytes = output;
-                return result;
             }
             catch (BundleRejected e) { throw new InvalidDataException(e.Message, e); }
             catch (ShaderValidationException e) { throw new InvalidDataException(e.Message, e); }
             finally { check.UnloadAll(true); manager.UnloadAll(true); }
         }
 
-        // Group repeated event requests by the serialized owner, never by shader display name.
+        // Avoid loading every prefab a second time just to locate embedded targets and text.
+        private static void FindInputPrefabs(AssetsManager manager, AssetsFileInstance assets, SceneColorPlan scene,
+            MemberSnapshot member, StereoBlitResult result, CancellationToken token)
+        {
+            // Loading an otherwise unused camera also loads its target and binds it until
+            // teardown. A camera in the preload table alone is not a reason to do that.
+            bool register = (result.RequiredInputs & StereoRenderingInputs.OffscreenLighting) != 0 ||
+                result.SelfSampledColorTargets.Length != 0;
+            HashSet<long> cameras = null;
+            foreach (var info in assets.file.GetAssetsOfType(AssetClassID.Camera))
+            {
+                token.ThrowIfCancellationRequested();
+                var target = CameraTarget(manager, assets, manager.GetBaseField(assets, info));
+                if (!SingleSliceCameraTarget(target)) continue;
+                string depth = target["m_DepthStencilFormat"].IsDummy ? "m_DepthFormat" : "m_DepthStencilFormat";
+                if (register || !target[depth].IsDummy && Number(target, depth) == 0)
+                    (cameras ??= new HashSet<long>()).Add(info.PathId);
+            }
+            HashSet<int> textTypes = null;
+            if (result.RemappedFontMaterialTypes != 0 || result.RetargetedTextShaders != 0)
+            {
+                for (int i = 0; i < assets.file.Metadata.TypeTreeTypes.Count; ++i)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var script = LocalComponentScript(assets.file, member, i);
+                    if (script != null && TextScript(manager.ReadObjectTree(assets, script)) is TextOwner.Component or TextOwner.Ui)
+                        (textTypes ??= new HashSet<int>()).Add(i);
+                }
+            }
+            if (cameras == null && textTypes == null) return;
+            var table = Items(scene.InputArchive, "m_PreloadTable");
+            List<(string Address, bool Camera, bool Text)> selected = null;
+            foreach (var pair in Items(scene.InputArchive, "m_Container"))
+            {
+                token.ThrowIfCancellationRequested();
+                string address = Text(pair, "first");
+                // The existing address table maps duplicate and external names to zero.
+                if (!scene.InputAddresses.TryGetValue(address, out long rootId) || rootId == 0 ||
+                    !member.Objects.TryGetValue(rootId, out var root) || root.Type != (int)AssetClassID.GameObject) continue;
+                var entry = Field(pair, "second");
+                long start = Number(entry, "preloadIndex"), count = Number(entry, "preloadSize");
+                if (start < 0 || count <= 0 || start > table.Count - count) continue;
+                bool camera = false, text = false;
+                for (int i = (int)start; i < start + count; ++i)
+                {
+                    var dependency = table[i];
+                    if (Number(dependency, "m_FileID") != 0) continue;
+                    long id = Number(dependency, "m_PathID");
+                    if (cameras?.Contains(id) == true) camera = true;
+                    if (textTypes != null && member.Objects.TryGetValue(id, out var item) &&
+                        textTypes.Contains(item.TypeIndex)) text = true;
+                    if ((camera || cameras == null) && (text || textTypes == null)) break;
+                }
+                if (camera || text) (selected ??= new()).Add((address, camera, text));
+            }
+            if (selected == null) return;
+            selected.Sort(static (a, b) => string.CompareOrdinal(a.Address, b.Address));
+            result.InputPrefabs = selected.ToArray();
+        }
+
+        // Group repeated requests by the serialized owner, never by shader display name.
         private static SortedDictionary<long, SortedDictionary<int, List<int>>> ReadSceneOwners(AssetsManager manager,
             AssetsFileInstance assets, MemberSnapshot member, IReadOnlyList<StereoBlit> draws,
             StereoBlitStatus[] status, SceneColorPlan captures, OrderedLightRecords records,
@@ -516,6 +591,11 @@ namespace ShaderConversion
                     addresses[address] = !addresses.ContainsKey(address) && Number(pointer, "m_FileID") == 0 ?
                         Number(pointer, "m_PathID") : 0;
                 }
+            }
+            if (scene.UpgradeSerializedFields && roots.Count == 1 && captures != null)
+            {
+                captures.InputArchive = archive;
+                captures.InputAddresses = addresses;
             }
             if (scene.EnclosingSky != null && roots.Count == 1 && captures?.Directional != null)
                 captures.SkyArchive = archive;

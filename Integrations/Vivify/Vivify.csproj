@@ -25,11 +25,9 @@
     <Error Condition="!Exists('$(VivifySource)/Vivify.csproj')" Text="Set VivifyDir to the patched Vivify checkout root." />
     <Error Condition="!Exists('$(PluginsDir)/Heck.dll')" Text="Supply the mod references under Plugins or set PluginsDir." />
     <Error Condition="!Exists('$(Managed)/Main.dll')" Text="Set BeatSaberDir to the Beat Saber 1.47 game directory." />
-    <Error Condition="!Exists('$(BSLOPLibs)/ShaderConversion.dll')" Text="Build ShaderConversion in Release or supply BSLOPLibs." />
     <Error Condition="!Exists('$(SceneInputsAssembly)')" Text="Build ShaderConversion.URP and put its DLL in BSLOPLibs or supply SceneInputsAssembly." />
   </Target>
   <ItemGroup>
-    <Compile Include="BSLOP/*.cs" />
     <Compile Include="$(VivifySource)/**/*.cs"
              Exclude="$(VivifySource)/obj/**;$(VivifySource)/bin/**;$(VivifySource)/HarmonyPatches/IndexMirrorByHash.cs;$(VivifySource)/PostProcessing/MainEffectRenderer.cs" />
     <EmbeddedResource Include="Vivify.manifest.json" LogicalName="Vivify.manifest.json" />
@@ -42,7 +40,6 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <Reference Include="$(SceneInputsAssembly)" />
-    <Reference Include="$(BSLOPLibs)/ShaderConversion.dll;$(BSLOPLibs)/ShaderConversion.Core.dll" />
     <Reference Include="$(BeatSaberDir)/Libs/0Harmony.dll" />
     <Reference Include="$(PluginsDir)/CustomJSONData.dll;$(PluginsDir)/Heck.dll;$(PluginsDir)/BSML.dll;$(PluginsDir)/AssetBundleLoadingTools.dll" />
     <Reference Include="$(PluginsDir)/SiraUtil.dll" Publicize="true" />

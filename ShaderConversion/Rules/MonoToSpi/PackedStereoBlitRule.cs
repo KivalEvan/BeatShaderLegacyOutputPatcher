@@ -12,6 +12,7 @@ namespace ShaderConversion
     {
         private const string Spi = "STEREO_INSTANCING_ON";
         private const string NativeView = "UnityStereoViewBuffer";
+        // Preserve the published binding names for existing explicit-draw consumers.
         private const string StereoSource = "_VivifyFullscreenSourceArray";
         private const string StereoHistory = "_VivifyFullscreenHistoryArray";
 
@@ -170,14 +171,14 @@ namespace ShaderConversion
             string history = sourceTextures.SingleOrDefault(t => t.BindingName != draw.Source)?.BindingName;
             Require(draw.PackedHistory != null ? history == draw.PackedHistory
                 : history == null || approvedPackedHistories?.Contains(history) == true,
-                "Second texture lacks a proved chart history producer");
+                "Second texture lacks a proved history producer");
             var commonTextures = Items(pixel.CommonParameters, "m_TextureParams");
             RequireValid(commonTextures.Count == sourceTextures.Length && commonTextures.All(c => sourceTextures.Any(t =>
                 names[Number(c, "m_NameIndex")] == t.BindingName && Number(c, "m_Index") == t.Register)),
                 "Shared fullscreen texture associations differ");
             var properties = Items(Field(Field(tree, "m_ParsedForm"), "m_PropInfo"), "m_Props");
             Require(history == null || draw.PackedHistory != null || properties.All(p => Text(p, "m_Name") != history),
-                "Inferred chart history is shadowed by a ShaderLab material property");
+                "Inferred history binding is shadowed by a ShaderLab material property");
             bool IsAlias(string name) => name is StereoSource or StereoHistory;
             RequireValid(properties.All(p => !IsAlias(Text(p, "m_Name"))) && !names.Values.Any(IsAlias),
                 "Preexisting fullscreen source alias");

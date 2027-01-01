@@ -668,8 +668,10 @@ namespace ShaderConversion
                 raw.Read(reader);
                 // AssetsTools.NET 3.0.5 Pack emits UnityFS8 flags67, outside the pinned graph reader's conventions.
                 // Only the existing preview/updater route uses its supported version6 wrapper.
+                long dataOffset = raw.Header.GetFileDataOffset();
                 if (normalizeHeader && raw.Header.Version == 8) raw.Header.Version = 6;
-                return PackLz4Core(raw, maximumPackedBytes, token, packedContext, optionalResourceBudget);
+                return PackLz4Core(raw, maximumPackedBytes, token, packedContext, optionalResourceBudget,
+                    unpacked as LimitedStream, dataOffset);
             }
             finally { raw.Close(); }
         }
@@ -689,7 +691,8 @@ namespace ShaderConversion
         internal static byte[] PackExpandedBundle(AssetBundleFile raw, long maximum, CancellationToken token)
             => PackLz4Core(raw, maximum, token, "Prepared bundle publication");
 
-        private static byte[] PackLz4Core(AssetBundleFile raw, long maximum, CancellationToken token, string context, bool optionalResourceBudget = false)
+        private static byte[] PackLz4Core(AssetBundleFile raw, long maximum, CancellationToken token, string context,
+            bool optionalResourceBudget = false, LimitedStream ownedSource = null, long dataOffset = 0)
         {
             token.ThrowIfCancellationRequested();
             const int blockBytes = 128 * 1024;
@@ -717,7 +720,10 @@ namespace ShaderConversion
                 // A tight producer limit may require the previous HC ratio. Incompressible
                 // blocks are stored raw, so the expanded payload bounds the fast path.
                 bool tightLimit = dataBytes + headerBytes + LZ4Codec.MaximumOutputSize(MaximumDirectoryMetadataSizeBytes) > maximum;
-                WriteArchiveBlocks(source, scratch, blocks, blockBytes, token, tightLimit);
+                if (ownedSource != null && dataOffset >= 0 && dataOffset == ownedSource.Length - dataBytes)
+                    WriteArchiveBlocksCore(source, scratch, blocks, blockBytes, token, tightLimit, ownedSource, dataOffset);
+                else
+                    WriteArchiveBlocks(source, scratch, blocks, blockBytes, token, tightLimit);
                 var info = DirectoryBytes(); var encoded = new byte[LZ4Codec.MaximumOutputSize(info.Length)];
                 int infoSize = LZ4Codec.Encode(info, 0, info.Length, encoded, 0, encoded.Length, LZ4Level.L09_HC);
                 Require(infoSize > 0, "LZ4 archive directory encoding failed.");
@@ -736,6 +742,10 @@ namespace ShaderConversion
 
         private static void WriteArchiveBlocks(Stream source, Stream target, AssetBundleBlockInfo[] blocks,
             int blockBytes, CancellationToken token, bool highCompression)
+            => WriteArchiveBlocksCore(source, target, blocks, blockBytes, token, highCompression, null, 0);
+
+        private static void WriteArchiveBlocksCore(Stream source, Stream target, AssetBundleBlockInfo[] blocks,
+            int blockBytes, CancellationToken token, bool highCompression, LimitedStream ownedSource, long dataOffset)
         {
             var level = highCompression ? LZ4Level.L09_HC : LZ4Level.L00_FAST;
             const int maximumWorkers = 4;
@@ -777,6 +787,10 @@ namespace ShaderConversion
                         at += read;
                     }
                 }
+
+                // All workers read independent copies. Only the private, forward-only writer
+                // can return consumed chunks for scratch to rent during this same pack.
+                ownedSource?.ReleaseBefore(dataOffset + source.Position);
 
                 // Only compression runs concurrently. Each block starts with an empty
                 // dictionary, and the directory and payload are emitted in source order.
@@ -1002,6 +1016,7 @@ namespace ShaderConversion
             private ArrayPool<byte> pool;
             private long length, position;
             private bool disposed, sealedView;
+            private int releasedChunks;
             internal LimitedStream(long limit, string context = null, bool reuseChunks = false)
             {
                 this.limit = limit; this.context = context; chunks = new List<byte[]>();
@@ -1042,8 +1057,14 @@ namespace ShaderConversion
                     start += size; count -= size;
                 }
             }
+            private void CheckRetained(long start)
+            {
+                if (start / ChunkBytes < releasedChunks)
+                    throw new InvalidOperationException("Cannot reread released private archive data.");
+            }
             private void Copy(long start, byte[] buffer, int offset, int count, bool write)
             {
+                if (count > 0) CheckRetained(start);
                 while (count > 0)
                 {
                     int chunk = (int)(start / ChunkBytes), at = (int)(start % ChunkBytes);
@@ -1062,6 +1083,7 @@ namespace ShaderConversion
             public override int ReadByte()
             {
                 Open(); if (position >= length) return -1;
+                CheckRetained(position);
                 int value = chunks[(int)(position / ChunkBytes)][(int)(position % ChunkBytes)]; position++; return value;
             }
             public override void Write(byte[] buffer, int offset, int count)
@@ -1116,6 +1138,18 @@ namespace ShaderConversion
                 pool = null;
                 return view;
             }
+            internal void ReleaseBefore(long end)
+            {
+                Open();
+                Require(readOnly && pool != null && end >= 0 && end <= length, "Invalid private archive release.");
+                if (position != end) return;
+                int complete = end == length ? chunks.Count : (int)(end / ChunkBytes);
+                while (releasedChunks < complete)
+                {
+                    pool.Return(chunks[releasedChunks]);
+                    chunks[releasedChunks++] = null;
+                }
+            }
             internal byte[] ToArray()
             { var result = new byte[checked((int)length)]; Copy(0, result, 0, result.Length, false); return result; }
             internal void CopyRange(long start, byte[] target, int offset, int count)
@@ -1124,7 +1158,7 @@ namespace ShaderConversion
             {
                 if (disposing && !disposed && pool != null)
                 {
-                    foreach (var chunk in chunks) pool.Return(chunk);
+                    for (int i = releasedChunks; i < chunks.Count; i++) pool.Return(chunks[i]);
                     chunks.Clear();
                 }
                 disposed = true;

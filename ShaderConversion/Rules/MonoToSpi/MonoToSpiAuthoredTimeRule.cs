@@ -70,7 +70,7 @@ namespace ShaderConversion
                         && envelope.Keywords.SequenceEqual(selector) && envelope.LocalKeywords.SequenceEqual(locals),
                         "Authored native-time original metadata/envelope differs");
                     RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[index]), "Authored native-time original envelope cannot round-trip");
-                    RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                    UnityBindings.ValidateUnchanged(envelope, record, Name,
                         "Authored native-time original metadata/envelope bindings differ");
                     plans[index] = MonoToSpiAuthoredTimeProfile.Plan(record, vertex, Name);
                 }
@@ -120,7 +120,7 @@ namespace ShaderConversion
                     envelope.Dxbc = results[index].Program; envelope.Keywords = envelope.Keywords.Concat(new[] { Spi, Compatibility }).ToArray();
                     AppendKeywords(record, new[] { spi, marker });
                     SetNumber(Field(record, "m_ShaderRequirements"), 227 | 1L << 11 | (vertex ? 1L << 21 : 0));
-                    RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                    UnityBindings.ValidateUnchanged(envelope, record, Name,
                         "Authored native-time added metadata/envelope bindings differ");
                     SetNumber(Field(record, "m_BlobIndex"), output.Count); output.Add(envelope.Encode()); records.Add(record);
                 }

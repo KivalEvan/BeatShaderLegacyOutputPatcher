@@ -63,7 +63,7 @@ namespace ShaderConversion
                 Require(program.ProgramType == (stage.Item2 == 1 ? 15 : 17) || program.ProgramType == (stage.Item2 == 1 ? 16 : 18),
                     "Native-free varying source requires matching SM4/SM5 VS/PS");
                 int tier = checked((int)Number(record, "m_ShaderHardwareTier")); RequireValid(tier >= 0 && tier <= 3, "Native-free varying source tier is invalid");
-                RequirePreserved(UnityBindings.Rewrite(program, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(program.Bindings),
+                UnityBindings.ValidateUnchanged(program, record, Name,
                     "Native-free varying complete native binding bytes cannot round-trip");
                 entries.Add(new Entry { Record = record, Records = Array(Field(Field(pass, stage.Item1), "m_SubPrograms")), Program = program,
                     Index = index, Stage = stage.Item2, Tier = tier, Global = global, Local = local });

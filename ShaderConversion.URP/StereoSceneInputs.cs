@@ -8,10 +8,10 @@ using UnityEngine.Rendering.Universal;
 
 namespace ShaderConversion.URP;
 
-/// <summary>URP producers requested by one converted custom bundle. The host still owns
-/// charts, content, camera selection and the renderer feature that enqueues this lease.</summary>
+/// <summary>URP producers requested by one converted custom bundle. The shared loader or
+/// an explicit renderer owner enqueues this lease and releases it after the final draw.</summary>
 /// <remarks>Unity thread only. Do not retain the converted bundle for these inputs.</remarks>
-public sealed class StereoSceneInputs : IDisposable
+public sealed partial class StereoSceneInputs : IDisposable
 {
     private readonly LegacySceneColor? _color;
     private readonly RenderObjectsPass? _beforeCopy, _afterCopy;
@@ -19,6 +19,7 @@ public sealed class StereoSceneInputs : IDisposable
     private readonly DepthInput? _nativeDepth;
     private readonly PackedDepthNormalsPass? _packedDepthNormals;
     private readonly bool _viewsRequired;
+    private readonly bool _sceneCamera;
     private readonly HashSet<RenderTexture>? _offscreenTargets;
     private readonly int _reflectionLayers;
     private readonly SelfSamplePass? _selfSample;
@@ -99,6 +100,7 @@ public sealed class StereoSceneInputs : IDisposable
         if ((plan.RequiredInputs & (StereoRenderingInputs.OpaqueDepthPrepass | StereoRenderingInputs.FullscreenOpaqueDepth)) != 0)
             _depth = new OpaqueDepthPass(plan);
         _viewsRequired = (plan.RequiredInputs & StereoRenderingInputs.FullscreenCamera) != 0;
+        _sceneCamera = (plan.RequiredInputs & StereoRenderingInputs.SceneCamera) != 0;
         _lighting = StereoSceneLighting.Prepare(plan, automaticLighting, stableLayers);
         _reflectionLayers = unchecked((int)plan.ReflectionLightingLayers);
         if ((plan.RequiredInputs & StereoRenderingInputs.OffscreenLighting) != 0)
@@ -124,6 +126,7 @@ public sealed class StereoSceneInputs : IDisposable
                     _views.Rows[24 + column] = _views.Rows[28 + column] = placement.GetColumn(column);
             }
             _lighting?.Activate();
+            if (_sceneCamera) SceneCameraPass.Acquire();
             _active = true;
         }
         catch
@@ -135,6 +138,7 @@ public sealed class StereoSceneInputs : IDisposable
 
     public void Dispose()
     {
+        if (_active && _sceneCamera) SceneCameraPass.Release();
         _active = false;
         _views?.Dispose();
         _views = null;
@@ -168,6 +172,7 @@ public sealed class StereoSceneInputs : IDisposable
             _lighting.Enqueue(renderer, false);
             return;
         }
+        if (_sceneCamera) SceneCameraPass.Enqueue(renderer);
         if (_nativeDepth != null) renderer.EnqueuePass(_nativeDepth);
         if (_depth is { Scene: true }) renderer.EnqueuePass(_depth);
         if (_beforeCopy != null) renderer.EnqueuePass(_beforeCopy);
@@ -216,8 +221,8 @@ public sealed class StereoSceneInputs : IDisposable
     // per render even when several mods requested the same phase.
     internal sealed class ScenePasses : ContextItem
     {
-        internal bool Background, Readers, Feedback, Particles;
-        public override void Reset() => Background = Readers = Feedback = Particles = false;
+        internal bool Background, Readers, Feedback, Particles, CameraOpen, CameraClose;
+        public override void Reset() => Background = Readers = Feedback = Particles = CameraOpen = CameraClose = false;
     }
 
     private sealed class OrderedPass : RenderObjectsPass

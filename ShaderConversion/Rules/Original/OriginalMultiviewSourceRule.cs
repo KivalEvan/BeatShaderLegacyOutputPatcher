@@ -76,7 +76,7 @@ namespace ShaderConversion
                 var local = Items(record, "m_LocalKeywordIndices").Select(k => Name(Number(k))).ToArray();
                 RequireValid(program.Keywords.SequenceEqual(global) && program.LocalKeywords.SequenceEqual(local)
                     && program.ProgramType == Number(record, "m_GpuProgramType"), "Builtin multiview envelope/selector metadata differs");
-                RequirePreserved(UnityBindings.Rewrite(program, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(program.Bindings),
+                UnityBindings.ValidateUnchanged(program, record, Name,
                     "Builtin multiview native ABI does not round-trip");
                 Require(program.ProgramType == (stage.Item2 == 1 ? 15 : 17) || program.ProgramType == (stage.Item2 == 1 ? 16 : 18),
                     "Builtin multiview requires an original SM4/SM5 stage");

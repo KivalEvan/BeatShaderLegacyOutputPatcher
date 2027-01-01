@@ -26,7 +26,8 @@
     <Reference Include="$(BSLOPLibs)/ShaderConversion.dll;$(BSLOPLibs)/ShaderConversion.Core.dll" Condition="'$(BSLOPLibs)' != ''" />
     <Reference Include="mscorlib" HintPath="$(Managed)/mscorlib.dll" />
     <Reference Include="$(Managed)/netstandard.dll;$(Managed)/System.dll;$(Managed)/System.Core.dll;$(Managed)/System.Runtime.dll;$(Managed)/System.Memory.dll" />
-    <Reference Include="$(Managed)/UnityEngine.CoreModule.dll;$(Managed)/UnityEngine.VRModule.dll;$(Managed)/UnityEngine.XRModule.dll" />
+    <Reference Include="$(Managed)/UnityEngine.CoreModule.dll;$(Managed)/UnityEngine.AssetBundleModule.dll;$(Managed)/UnityEngine.VRModule.dll;$(Managed)/UnityEngine.XRModule.dll" />
+    <Reference Include="$(Managed)/UnityEngine.UI.dll;$(Managed)/Unity.TextMeshPro.dll" />
     <Reference Include="$(Managed)/Unity.RenderPipelines.Core.Runtime.dll;$(Managed)/Unity.RenderPipelines.Universal.Runtime.dll" />
   </ItemGroup>
 </Project>

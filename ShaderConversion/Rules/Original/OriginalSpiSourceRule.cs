@@ -216,7 +216,7 @@ namespace ShaderConversion
                             && program.LocalKeywords.SequenceEqual(l), "Original flat SPI metadata/envelope mismatch");
                         bool procedural = g.Contains("PROCEDURAL_INSTANCING_ON");
                         if (!allowProcedural || g.Contains(Sps))
-                            RequirePreserved(UnityBindings.Rewrite(program, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(program.Bindings),
+                            UnityBindings.ValidateUnchanged(program, record, Name,
                                 "Original flat SPI native bindings cannot round-trip");
                         Require(!l.Any(IsStereo) && !l.Contains("INSTANCING_ON") && !l.Contains("PROCEDURAL_INSTANCING_ON") && !g.Concat(l).Any(key => key == Marker
                             || key == "PROCEDURAL_INSTANCING_ON" && !allowProcedural || key == "DOTS_INSTANCING_ON" || IsStereo(key) && key != Spi && key != Sps),

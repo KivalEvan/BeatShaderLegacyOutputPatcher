@@ -2,7 +2,7 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-namespace Vivify.Managers;
+namespace ShaderConversion.URP;
 
 // Current TMP writes signed distance scale to UV0.w. The older stock SDF
 // shaders read UV1.y, which now varies across the corners of a single glyph.
@@ -16,7 +16,7 @@ internal sealed class LegacyTextMaterials
 
     internal LegacyTextMaterials()
     {
-        // The player's addressable fonts own these shaders. Shader.Find may
+        // The player's fonts own these shaders. Shader.Find may
         // return null or a previous bundle's shader with the same name.
         Shader? full = null, mobile = null;
         bool multipleFull = false, multipleMobile = false;
@@ -63,8 +63,7 @@ internal sealed class LegacyTextMaterials
             material.shader = target;
             if (material.renderQueue != queue) material.renderQueue = queue;
         }
-        // Some prefabs have no styled override. Keep the map's own default
-        // before Vivify decides whether the component needs a fallback font.
+        // A prefab without a styled override should keep its own font's default.
         if (shared == null) text.fontSharedMaterial = material;
     }
 

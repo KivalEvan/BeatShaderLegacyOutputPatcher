@@ -246,7 +246,7 @@ namespace ShaderConversion
                     var envelope = programs[index]; RequireValid(envelope.Version == 201806140 && envelope.ProgramType == (vertex ? 15 : 17)
                         && envelope.Keywords.Length == 0 && envelope.LocalKeywords.SequenceEqual(local), "Screen-space metadata/envelope selector mismatch");
                     RequirePreserved(envelope.Encode().SequenceEqual(layout.TargetPrograms[index]), "Original screen-space envelope cannot round-trip");
-                    RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                    UnityBindings.ValidateUnchanged(envelope, record, Name,
                         "Original screen-space metadata/envelope bindings disagree");
                     plans[index] = Plan(record, vertex, Name);
                 }
@@ -301,7 +301,7 @@ namespace ShaderConversion
                     }
                     envelope.Dxbc = results[index].Program; envelope.Keywords = envelope.Keywords.Concat(new[] { Spi, Compatibility }).ToArray();
                     AppendKeywords(record, new[] { spi, marker }); SetNumber(Field(record, "m_ShaderRequirements"), 227 | 1L << 11 | (vertex ? 1L << 21 : 0));
-                    RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                    UnityBindings.ValidateUnchanged(envelope, record, Name,
                         "Added screen-space metadata/envelope bindings disagree");
                     SetNumber(Field(record, "m_BlobIndex"), output.Count); output.Add(envelope.Encode()); records.Add(record);
                 }

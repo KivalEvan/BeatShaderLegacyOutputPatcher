@@ -613,7 +613,7 @@ namespace ShaderConversion
                     AppendKeywords(record, addedIndices);
                     SetNumber(Field(record, "m_BlobIndex"), output.Count);
                     SetNumber(Field(record, "m_ShaderRequirements"), Number(record, "m_ShaderRequirements") | (1L << 11) | (stage.Item3 ? 1L << 21 : 0));
-                    RequirePreserved(UnityBindings.Rewrite(envelope, record, Name, new BufferBindingEdit[0], new HashSet<string>()).SequenceEqual(envelope.Bindings),
+                    UnityBindings.ValidateUnchanged(envelope, record, Name,
                         "Added SPI envelope and binding metadata disagree");
                     records.Add(record); output.Add(envelope.Encode()); conversions.Add(converted.Report);
                 }

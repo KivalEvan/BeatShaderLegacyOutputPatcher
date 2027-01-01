@@ -1,47 +1,39 @@
-# Vivify stereo rendering
+# Shared scene loading with Vivify
 
 [Overview](../README.md) · [Install or build Vivify](../Integrations/Vivify/README.md) · [Supported cases and limits](COVERAGE.md) · [Public types](../ShaderConversion/Contracts/StereoBlit.cs) · [Converter](../ShaderConversion/Bundles/BundleConverter.StereoBlit.cs)
 
-Vivify owns a timeline of fullscreen draws, cameras, named textures and scene objects. BSLOP can inspect the exact material and pass each event requests before Unity loads an archive. A scene can need a texture at draw time even when every program already has a stereo variant.
+Vivify uses the same [shared loader](../ShaderConversion.URP/CompatibleAssetBundle.cs) as any other mod that can keep a Unity bundle open through its last draw. The [patch](../Integrations/Vivify/Vivify-1.47.patch) only changes the load site. There are no BSLOP calls in Vivify’s event handlers, effects, cameras or disposal code.
 
 ## What the host supplies
 
-The converter returns compatible bytes and a plan for the inputs the converted draws read. Vivify still decides when to create objects, play events and draw effects. The [shared library](../ShaderConversion.URP/README.md) supplies missing BiRP data from the current camera, lights and render targets. Vivify is one consumer. Other asset mods can supply a scene plan without a chart. A request for a texture describes its contents, eye layout and lifetime. A property name alone cannot establish any of those.
+```csharp
+AssetBundle? bundle = ShaderConversion.URP.CompatibleAssetBundle.LoadFromFile(path, crc);
+```
 
-| Owner | Responsibility |
-| --- | --- |
-| Converter | Preserve the original bundle, prepare programs and serialized references, identify readers and report approximations. |
-| Compatibility layer | Bind the current eye, color, depth and lighting data to qualifying draws. Reuse an existing producer when its output matches. Keep private images and buffers scoped to their readers. |
-| Game and URP | Decide which stock objects draw, which passes they have, and which lighting and shadow settings are active. |
+Vivify selects the file and supplies its original nonzero Unity content CRC. It keeps the returned bundle, calls the usual Unity asset APIs and calls `Unload(true)` when finished. The loader rejects invalid sources and incompatible input plans before handing a bundle to the host. It never retries with the CRC disabled. Other mods can use the [synchronous and asynchronous file, memory and stream APIs](../ShaderConversion.URP/README.md#load-a-bundle) with or without a declared checksum.
 
-For example, a converted fullscreen effect can ask for opaque depth. The adapter can gather the camera's existing caster passes. If the new game no longer gives a stock saber such a pass, leave the gap in the image. Do not add a substitute saber pass, change its material or adjust game quality to reproduce a previous release. Test that the converted effect reads the available depth correctly. Compare stock behavior separately.
+Vivify still reads its own level metadata to select the checksum. No chart, difficulty, event list, material addresses or mod callbacks enter conversion. Two difficulties using identical bytes on the same target receive the same prepared image and input requirements. Their eventual images can still differ because Vivify chooses different draws.
 
 ## Read the setup log
 
-In the game log, search for `[BSLOP] Vivify source=`. The [loader](../Integrations/Vivify/BSLOP/BlitBundleLoader.cs) prints the setup line after Unity accepts the bundle. Use these fields to compare the selected content and required inputs with the plan.
+Look for `[BSLOP] source=` after a successful converted-path load. If it is missing, check [which file and mode were selected](../Integrations/Vivify/README.md#which-bundle-loads) and any earlier `[BSLOP] Rejected source` error. Debug mode bypasses this integration.
 
-| Field | How to read it |
+| Field | Meaning |
 | --- | --- |
-| `source` | The chart's Unity content CRC, checked against the original Windows 2021 bundle before conversion. |
-| `load`, `bytes` | `original` means the checked input needed no rewrite. `converted` means BSLOP prepared a private copy. Both paths report how many bytes Unity received. |
-| `inputs` | A bit mask of the [required camera inputs](#camera-input-flags). For example, directional and punctual lighting together give 6. |
-| `captures` | Number of scene-color texture names. A nonzero count can require the opaque camera image even when `inputs` is zero. Several names can share one image. |
-| `eyes`, `layers` | Number of shaders with a static eye repair and programs with a layer parity repair, respectively. The [fullscreen link repair](#select-program-repairs-explicitly) has its own API counter, `AlignedFullscreenLayers`, which this line omits. |
-| `bounds`, `topology`, `physical`, `implicitGlobals` | Bounded camera reads, point-output programs, physical-eye camera lookups and passes retaining optional globals. |
-| `text` | Number of legacy distance-field shaders converted to the current text mesh layout. |
-| `indexed` | Total shaders using Unity's per-object light indices, including billboard shaders. |
-| `indexedBillboards` | Subset of `indexed` that gathers lights in a billboard vertex program. |
-| `opaqueCaptureHost` | Whether the adapter could establish a common URP opaque layer mask for the requested camera work. Check `inputs` to see which features actually qualified. |
+| `source` | A number means the CRC matched the original archive before any rewrite. `unchecked` identifies a caller that omitted the CRC. Vivify requires a number. |
+| `load`, `bytes` | Unity received the original or converted image and its length in bytes. |
+| `inputs` | The bit mask of live scene requirements. |
+| `captures` | The number of named color bindings. Check this even if `inputs=0`. |
+| `eyes`, `layers`, `bounds`, `topology`, `physical` | Shader and program repair counts. |
+| `implicitGlobals`, `text`, `indexed`, `indexedBillboards` | Preserved global passes, adapted text shaders and local-light shader counts. |
 
-If the line is missing, check [which bundle Vivify selected](../Integrations/Vivify/README.md#which-bundle-loads). Only a normal Windows 2021 load with Direct3D 11 and active Single Pass Instanced XR produces this line. Heck debug mode bypasses it. A missing or zero CRC produces `Missing checksum for the selected Windows 2021 bundle`. Look for `[BlitSetup] Rejected Windows 2021 input` or `[BlitSetup] Cannot supply this camera capture` if preparation failed.
-
-Each `[BSLOP] Vivify degraded` line describes a possible difference. Examples include a [shared background](#a-transparent-draw-before-refraction), [fullscreen blending](#fullscreen-sources-and-history), [particle ordering](#particle-renderers), [text blending](#textmeshpro-fonts), [local lighting](#per-object-light-selection), [suppressed feedback](#offscreen-self-sampling) and [packed depth and normals](#packed-depth-and-normals). A successful load establishes that Unity accepted the selected bytes. To investigate a missing effect, record the difficulty, song time, camera and affected eye, then [compare the input and output of that draw](../verification/release-cases.md#fullscreen-effects-and-dynamically-created-cameras).
+Look for `[BSLOP] degraded:` lines alongside the summary. A resolved image can omit earlier transparent draws, and an unshadowed variant loses occlusion. A setup log cannot prove what happened at a particular draw.
 
 ### Camera input flags
 
-Each bit in `RequiredInputs` tells the host what to supply for this bundle. Offering a capability at setup leaves it unused until a draw qualifies.
+The shared loader supplies only the inputs identified by the bundle and supported by the target. This table also covers the [explicit planning API](#read-the-result) for other consumers. Flags that require a known future draw or writer are unavailable through the single-call loader.
 
-| Bit | Host responsibility |
+| Bit | Required input |
 | ---: | --- |
 | 1 | Supply the real eye views during fullscreen draws. |
 | 2 | Publish directional and ambient lighting. |
@@ -58,77 +50,43 @@ Each bit in `RequiredInputs` tells the host what to supply for this bundle. Offe
 | 4096 | Submit the tagged [opaque readers and foreground](#keeping-foreground-objects-out-of-refraction) together after publishing scene color. |
 | 8192 | Supply [packed view normals and depth](#packed-depth-and-normals) to the selected fullscreen passes. |
 | 16384 | Make the composed [transparent background](#particle-renderers) available to tagged particle readers. |
+| 32768 | Supply the per-eye [scene camera matrices](#during-rendering) for an existing stereo fragment program. |
 
 ## Before the level
 
 ```mermaid
 flowchart TD
-    S["Original Windows 2021 bundle"] --> C["Check source CRC"]
-    E["Chart events"] --> D["Collect material and pass pairs"]
-    C --> A["Inspect objects, programs and resource reads"]
-    D --> A
-    A --> K{"Inputs available?"}
-    K -->|No| X["Stop and report the blocker"]
-    K -->|Yes| P["Prepare passes and bindings"]
-    P --> O{"Rewrite needed?"}
-    O -->|No| F["Reuse checked source"]
-    O -->|Yes| B["Rewrite and verify archive"]
-    F --> L["Load from memory"]
-    B --> L
-    L --> R["Keep the plan for this level"]
+    Host["Mod selects a file and original CRC"] --> Load["CompatibleAssetBundle.LoadFromFile"]
+    Load --> Mode{"D3D11, URP and active SPI?"}
+    Mode -->|No| Unity["Unity checked file load"]
+    Mode -->|Yes| Read["Read original bytes and verify CRC"]
+    Read --> Plan["Inspect typed owners, passes and target capabilities"]
+    Plan -->|Blocker| Reject["Reject and report"]
+    Plan -->|Supported| Verify["Verify any rewritten image"]
+    Verify --> Bind["Load bytes and prepare local dependencies"]
+    Bind -->|Inputs required| Feature["Register the shared renderer feature"]
+    Bind -->|No live inputs| Bundle["Return Unity AssetBundle"]
+    Feature --> Bundle
+    Unity --> Bundle
 ```
-
-During scene setup, the loader reads the selected file once. BSLOP checks its Unity content CRC against `_windows2021` while decoding the original archive. A missing, zero or mismatched CRC stops that load. A draw-policy retry reuses the same private source bytes. If the converter rewrites the archive, it reopens the result and verifies the expected object changes and preserved data. The loader passes the selected image directly to [Unity's memory loader](https://docs.unity3d.com/6000.3/Documentation/ScriptReference/AssetBundle.LoadFromMemory.html) without computing another CRC. The original file stays intact. There is no cross-level bundle cache.
 
 The filename is a hint about the requested stereo build. `bundleWindows2019.vivify` usually targets double-wide single pass (SP) and `bundleWindows2021.vivify` usually targets single pass instanced (SPI). Either file can contain Unity 2019.4 data. Read the serialized version to select the reference player. [Inspect each pass and shader stage](../verification/StandaloneUnity/README.md#pick-the-input-and-view) for the actual selectors. Mixed layouts and programs without a stereo selector both occur.
 
-The in-game loader selects the Windows 2021 build. For a paired Windows 2019 build, check [double-wide conversion](CONVERSION.md#double-wide-and-instanced-stereo) offline using that file's own `_windows2019` CRC and the matching chart. A map with only a 2019 build needs a separate playback check. Never substitute one build's CRC or infer that the two output images agree.
+Vivify routes the selected Windows 2021 file through this integration. Check a paired Windows 2019 build [offline](CONVERSION.md#double-wide-and-instanced-stereo) against its own `_windows2019` checksum. A 2019-only map needs a separate playback check.
 
-The loader gathers one request per distinct material address and pass from Blit events with a material, defaults missing or negative pass indices to zero and uses `_MainTex` as the source. Material-free copies still participate in [history analysis](#fullscreen-sources-and-history).
-
-Use `PrepareStereoBlits` for a caller that exclusively owns the specified fullscreen draws. Use `PrepareStereoRendering` when the caller also owns scene capture and can pass its supported input flags. Both rendering methods accept `repairStaticEyes`. Only `PrepareStereoRenderingWithRepairs` also accepts the `StereoProgramRepairs` flags.
-
-```csharp
-if (originalCrc == 0) throw new InvalidDataException("Missing Windows 2021 content CRC.");
-
-// One example request. Use each exact address and pass submitted by the caller.
-var draws = new[] { new StereoBlit(materialAddress, passIndex, "_MainTex") };
-var plan = BundleConverter.PrepareStereoRenderingWithRepairs(
-    source, draws, shadowProfile, availableInputs, approvedRepairs,
-    repairStaticEyes: true, sharedViewport: true,
-    deferOpaqueReaders: true, expectedContentCrc32: originalCrc);
-
-if (plan.SceneColorBlocker != null || plan.InputBlocker != null)
-    throw new InvalidDataException(plan.SceneColorBlocker ?? plan.InputBlocker);
-
-// Confirm global ownership and prepare the required inputs before loading on Unity's main thread.
-var bundle = AssetBundle.LoadFromMemory(plan.BundleBytes ?? source);
-if (bundle == null) throw new InvalidDataException("Unity rejected the prepared bundle.");
-```
-
-The example assumes two eyes with the same viewport, scissor and depth convention. Deferring opaque readers can change queue ordering. Opt in only where those conditions hold. Supply a verified `MissingAuxiliaryShadowProfile` or pass `null`.
-
-The loader checks Unity's version and the digest of `unity_builtin_extra` once before allowing a missing trailing shadow pass to be omitted. It also checks the game build before offering repairs specific to the stock player. If this profile check fails, the loader can still prepare supported stereo and forward programs. The chart's bloom checks are independent.
-
-A null `BundleBytes` means that no private archive was produced. Always check the blockers first. A cache must retain the plan and its exact image together. Its key must account for original bytes, draw requests, chart writers and history order, target profile, converter build, input capabilities and policies. Reprocess the original bytes when these change.
-
-Two difficulties can select different passes of the same material. Pass every distinct draw request to a single preparation call so ownership checks see the whole chart. Preparing only the first event can miss a later stereo repair.
+The shared loader verifies the Unity version and digest of `unity_builtin_extra` before accepting a known missing auxiliary shadow pass. The stock profile also checks the application build. Without a matching profile the library can still use the general stereo and forward conversion rules. It does not change the game’s quality settings or add missing draws to the base game.
 
 ### Fullscreen sources and history
 
-Unity's full-source blit supplies `_MainTex_ST = (1, 1, 0, 0)`. A mesh draw can instead inherit the saved texture scale and offset. A scale of zero on X repeats a single column across the display, even when the shader samples the right eye slice. For XR, the integration sets the transform, source and texel size on the draw's reusable property block. It clears the block after recording the command. This leaves the saved material and its use on scene objects untouched.
+A texture parameter proves a compiled read. It cannot tell the loader whether a future draw will bind a material texture, a camera slice, an intermediate target or a previous frame. A property called `_MainTex` can serve any of these purposes. The shared loader submits no explicit blit requests. It preserves the host’s pass selection, source dimensions, texture transforms, history, timing and destination.
 
-For a packed stereo shader, a two-dimensional source and a two-slice camera texture need different sampling instructions. [PackedFullscreen](../Integrations/Vivify/BSLOP/PackedFullscreen.cs) analyzes chart usage once. A material must be used by camera-to-camera draws on pass zero. The converter checks the actual shader reads before returning private source and optional history aliases in `PackedArrays`.
+A qualifying fragment program that already samples an array can receive current camera values without changing its input textures or vertex placement. The [camera rule](../ShaderConversion/Rules/MonoToSpi/StereoBlitRule.Camera.cs) requires paired stereo variants, validated program layout and linkage, and independent fragment reconstruction reads. The converter leaves ambiguous rows untouched. It does not infer a 2D-to-array rewrite from a shader or property name.
 
-For a history reader, the chart must declare the named texture once, no later than the first copy. Each reader needs exactly one material-free copy from the camera to that texture with the same start, positive duration and stage. Vivify runs higher priorities first. Even the highest writer priority for that texture must be strictly lower than the reader's, so each reader sees the preceding image.
-
-A conflicting writer, early destroy or override of the reader's history property can invalidate that order. The loader retries from the original bytes with the affected requests excluded from packed conversion. The other requests remain eligible. Two difficulties using the same bundle can therefore need different plans.
-
-During rendering, the integration uses the original SPI eye selector and binds the current arrays for this draw only. The history reader waits for the first write after allocation or resize. Unsupported views, missing bindings and unwritten history skip the affected packed draw. A skipped draw leaves the preceding camera color available to later effects.
-
-**Blended fullscreen draws.** A temporary destination can contain undefined pixels. A blend that reads those pixels can produce a flash or an opaque rectangle. For an isolated, qualified camera-to-camera effect after the main effect, [CameraBlend](../Integrations/Vivify/BSLOP/CameraBlend.cs) copies the current color to the temporary source, then loads and blends into the camera target. The two arrays must be distinct and match the full-eye layout, format and sampling state. The adapter checks the active effect, registered material and shader again at the draw. Report this as degraded because the chosen background can differ from the original destination. History and multi-effect chains keep their ordinary route.
+When tracing a visual mismatch, inspect the actual texture, slice, scale and offset, then compare the destination before and after the draw. A zero X scale can repeat one column across the display. A history texture needs an earlier valid write, matching dimensions and a live owner. A blend that reads its destination needs initialized pixels. These are properties of the live draw.
 
 #### Additional camera colors
+
+The remaining reference describes the portable planner and optional capabilities for hosts that own explicit draws. It is independent of the Vivify load patch.
 
 A caller that owns several simultaneous full-eye color images can use [`StereoBlit.WithAdditionalColors`](../ShaderConversion/Contracts/StereoBlit.cs). For example, a draw might read the camera and a separately rendered mask.
 
@@ -138,7 +96,7 @@ var draw = StereoBlit.WithAdditionalColors(materialAddress, 0, "_MainTex", "_Mas
 
 The caller must supply each named global with one known producer, matching size, orientation, sampler and eye order. Bind it before the draw and keep it alive through the read. The converter checks the compiled texture slots and promotes only the supplied color bindings. An ordinary noise texture stays two-dimensional. Material overrides, a missing variant binding or an extra scale or size input can prevent conversion.
 
-Chart preparation preserves explicit additional-color requests even when the host also supports packed histories. The Vivify loader does not infer this contract from property names. An offline test that supplies these bindings explicitly establishes library support only. Use the dedicated paths for history and depth.
+Only request a packed conversion when the lifetime and slice layout of every source are known. Check the first history write, resizing, destruction and a later producer reusing the same name. Keep material-owned inputs separate from global assignments.
 
 ### Read the result
 
@@ -152,7 +110,7 @@ Chart preparation preserves explicit additional-color requests even when the hos
 | `Shared` | The material, shader or requested draws have overlapping ownership. The dedicated conversion is left alone. |
 | `Unsupported` | The requested input pattern could not be established. A procedural draw or a different texture binding can still produce an image. |
 
-Check `RequiredInputs`, `OpaqueColorBindings` and `OpaqueTexelSizeBindings` independently. Check `PackedArrays[i]` against the request at the same index and reserve its private aliases. Reject conflicting chart textures or global-property writes. Keep the original plan for the entire level. A second preparation on private bytes cannot recover the original ownership arrangement.
+Read `InputBlocker` and `SceneColorBlocker` first. With both clear, a null `BundleBytes` means to use the original bytes. Check `RequiredInputs`, `OpaqueColorBindings` and `OpaqueTexelSizeBindings` even for an unchanged image. In the explicit route, check `PackedArrays[i]` against the matching request and reserve its private aliases. The single-call loader has no per-draw status entries.
 
 ### Select program repairs explicitly
 
@@ -178,9 +136,11 @@ When the mismatch is proven, the converter appends a pixel program with a correc
 
 A material can reference another local shader through `UsePass`. For a [verified imported base](../ShaderConversion/Bundles/BundleConverter.ImportedDirectionalBase.cs), the converter resolves the shader and pass name against the bundle’s own dependencies. It leaves an ambiguous import alone. Preserving a render queue also leaves the order of equal-queue draws up to the renderer. Inspect overlapping surfaces in both eyes before relying on their order.
 
-The adapter selects capabilities during bundle preparation. They can be combined with stereo repairs. They add no per-object update loop. The host must uphold the selected capabilities for the lifetime of every draw that uses the prepared bundle.
+Select only the capabilities that the target renderer can provide throughout the asset’s lifetime. The shared loader chooses a fixed set from the verified player and renderer. The explicit planner accepts the host’s own capabilities.
 
 An untagged mesh pass can already run in URP but draw into only one eye. With `repairStaticEyes`, `UnlitForwardBase`, `NativeForwardVariants` and a shared viewport, the [single-pass mesh rule](../ShaderConversion/Bundles/BundleConverter.MonoUnlit.cs) can add a stereo selector to that same pass. It checks the compiled position, optional UV0 and color reads, native transforms, material values, 2D textures and time inputs. The fragment math, queue, culling, depth and blend controls stay intact, including property-driven states. A blend mode alone cannot identify a particle. Actual particle slots require a separate check of the generated vertex streams.
+
+For a non-instanced mesh, both stages can read the same `unity_ObjectToWorld` matrix. Each `UnityPerDraw` declaration must contain only that matrix, with matching buffer sizes and verified types, offsets and reads. The new stereo pair keeps the fragment bytecode intact. This rule excludes particle slots and static batches.
 
 A mesh can emit its visible surface in the geometry stage. The [geometry rule](../ShaderConversion/Bundles/BundleConverter.StaticGeometry.cs) checks the vertex, geometry and fragment links for every authored mono and stereo choice. For a qualified unlit `ForwardBase`, it appends a `UniversalForwardOnly` pass with current stereo camera bindings. It keeps the original programs, queue, render state and any separate `ShadowCaster`. A geometry program can read the global AudioLink texture through verified direct loads. Audio response still depends on the live producer.
 
@@ -188,7 +148,7 @@ For packed mono shaders, ownership matters. A mesh and a fullscreen effect can b
 
 The packed mesh route also checks the vertex output used by the rasterizer, even when the fragment shader never reads position. All four lanes of `SV_Position` must be written on every path. A retained vertex loop cannot supply the only write or index native instance data. A material control in a mixed globals buffer needs a matching property declaration and verified mesh ownership.
 
-A skybox can have no mesh renderer. Pass all skybox material addresses to `StereoSceneCompatibility(sourceLayer, destinationLayer, skyboxMaterials)` and keep the collection stable during conversion. Use equal layers to leave camera masks alone. The Vivify adapter collects addresses from the chart’s rendering settings. An eligible skybox receives a stereo view and eye slice for each instance. A mixed mesh and skybox group cannot use this ownership proof.
+A skybox can have no mesh renderer. Pass all skybox material addresses to `StereoSceneCompatibility(sourceLayer, destinationLayer, skyboxMaterials)` and keep the collection stable during conversion. Use equal layers to leave camera masks alone. The shared loader cannot identify future skybox assignments. An eligible skybox receives a stereo view and eye slice for each instance. A mixed mesh and skybox group cannot use this ownership proof.
 
 | Flag | What changes | What the host must supply |
 | --- | --- | --- |
@@ -197,7 +157,7 @@ A skybox can have no mesh renderer. Pass all skybox material addresses to `Stere
 | `PreserveUnlitGlobals` | With `UnlitForwardBase` and `NativeForwardVariants`, a single unlit base pass can keep undeclared user Float32 scalars and vectors. A pixel shader may also keep the optional `_AudioTexture` after a direct float Texture2D read is verified. | Accept Unity’s defaults when no producer is present. Supply a compatible global to drive the effect. `PreservedGlobalPasses` counts these passes. |
 | `RangeRelativeFalloff` | Converted point and spot programs approximate the legacy attenuation curve from squared distance relative to range. The outer 20 percent of the radius fades to zero. | The punctual input and pass contract. The default cone uses URP data. See [projected spotlights](#projected-spotlights) for the stock texture option. |
 
-The following options also require `NativeForwardVariants`. The Vivify adapter checks the game and Unity versions, global values, enabled keywords and chart writers before offering these options. A conflicting write removes the affected option. A chart that controls `qualitySettings.softParticles` through `SetRenderingSettings` cannot assume soft particles stay off, even if its first change is late in the level. An unknown writer disables the optional inputs under review. If another mod can supply or change an input later, leave the corresponding flag off.
+The following options also require `NativeForwardVariants`. A consumer that cannot guarantee a producer remains absent or a feature remains disabled must leave that option off. The shared loader does not infer permanent light-volume or soft-particle settings from the current frame.
 
 | Additional flag | Required contract |
 | --- | --- |
@@ -215,11 +175,11 @@ The optional globals policy leaves the shader and material bindings intact. It d
 
 For example, a vertex shader may calculate spherical harmonics and write the result to an interpolator that no linked fragment reads. The converter can retain those instructions when their values cannot reach position, a system output or a consumed semantic. A live lighting read requires a separate input proof. A particle that samples a scene capture must also retain its verified texture binding. A shader whose ownership or inputs remain unresolved keeps its previous route. Count the verified unlit passes in `UnlitForwardPasses`. A successful bundle load alone says nothing about the visibility of other passes.
 
-`StereoRenderingInputs.NativeBloomFog` is a host capability. The Beat Saber 1.47 gameplay camera publishes the bloom prepass and fog parameters. The adapter withholds this capability when the chart declares a culling camera, can disable the bloom prepass or competes for the fog keyword or its bindings. `NativeBloomFogPasses` counts prepared passes that use these inputs, including eligible lit meshes. This capability alone requires no additional camera hook or texture copy. Other hosts should opt in only when the same inputs exist before the draw.
+`StereoRenderingInputs.NativeBloomFog` records a dependency on the stock 1.47 bloom prepass and fog parameters. The loader offers this capability on the verified player. `NativeBloomFogPasses` counts prepared passes. Changing the keyword, switching cameras or disabling a producer can still affect the live result. This flag alone requires no extra render pass.
 
-When a chart explicitly requests `DepthTextureMode.Depth`, the verification adapter enables depth on that camera’s existing URP camera data. It records the previous option and restores it when the request ends if the override is still in place. This uses URP’s normal depth production. Draws that run before the copy can still see a fallback texture.
+The host’s own requests for a camera depth texture continue to follow its normal timing. A shader that reads a particular image must still see a matching producer at draw time.
 
-With `StereoRenderingInputs.NativeTransparentDepth`, the host can supply stock URP depth for an eligible **named** capture with one unlit transparent base pass. The route needs `UnlitForwardBase`, `NativeForwardVariants` and a shared viewport. The existing scene-color pass requests depth alongside color before transparents, with two eye slices. A chart that writes the depth inputs cannot use this route. An opaque camera copy can still miss earlier transparent draws.
+With `StereoRenderingInputs.NativeTransparentDepth`, the host can supply stock URP depth for an eligible **named** capture with one unlit transparent base pass. The route needs `UnlitForwardBase`, `NativeForwardVariants` and a shared viewport. The existing scene-color pass requests depth alongside color before transparents, with two eye slices. A competing writer can invalidate this input. An opaque camera copy can still miss earlier transparent draws.
 
 A shader that samples depth before the normal camera copy can see an empty image. A later copy can include a sky mesh that never contributed to legacy depth. With `StereoRenderingInputs.OpaqueDepthPrepass`, the [depth reader rule](../ShaderConversion/Bundles/BundleConverter.OpaqueDepth.cs) can redirect a verified stereo read to `BSLOP_OpaqueDepthTexture`. It keeps the material queue and the original mono program. The [adapter](../ShaderConversion.URP/StereoSceneInputs.cs) draws opaque `DepthOnly` or `ShadowCaster` passes into a private single-sample depth array before opaque color. This adds a renderer list and a two-slice texture only when requested. Objects without a compatible depth pass are absent from that texture.
 
@@ -235,13 +195,13 @@ To isolate a dark reflective material, compare the cube faces at the mip levels 
 
 A transparent screen that writes depth can dominate a later fullscreen effect. If the original effect used an opaque caster prepass, offer `StereoRenderingInputs.FullscreenOpaqueDepth` and set `useOpaqueDepth: true` on each exclusive `StereoBlit` reader. Packed texture support is independent. The [converter](../ShaderConversion/Bundles/BundleConverter.OpaqueDepth.cs) checks the linked eye selectors for color and depth and redirects only the stereo depth binding. It preserves the executable, local variants and mono path. Every material sharing the shader must qualify.
 
-The adapter requires an explicit main-camera depth request by the first blit, with no competing depth mode or binding. It also declines the redirect if `CreateCamera` uses the main camera ID (`_Main`), since that event can override the same settings. It resolves `FullscreenDepthMaterials` once. An active reader uses the existing private depth pass, shared with scene geometry when both need it. The render graph keeps the texture alive through the effect. The adapter reports this as degraded because the set of URP casters can differ from the original.
+Only an explicit draw owner can identify active readers and enqueue their depth before the first use. The automatic loader does not opt into this route.
 
 ### Packed depth and normals
 
 Some outlines read `_CameraDepthNormalsTexture`. An ordinary depth image lacks the view normals, and a world-normal texture lacks the expected encoding. Check the selected pixel program and the camera mode at the time of the draw.
 
-The [loader](../Integrations/Vivify/BSLOP/BlitBundleLoader.cs) looks for an explicit `DepthNormals` request on the main camera and an eligible camera-to-camera blit. The [converter](../ShaderConversion/Rules/MonoToSpi/PackedStereoBlitRule.DepthNormals.cs) checks the requested pass, the SPI array binding and the compiled sample. A competing material property, chart writer or incompatible selector rules out this route. Inspect `FullscreenDepthNormalsReaders` for the precise material and pass pairs. A new input requirement can leave the entire converted bundle byte-identical.
+An explicit host can offer `StereoRenderingInputs.FullscreenDepthNormals` with a verified replacement shader, layer mask and reader list. The automatic loader has none of those draw declarations.
 
 For a live reader with that mode enabled, the [adapter](../ShaderConversion.URP/PackedDepthNormalsPass.cs) draws the camera's eligible opaque geometry into a private two-slice RGBA8 target using the player's built-in depth-normals shader and a private depth attachment. Readers in that camera graph share the result. The fullscreen draw receives the image through its property block. No reader means no replacement draw.
 
@@ -253,7 +213,7 @@ URP can draw a pass with no `LightMode` tag even when its legacy light inputs ar
 
 Beat Saber 1.44.1 ships with Built-in forward rendering, a pixel-light budget of zero, hard shadows and a 30 m shadow distance. A chart can override those values. In Beat Saber 1.47 the legacy quality profile still reports 30 m, but the active URP asset disables main and additional lights and sets shadow distance to zero. Check the active pipeline and the camera before assuming that a legacy quality event produced a shadow map.
 
-The adapter supplies qualified legacy light values without switching the game's quality profile. It accounts for the older intensity calculation on compatible lights. A light's color, a shadow caster and a shader that samples a shadow texture are separate requirements. A converted unshadowed variant can draw correctly while still losing occlusion.
+The shared library supplies qualified legacy light values without switching the game's quality profile. It accounts for the older intensity calculation on compatible lights. A light's color, a shadow caster and a shader that samples a shadow texture are separate requirements. A converted unshadowed variant can draw correctly while still losing occlusion.
 
 `UnshadowedMeshShaders` counts shaders prepared with an unshadowed variant. For an ordinary stereo mesh, the [receiver check](../ShaderConversion/Bundles/BundleConverter.NativeReceiver.cs) looks for a renderer with Receive Shadows enabled and a matching compiled `SHADOWS_SCREEN` variant that actually samples the screen shadow array. Material-owned bindings and ambiguous selectors are excluded from this check. The diagnostic leaves the draw and bundle bytes unchanged. A nonzero count flags a potential loss of occlusion. Whether a shadow was visible at a particular time also depends on the light, the caster and the camera.
 
@@ -261,7 +221,7 @@ When comparing versions, start with the source game's published profile and appl
 
 ### Native directional shadows
 
-Use `StereoProgramRepairs.NativeMainLightShadows` only if the host controls the URP shadow contract. The stock 1.47 adapter leaves this option off. The [receiver conversion](../ShaderConversion/Bundles/BundleConverter.NativeReceiver.cs) adds an optional `_MAIN_LIGHT_SHADOWS` selector alongside ordinary lighting. `StereoBlitResult.NativeMainLightShadowPasses` counts the prepared passes. It says nothing about whether the camera has rendered a shadow map.
+Use `StereoProgramRepairs.NativeMainLightShadows` only if the host controls the URP shadow contract. The shared loader leaves this option off. The [receiver conversion](../ShaderConversion/Bundles/BundleConverter.NativeReceiver.cs) adds an optional `_MAIN_LIGHT_SHADOWS` selector alongside ordinary lighting. `StereoBlitResult.NativeMainLightShadowPasses` counts the prepared passes. It says nothing about whether the camera has rendered a shadow map.
 
 The host needs URP 17.3, a single hard-shadow cascade and the same directional light for the lighting buffer and shadow map. Select the variant only when URP supplies `_MainLightShadowmapTexture` and `LightShadows`. Leave the keyword off otherwise. Preserve the qualified mesh owners, standard positions with W equal to one, shared stereo viewport, and the absence of instancing, lightmaps and proxy volumes. Do not override the shadow bindings from a chart or material property block.
 
@@ -271,13 +231,13 @@ For intermittent loss, inspect the caster matrices and depth writes for each cam
 
 ### Two directional lights
 
-The [shared lighting producer](../ShaderConversion.URP/StereoSceneLighting.cs) can supply a second directional light through ambient spherical harmonics in the existing shader buffer. On the pinned 1.47 player this applies to two visible, uniformly masked realtime lights with automatic priority, no cookies or color temperatures, no light layers, no URP main light, zero pixel-light budget and an empty ambient probe. An explicit chart sun or unknown writer disables the adjustment.
+The [shared lighting producer](../ShaderConversion.URP/StereoSceneLighting.cs) can supply a second directional light through ambient spherical harmonics in the existing shader buffer. On the pinned 1.47 player this applies to two visible, uniformly masked realtime lights with automatic priority, no cookies or color temperatures, no light layers, no URP main light, zero pixel-light budget and an empty ambient probe. Check the actual active sun and light selection for the camera.
 
 A shadow-casting primary can receive fill from an unshadowed secondary. If both lights request shadows, the secondary contributes fill only when the primary has strictly higher intensity. The second light contributes no shadow map.
 
-For identical unshadowed lights under the same parent, the adapter uses the later sibling as the direct light and the earlier one as fill. This tie-break is an approximation. The original culling order can differ between players. The adapter leaves scene lights, the global probe and the camera unchanged. It does not reconstruct missing shadow maps.
+For identical unshadowed lights under the same parent, the lighting producer uses the later sibling as the direct light and the earlier one as fill. This tie-break is an approximation. The original culling order can differ between players. The producer leaves scene lights, the global probe and the camera unchanged. It does not reconstruct missing shadow maps.
 
-**Layer-specific pairs.** If separate sibling pairs light different physical layers, one camera-wide light can leave another layer dark. The [converter](../ShaderConversion/Bundles/BundleConverter.LayeredDirectional.cs) verifies each pair, receiver ownership and the compiled direct and ambient reads. It marks eligible subshaders and reports the layer mask. The [adapter](../ShaderConversion.URP/LayeredLighting.cs) binds a shared buffer per eligible layer to the matching slots on preloaded map instances. A tracked culling override can invalidate fixed layer ownership and disables this route.
+**Layer-specific pairs.** The [converter](../ShaderConversion/Bundles/BundleConverter.LayeredDirectional.cs) can verify separate sibling pairs, receivers and their direct and ambient reads. The [layered lighting API](../ShaderConversion.URP/LayeredLighting.cs) requires an explicit host that can register actual instances and keep the layers stable. The shared loader does not observe spawning or recycling.
 
 For each camera the two visible lights must still be the registered pair. The stronger light supplies direct color, with culling order breaking a tie. The other contributes ambient fill. Missing or ambiguous pairs use the ordinary camera values. Teardown releases the private binding while preserving other slot properties.
 
@@ -289,7 +249,7 @@ If the result requests this input, compute the spot matrix's fourth row as the t
 
 ### Optional native conversions
 
-The stock 1.47 adapter requests eligible native mono meshes, their globals, single-directional billboards, unshadowed mesh fallbacks and unlit tessellation. It can supply per-object lights for meshes and billboards. Zero-fade shadows and shared four-light selection require separate host evidence. Check the contract for every camera and every animated use of the material. One frame without shadows cannot prove that shadows stay disabled.
+The verified 1.47 profile requests eligible native mono meshes, their globals, single-directional billboards, unshadowed mesh fallbacks and unlit tessellation. It can supply per-object lights for meshes and billboards. Zero-fade shadows and shared four-light selection require separate host evidence. Check the contract for every camera and every animated use of the material. One frame without shadows cannot prove that shadows stay disabled.
 
 | Option | What the converter can use | Required conditions |
 | --- | --- | --- |
@@ -302,7 +262,7 @@ The stock 1.47 adapter requests eligible native mono meshes, their globals, sing
 | `PerObjectBillboardLights` | A billboard body gathers up to four lights per vertex using the renderer's own indices. | Requires native particle passes, shared viewports, `DirectionalVertexLighting` and `PerObjectFragmentLights`. Explicit `BillboardVertexLighting` takes precedence. Check `DirectionalLighting.PerObjectBillboardLightShaders`. |
 | `SharedFragmentLights` | A mesh's authored `VERTEXLIGHT_ON` fragment can evaluate up to four lights in the base pass. No separate point or spot pass is added for that shader. | Native variants and directional inputs. Certify the [shared light selection](#shared-light-selection) for every draw. Check `DirectionalLighting.SharedFragmentLightShaders`. |
 | `PerObjectFragmentLights` | A non-instanced mesh can use its own first four light indices for the same authored fragment calculation. | Native variants, directional inputs and a host that supplies [per-object light selection](#per-object-light-selection). Check `DirectionalLighting.PerObjectFragmentLightShaders`. |
-| `NativeTessellatedUnlit` | Authored triangle patches and all five linked stages, including stereo geometry emission. The 1.47 verification adapter requests this for the stock pipeline. | Native unlit variants and shared viewports. Materials that enable GPU instancing need a complete instanced family. Supply `NativeBloomFog` for the verified fog branch. Otherwise expect the authored fog-free variant. |
+| `NativeTessellatedUnlit` | Authored triangle patches and all five linked stages, including stereo geometry emission. | Native unlit variants and shared viewports. Materials that enable GPU instancing need a complete instanced family. Supply `NativeBloomFog` for the verified fog branch. Otherwise expect the authored fog-free variant. |
 
 With `PointTopology` enabled, the converter can also retain a separate shadow caster on a non-instanced tessellated mesh. The color pass must need point repair and its stereo lighting variants must have identical programs and bindings within each stage. The converter relocates the geometry stage's stereo view matrices and preserves a verified fixed camera-position read for tessellation. The topology approximation still applies.
 
@@ -328,16 +288,16 @@ When `PerObjectLightShaders` is positive, allocate the reported `ByteSize` of 1,
 
 The [binding check](../ShaderConversion/Bundles/BundleConverter.PerObjectLights.cs) takes priority over shared fragment selection when both options are enabled. Enable both only when the host can also satisfy every draw left on shared selection. The library leaves camera culling and URP limits unchanged. Slots 0–14 are a storage limit. A culled light cannot be recovered by the shader.
 
-The 1.47 adapter reports this route as degraded. Unity can include a directional light in the first four indices. Its entry stays dark to avoid counting it twice. A local light pushed beyond those four slots then loses its contribution.
+The shared loader reports this route as degraded. Unity can include a directional light in the first four indices. Its entry stays dark to avoid counting it twice. A local light pushed beyond those four slots then loses its contribution.
 
-- **At setup**, the adapter requires disabled main and additional light modes, no rendering layers, zero pixel lights and `VERTEXLIGHT_ON` off. It checks the whole chart for conflicting writes. A `SetRenderingSettings` event that sets `qualitySettings.pixelLightCount`, even late in the level, leaves the separate additive path available where supported.
+- **At setup**, the shared loader requires a verified player, zero pixel lights, `VERTEXLIGHT_ON` off and a renderer profile that supports local indices. Later host changes do not rebuild the bundle.
 - **For each eligible camera**, the existing lighting pass requires Forward rendering with per-object light data, no selected main light, and no active additional lights, light layers or shadow inputs. It requests light indices, fills a reusable 32-row buffer in culling order and restores the flag if it changed it. If the view fails these checks, the local rows stay dark. An already converted shader cannot switch back to a separate additive pass for that view.
 
 #### Offscreen mesh lighting
 
 A single-slice render texture selects a different shader variant from a stereo headset. Offer `StereoRenderingInputs.OffscreenLighting` only if the host can supply the same indexed light data for those camera draws. The converter checks the target, camera culling masks, renderer layers and compiled fragment variants. An overlapping camera without that binding, an unknown mesh layer or an incomplete variant family prevents the optional mono rewrite. A valid stereo conversion can still proceed.
 
-When the plan requests this input, [register the prefab targets](../Integrations/Vivify/BSLOP/LegacyCameraTargets.cs) during setup. The adapter brackets draws to those 2D targets with its existing light passes and clears the registrations on disposal. Dynamically reassigned targets and unrelated cameras need their own ownership check. One camera-wide directional light cannot reproduce independently animated lighting for several disjoint receiver layers.
+When the plan requests this input, the [shared loader](../ShaderConversion.URP/LegacyPrefabInputs.cs) registers matching local targets on exported prefabs. The lighting producer brackets eligible 2D draws and clears registrations on disposal. Reassigned targets need a fresh ownership proof. A camera-wide light cannot reproduce independent lighting for several disjoint layers.
 
 Realtime reflection probes render each cubemap face with mono variants too. A host offering
 `ReflectionLighting` must supply the prepared lighting for reflection cameras whose culling mask
@@ -353,11 +313,11 @@ In a direct D3D11 render, sampling the active color attachment can yield an unbo
 
 The [feedback check](../ShaderConversion/Bundles/BundleConverter.OffscreenFeedback.cs) follows a unique full-clear perspective camera target through material references, renderer layers and compiled mono texture reads. Resolve `SelfSampledColorTargets` to the actual textures during setup. For an eligible mono camera rendering into an intermediate, the adapter clears only the old destination before rendering. The completed image stays available to later cameras and both eyes. This is a **degraded** approximation of an unbound read. Shared writers, partial viewports and cameras preserving color keep their original behavior.
 
-One camera in a prefab can create several live writers. Supply a `feedbackWriter` predicate to [`StereoSceneCompatibility`](../ShaderConversion/Contracts/StereoBlit.cs) to check this during preparation. The converter follows the camera's transform parents and passes the unique root asset address to the predicate. It declines ambiguous addresses. The Vivify adapter requires exactly one spawn and rules out pooled use. Hosts that omit the predicate must ensure one live writer themselves.
+A camera prefab can have several live instances. An explicit host can supply `feedbackWriter` to check the unique root asset address, or independently guarantee a single writer. The automatic loader does not enable this repair.
 
 #### Dedicated camera layers
 
-If the host renderer excludes a layer used only by an auxiliary camera and its geometry, pass a `StereoSceneCompatibility` with a reserved visible destination. The stock 1.47 adapter offers layer 1 for layer 17. The [layer check](../ShaderConversion/Bundles/BundleConverter.DedicatedLayer.cs) moves the camera mask and the complete group in the private bundle together. It declines the change if the destination is occupied, another mask distinguishes the two layers, or an object has an unsupported component. `RemappedLayerObjects` counts moved objects. The host’s global layer settings stay unchanged.
+If the host renderer excludes a layer used only by an auxiliary camera and its geometry, pass a `StereoSceneCompatibility` with a reserved visible destination. The verified 1.47 profile offers layer 1 for layer 17. The [layer check](../ShaderConversion/Bundles/BundleConverter.DedicatedLayer.cs) moves the camera mask and the complete group in the private bundle together. It declines the change if the destination is occupied, another mask distinguishes the two layers, or an object has an unsupported component. `RemappedLayerObjects` counts moved objects. The host’s global layer settings stay unchanged.
 
 #### Ordered light-record cameras
 
@@ -365,15 +325,13 @@ Some effects use an orthographic camera to build a texture of light records. A c
 
 With `OrderedLightRecordCamera`, the [converter](../ShaderConversion/Bundles/BundleConverter.OrderedLightRecords.cs) creates private shader and material copies, orders their slots and extends the affected preload lists. The original camera, texture and compiled programs stay intact. `OrderedLightRecordEmitters` counts redirected writer slots. This needs no new camera callback.
 
-The stock URP adapter supplies a `LightRecordCameraFilter` at preparation time. It accepts one untransformed, non-pooled producer instantiated by the start of the chart on the isolated layer. The producer must remain active through the last receiver. Duplicate spawns, ambiguous destruction, culling overrides or a conflicting camera leave the original passes in place. The converter separately verifies the prefab address, camera order, single-submesh clear mesh, writer slots and [projection and stencil sequence](../ShaderConversion/Bundles/BundleConverter.OrderedLightRecordPrograms.cs). The adapter also recognizes the target player's built-in quad.
+An explicit host must verify the render-only group and all instances, including which camera produces the records, which objects consume them and when each disappears. Supply a `LightRecordCameraFilter` only when that contract holds. The shared loader cannot determine individual instance lifetimes.
 
-If the chart destroys the producer, each receiver needs its own unambiguous destruction time. Vivify's `DestroyObject` consumes a screen texture before a prefab with the same ID. A texture collision or a reused receiver ID therefore cannot establish that every receiver has retired.
-
-A different host must establish the same ownership and lifetime guarantees before opting in. Verify the original Float32 and depth/stencil resolve, record order and values, and the receiving draw in both eyes. A successful load alone cannot establish any of these.
+Verify the original color, depth and stencil writes, the generated records and the final reader. One live render texture alone cannot prove the producer ran correctly.
 
 ### Particle renderers
 
-**Particles that sample the scene.** An opaque copy can omit most of the background behind a transparent particle. For a named capture with proven particle ownership, [the converter](../ShaderConversion/Bundles/BundleConverter.ParticleColor.cs) checks renderer order and excludes known later slots. The [adapter](../ShaderConversion.URP/TransientParticles.cs) draws only the tagged readers after ordinary transparents. It first looks for a compatible image already published by the game. If that image disappears it can copy a suitable intermediate target or use the earlier fallback. It never samples the active destination in place. This is degraded because a shared image cannot reproduce every distance tie within the transparent queue.
+**Particles that sample the scene.** An opaque copy can omit most of the background behind a transparent particle. For a named capture with proven particle ownership, [the converter](../ShaderConversion/Bundles/BundleConverter.ParticleColor.cs) checks renderer order and excludes known later slots. The [adapter](../ShaderConversion.URP/TransientParticles.cs) draws only the tagged readers after ordinary transparents. The shared loader can copy a suitable intermediate target or use the earlier fallback. An explicit host can also offer a compatible published image. It never samples the active destination in place. This is degraded because a shared image cannot reproduce every distance tie within the transparent queue.
 
 An active particle system can simulate correctly while its renderer writes no visible color. Check the body material and the trail material independently. The [pass analysis](../ShaderConversion/Bundles/BundleConverter.ParticlePasses.cs) starts from a material used by a particle renderer. The host must support `UnlitForwardBase`, `NativeForwardVariants` and `NativeParticlePasses`.
 
@@ -394,10 +352,10 @@ Unity still controls emission, trails, visibility and native submission. These r
 
 A legacy font can contain the right atlas and still trigger Vivify's fallback. Older `TMP_FontAsset` data stores the default material in `material`. The target player reads `m_Material`. An empty reference can make a complete font look unusable to the loader.
 
-1. The stock 1.47 adapter requests serialized field upgrades during the same write as shader conversion. The [converter](../ShaderConversion/Bundles/BundleConverter.FontMaterial.cs) follows the local MonoScript and checks each top-level field against the embedded type tree. It preserves the font, atlas, material and component payloads. The older `LegacyTextMeshProMaterial` option remains available for font material pointers alone.
+1. The shared loader requests serialized field upgrades during the same write as shader conversion. The [converter](../ShaderConversion/Bundles/BundleConverter.FontMaterial.cs) follows the local MonoScript and checks each top-level field against the embedded type tree. It preserves the font, atlas, material and component payloads. The older `LegacyTextMeshProMaterial` option remains available for font material pointers alone.
 2. Legacy shaders read signed distance scale from `UV1.y`. The current TextMeshPro mesh writes it to `UV0.w`. With `LegacyTextScale`, the [vertex rewrite](../ShaderConversion.Core/Conversion/DxbcTextScale.cs) checks the sign comparison and multiplication by `_GradientScale` in every variant and redirects those reads to `UV0.w`. On the new mesh, `UV1.y` varies across the corners and can split a letter into triangles.
 3. Add `UnpackedTextMapping` when the producer also supplies face and outline coordinates in `UV1.xy`. The converter can replace the legacy four-instruction unpack from `UV1.x` with a direct read. It checks the constants, component order and lifetime of intermediate values. The original atlas coordinates, texture transforms and fragment programs stay intact.
-4. On the verified 1.47 player, [the text adapter](../Integrations/Vivify/BSLOP/LegacyTextMaterials.cs) keeps supported shaders carrying the converted subshader tag `BSLOP_TEXT_UV=1`. It fills a missing shared slot from the font while preserving styled overrides. For a legacy stock shader it can use a compatible player shader if the primary atlas, property layout and pass count agree. Missing fonts or glyphs still need a fallback.
+4. [The shared text helper](../ShaderConversion.URP/LegacyTextMaterials.cs) keeps supported shaders carrying the converted subshader tag `BSLOP_TEXT_UV=1`. It fills a missing shared slot from the font while preserving styled overrides. For a legacy stock shader it can use a compatible player shader if the primary atlas, property layout and pass count agree. Missing fonts or glyphs still need a fallback.
 
 A corrected glyph layout can still lack an instanced stereo pass. With `repairStaticEyes`, `sharedViewport` and `NativeForwardVariants`, the converter can add SPI variants to a single vertex and fragment pass with matching mono and double-wide selectors. It uses the corrected text vertices and keeps the atlas and other declared 2D material textures. An unsupported stereo layout leaves the independent glyph repair in place. `RetargetedTextShaders` counts layout repairs. Check `RepairedEyeShaders` and the resulting selectors separately for stereo coverage.
 
@@ -419,7 +377,7 @@ For a font's default material, the converter follows typed world-space text refe
 
 **Bloom and opacity.** Beat Saber can use camera alpha as an emission signal. Plain letters can then wash out even when their RGB and atlas are correct. With both layout options, `NonEmissiveText` can change the source alpha factor of a premultiplied text pass from One to Zero. The destination factor stays OneMinusSrcAlpha, so letters cover background bloom without adding their own. RGB blending is unchanged. The loader reports this approximation as degraded and the result exposes `NonEmissiveTextShaders`.
 
-Enable it only on a certified bloom target. A transparent intermediate can need glyph opacity. The converter retains alpha for UI, keyword-bearing materials, custom blend states and bundles with cameras, reflection probes or render textures. The 1.47 adapter also declines the option for declared targets, camera events, material or global overrides, and blits with explicit routing. A host that changes targets or enables glow dynamically should leave it off.
+Enable this only when the host can guarantee that every draw uses a compatible bloom target. A transparent intermediate can need glyph opacity. The shared loader leaves this repair off.
 
 ### A transparent draw before refraction
 
@@ -439,19 +397,19 @@ Each producer must have its own single-slot mesh renderer. All producers must sh
 - When `DrawBeforeOpaqueCopy` is true, create one reusable URP `RenderObjectsPass` for `OpaqueColorPrefix.LightMode`, with transparent filtering, no overrides and `RenderPassEvent.AfterRenderingSkybox`. Enqueue it on every applicable camera. [Unity 6.3 calls this event before Copy Color](https://github.com/Unity-Technologies/Graphics/blob/6000.3/staging/Packages/com.unity.render-pipelines.universal/Runtime/UniversalRendererRenderGraph.cs#L1135-L1145). Keep the existing publication and retirement of the named texture. No second copy is needed. A missing pass hides the selected objects.
 - The host must guarantee the draw order, layer and stencil filtering, shader inputs, reserved tag and absence of other consumers needing the earlier snapshot. Include dynamically created cameras in that decision. Shared meshes, adjacent queues or a common prefab alone cannot establish the order. The host can decline the option if the scene changes these assumptions.
 
-The 1.47 adapter also opts into [automatic selection](../ShaderConversion/Bundles/BundleConverter.LayeredSceneColor.cs) with `StereoRenderingInputs.LayeredSceneColor` on eligible charts. A single alpha-blended mesh and a later refracting sibling establish the order. Other stacks must match the mesh, shader, layer and initial queue. A tied stack requires the same centered mesh, a common prefab root and no unrelated transparent draws. The converter checks every renderer of a repeated material. An independent opaque-texture consumer, another camera in the bundle or conflicting chart assignments disable automatic selection.
+The verified 1.47 profile offers [automatic selection](../ShaderConversion/Bundles/BundleConverter.LayeredSceneColor.cs) with `StereoRenderingInputs.LayeredSceneColor` for eligible bundles. A single alpha-blended mesh and a later refracting sibling establish the order. Other stacks must match the mesh, shader, layer and initial queue. A tied stack requires the same centered mesh, a common prefab root and no unrelated transparent draws. The converter checks every renderer of a repeated material. An independent opaque-texture consumer, another camera in the bundle or conflicting chart assignments disable automatic selection.
 
-For separate prefabs the host can also supply `StereoSceneCompatibility.WithCaptureBackground`. Its resolver receives the exact reader address. Return the only earlier background address or `null`. The [Vivify resolver](../Integrations/Vivify/BSLOP/PrefabBackground.cs) requires two single-use instances, no other overlapping prefab throughout the background's lifetime and a shared retirement time. Another prefab can end at the start boundary or begin at retirement.
+For separate prefabs an explicit host can supply `StereoSceneCompatibility.WithCaptureBackground`. Its resolver receives the exact reader address. Return the only earlier background address or `null`. The automatic loader makes no assumptions about separate spawns or lifetimes.
 
 This extends an existing route only. A lone reader must use the same capture shader. All transparent background renderers must match the proven producer shader, layer and queue, although their meshes can differ. The converter checks private ownership and preload coverage before relinking materials to the same derived shader. A shared owner, an ambiguous lifetime or an incomplete additional preload leaves the original sibling route intact. The extension adds no pass, copy or queue shift.
 
-The adapter reports this path as degraded. The copy retains URP downsampling. Sorting among tied objects, overlapping prefabs and draws that occur later can differ from a built-in capture.
+The shared loader reports this path as degraded. The copy retains URP downsampling. Sorting among tied objects, overlapping prefabs and draws that occur later can differ from a built-in capture.
 
 ### Keeping foreground objects out of refraction
 
 The camera already owns names such as `_CameraOpaqueTexture` and `_CameraDepthTexture`. Publishing a grab under the same name can replace the game's value and leave a later stock reader sampling a fallback. The [binding check](../ShaderConversion/Bundles/BundleConverter.SceneColor.cs) rejects reserved texture and size names, including collisions introduced by a second capture. Use a distinct binding and verify its producer and lifetime.
 
-A note or saber can appear in glass when the camera copy includes a draw that originally followed the glass. To preserve the material queues, offer `StereoRenderingInputs.OpaqueCaptureOrder` alongside `deferOpaqueReaders`. Pass the private saber prefabs as `foregroundPrefabs` and declare any additional foreground roles with `StereoSceneCompatibility.WithOpaqueForeground`. An empty collection limits this route to the original set.
+A note or saber can appear in glass when the camera copy includes a draw that originally followed the glass. An explicit host can identify foreground roles. To preserve the material queues, offer `StereoRenderingInputs.OpaqueCaptureOrder` alongside `deferOpaqueReaders`. Pass the private saber prefabs as `foregroundPrefabs` and declare any additional foreground roles with `StereoSceneCompatibility.WithOpaqueForeground`. An empty collection limits this route to the original set. The shared loader receives no such list. It does not change the game’s saber or note rendering.
 
 The [converter](../ShaderConversion/Bundles/BundleConverter.OpaqueCaptureOrder.cs) checks the named capture, all early readers, each material's renderer owners, pass state, queues and preload ranges. It isolates the qualifying color passes with `StereoBlitResult.AfterOpaqueCopyLightMode`. If bit 4096 is present in `RequiredInputs`, publish the existing opaque image, then submit that tag once using the camera's opaque layer mask, depth attachment and opaque sorting before transparents. The authored queues still order the glass and foreground within this list. The host must keep those roles and camera settings stable.
 
@@ -461,7 +419,7 @@ Treat the result as degraded. A single resolved copy can have lower resolution a
 
 ### Enclosing skies
 
-A fading shell can write depth even at zero opacity. When an opaque sky sphere is sorted behind that shell, its moon or sky texture can disappear. [Enclosing sky ordering](../ShaderConversion/Bundles/BundleConverter.EnclosingSky.cs) requires a verified pair of nested spheres, compatible material state and a host check on prefab placement. It sets the outer renderer's sorting order to `-1` in the converted copy and preserves both material queues. Check `OrderedEnclosingSky` and report the adjustment as degraded. Inspect the fully transparent, transition and opaque intervals.
+A fading shell can write depth even at zero opacity. When an opaque sky sphere is sorted behind that shell, its moon or sky texture can disappear. [Enclosing sky ordering](../ShaderConversion/Bundles/BundleConverter.EnclosingSky.cs) requires a verified pair of nested spheres, compatible material state and a host check on prefab placement. It sets the outer renderer's sorting order to `-1` in the converted copy and preserves both material queues. This requires an explicit host that can verify placement.
 
 ### Anonymous sprite backgrounds
 
@@ -471,67 +429,48 @@ A title and its overlay can share the transparent draw list. Reading the earlier
 * Both the mono and stereo programs must prove the same calculation and sampling roles. The [program check](../ShaderConversion/Programs/SpriteBackgroundBlend.cs) verifies the linked screen projection, the sprite texture, scalar opacity, tint and exact interpolation against the sampled background. The original sample and destination must use matching upright, full-eye coordinates.
 * The replacement outputs tinted sprite RGB and uses sprite alpha times opacity as the source weight. Hardware blends RGB with `SrcAlpha` and `OneMinusSrcAlpha`. Separate zero factors retain the authored zero alpha output. Depth, stencil and sorting stay with Unity. This path needs no extra copy or per-frame binding for that capture.
 
-Check every name in `SpriteBlendControls` against the entire chart before loading. The Vivify adapter retries preparation from the original bytes without this flag when a chart may overwrite a protected input. It checks names conservatively across materials. Animation curves on the live tint and opacity may continue. A host that cannot establish ownership should leave the flag off.
+Check every name in `SpriteBlendControls` against the possible writers before enabling this approximation. An explicit host must leave it off if it cannot establish ownership. The shared loader keeps this flag off.
 
 A per-draw snapshot and live blending can differ at multisampled edges, with overlapping fragments in one draw, or when runtime opacity leaves the unit interval. Do not treat the degraded report as proof of visual parity.
 
 ## During rendering
 
-The [Vivify adapter](../Integrations/Vivify/BSLOP/SceneInputs.cs) enqueues [stereo scene inputs](../ShaderConversion.URP/StereoSceneInputs.cs) for game cameras with active single-pass XR, two views and a two-slice texture array target. Mono offscreen cameras can request lighting or feedback handling on their own registered targets. Each camera must meet those conditions independently. A working headset view alone tells you little about a mirror or a camera created by the chart.
+The [shared feature](../ShaderConversion.URP/SceneInputFeature.cs) installs once per active URP renderer that needs it. It leaves the renderer data asset alone. A bundle with no live requirements adds no feature. At camera setup, the library uses the actual XR layout and the registered target or reflection requirements. It does not recreate a base-game object missing from the color or depth image.
 
 ```mermaid
 sequenceDiagram
-    participant V as Vivify
-    participant R as URP Render Graph
-    participant S as Prepared scene
-    participant E as Fullscreen effects
-    V->>R: Enqueue the level's required inputs for this view
-    opt Directional lighting requested
-        R->>S: Publish directional light and ambient probe
+    participant Mod
+    participant Loader as Shared library
+    participant URP
+    Mod->>Loader: LoadFromFile(path, source CRC)
+    Loader->>Loader: Verify and prepare one bundle
+    opt Live inputs required
+        Loader->>URP: Attach shared feature
     end
-    opt Scene or active fullscreen draw needs caster depth
-        R->>S: Draw depth into a private two-slice texture
+    Loader-->>Mod: Unity AssetBundle
+    loop Each eligible camera
+        URP->>Loader: AddRenderPasses
+        Loader->>URP: Enqueue requested inputs
+        URP->>URP: Draw scene and host effects
+        URP->>URP: Retire camera bindings
     end
-    R->>S: Normal opaque rendering
-    opt Compatible additional lights
-        R->>S: Draw tagged point and spot passes
+    Mod->>Mod: Unload(true) after last use
+    Loader->>Loader: Collect released bundles outside rendering
+    opt Last input owner gone
+        Loader->>URP: Remove transient feature
     end
-    opt Scene color requested
-        R->>S: Publish the two-slice opaque texture before transparents
-    end
-    R->>S: Draw transparent objects
-    opt Scene color requested
-        R->>S: Retire aliases after transparents
-    end
-    loop Each occupied Vivify effect stage at its authored position
-        V->>E: Resolve source and destination for this camera
-        opt Reader uses private caster depth
-            R->>E: Keep this view's depth array live through the draw
-        end
-        R->>E: Bind quad projection and requested scene eye inputs
-        E->>R: Submit the requested pass and restore the view
-    end
-    R->>S: Release camera bindings after rendering
-    V->>R: Dispose level resources on exit
 ```
 
-The effect stages can occur before or after other scene work. Vivify keeps their authored positions. The graph holds the input owner captured at recording time. A later level cannot substitute a new owner's buffers when an old graph executes.
+For a [scene-camera fragment](../ShaderConversion/Bundles/BundleConverter.SceneCamera.cs), the [camera pass](../ShaderConversion.URP/SceneCameraPass.cs) publishes both eye views, projections and positions to `BSLOP_SceneCamera` before rendering. The bank is retired after the camera. The host’s live vertex placement stays intact. Camera values are refreshed per view, even when several bundles share a renderer.
 
-- [Scene color](../ShaderConversion.URP/SceneColor.cs) publishes the camera's existing resolved, two-layer opaque texture and requested texel sizes. It replaces aliases with a compatible neutral texture before the graph resource expires. Only a [selected transparent background](#a-transparent-draw-before-refraction) draws before that copy. `ApproximatedPerObjectCapture`, `ApproximatedInterleavedCapture`, `DeferredCaptureMaterials` and `DeferredForegroundMaterials` identify further ordering changes.
-- [Fullscreen and directional inputs](../ShaderConversion.URP/StereoSceneInputs.cs) keep fullscreen quad placement separate from eye projection, inverse projection, camera-to-world matrices and eye origins. The camera bank is 1,088 bytes. The base lighting route uses one realtime direction and uniform spherical harmonics. Local probes, mixed lighting and legacy shadow fidelity are outside that approximation.
-- [Additive lighting](../ShaderConversion.URP/PunctualPass.cs) records one renderer list per selected point or spot light after culling and layer checks. Only tagged opaque passes participate. The [per-object route](#per-object-light-selection) instead evaluates local lights in the base pass, avoiding extra draws for those contributions.
-- When a material enables object instancing, the [converter](../ShaderConversion/Bundles/BundleConverter.PunctualLighting.cs) requires matching plain and instanced stereo vertex and fragment programs for each light type. It keeps both selectors in the same new pass. If either pair is missing or ambiguous, it leaves that light type out and evaluates the base pass independently.
-- The additive passes are unshadowed. They skip lights with custom cookies. They also skip a shadow-casting light with positive shadow strength and visible caster bounds when URP supports additional light shadows and supplies a non-default shadow texture. Without that producer, the light can still illuminate the surface through an unshadowed pass. A preserved `ShadowCaster` program alone cannot supply a shadow map.
-- The camera controller distinguishes active two-eye XR from mere device capability and binds only current-generation secondary captures.
-- Timed blits use the incoming song clock before Beat Saber dispatches that update's chart events. Vivify records each end time using the BPM at dispatch and removes expired entries before a same-beat texture replacement or destruction. The level has one clock subscription. Until the next deadline, the callback only compares timestamps. A zero-duration blit still belongs to its callback frame.
-- Each camera resolves live screen texture declarations when it prepares the render pass. A declaration received after Unity's `Update` is available to a one-frame blit in that same frame. Reusing the same declaration preserves per-eye history and scratch storage. Replacing a declaration under the same name retires its old textures and clears only global bindings the camera still owns.
-- [LegacyCameraTargets](../Integrations/Vivify/BSLOP/LegacyCameraTargets.cs) checks cameras on Windows 2021 prefab templates during setup. For an uncreated color target with no depth format, it requests the platform's default depth and stencil format on that same texture. This preserves references and avoids a URP fallback warning on every render. A live target is left intact.
-- Render Graph pass data retains temporary handle capacity. Each recording tracks its active count separately and clears the recorded entries after use.
+Only exported prefabs with identified text or local camera dependencies need early setup. A supported 2D camera target with no depth can receive Unity’s default depth-stencil format before creation. The library retains the original target object and leaves an already-created texture alone.
+
+Keep the native bundle alive while instances draw. Unity has no bundle-unloaded event. The library detects destroyed native handles at the next safe boundary, including a subsequent load, scene unload or render boundary. Remaining owners keep their own inputs. Never rely on `Unload(false)` to sustain a live binding.
 
 ### Verification limits
 
 The [standalone players](../verification/StandaloneUnity/README.md) can isolate an engine upgrade, a missing serialized reference or a difference in draw inputs. They do not run the chart or supply Beat Saber components. If the converted font, atlas and mesh survive there, inspect the live material slot after the consuming mod activates the object before changing the bundle again.
 
-The CRC checks the original input against the chart. A successful menu load can verify that Unity accepts the selected bytes and resolves the materials and prefabs. Spawning, event timing, audio response and the final image still need a gameplay check.
+The source CRC validates only the original archive. Load success and stable hashes do not establish that a particular draw ran or sampled the expected pixels. Check the host’s event timing, actual bindings, animation and audio response separately.
 
 Validate each requested effect at its authored time using both source and destination eye slices. A stable center sample can occur with a no-op effect, a masked area or an unchanged center. Check the scene separately, and record ambiguous simultaneous events separately from individually identified draws.

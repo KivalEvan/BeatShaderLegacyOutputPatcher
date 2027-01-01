@@ -27,7 +27,7 @@ namespace ShaderConversion
                     token.ThrowIfCancellationRequested();
                     var camera = manager.GetBaseField(assets, info);
                     uint layers = Field(Field(camera, "m_CullingMask"), "m_Bits").AsUInt;
-                    if ((inputs & StereoRenderingInputs.OffscreenLighting) != 0 && SingleSliceCameraTarget(manager, assets, camera))
+                    if ((inputs & StereoRenderingInputs.OffscreenLighting) != 0 && SingleSliceCameraTarget(CameraTarget(manager, assets, camera)))
                         offscreenLayers |= layers;
                     else unservedLayers |= layers;
                 }

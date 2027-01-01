@@ -9,18 +9,20 @@ namespace ShaderConversion
 {
     public static partial class BundleConverter
     {
-        private static bool SingleSliceCameraTarget(AssetsManager manager, AssetsFileInstance assets, AssetTypeValueField camera)
+        private static AssetTypeValueField CameraTarget(AssetsManager manager, AssetsFileInstance assets, AssetTypeValueField camera)
         {
             var link = camera["m_TargetTexture"];
-            if (link.IsDummy || Number(link, "m_FileID") != 0) return false;
+            if (link.IsDummy || Number(link, "m_FileID") != 0) return null;
             long id = Number(link, "m_PathID");
-            if (id == 0) return false;
+            if (id == 0) return null;
             var texture = assets.file.GetAssetInfo(id);
-            if (texture == null || texture.GetTypeId(assets.file) != (int)AssetClassID.RenderTexture) return false;
-            var descriptor = manager.GetBaseField(assets, texture);
-            return !descriptor["m_Dimension"].IsDummy && Number(descriptor, "m_Dimension") == 2 &&
-                !descriptor["m_VolumeDepth"].IsDummy && Number(descriptor, "m_VolumeDepth") == 1;
+            return texture != null && texture.GetTypeId(assets.file) == (int)AssetClassID.RenderTexture
+                ? manager.GetBaseField(assets, texture) : null;
         }
+
+        private static bool SingleSliceCameraTarget(AssetTypeValueField descriptor)
+            => descriptor != null && !descriptor["m_Dimension"].IsDummy && Number(descriptor, "m_Dimension") == 2 &&
+                !descriptor["m_VolumeDepth"].IsDummy && Number(descriptor, "m_VolumeDepth") == 1;
 
         private static int TryRemapDedicatedCameraLayer(StereoSceneCompatibility policy, AssetsManager manager,
             AssetsFileInstance assets, MemberSnapshot member, Action<AssetFileInfo, AssetTypeValueField> commit, CancellationToken token)
@@ -41,7 +43,7 @@ namespace ShaderConversion
                     continue;
                 }
                 if (owner != null || value["m_TargetEye"].IsDummy || Number(value, "m_TargetEye") != 0 ||
-                    !SingleSliceCameraTarget(manager, assets, value)) return 0;
+                    !SingleSliceCameraTarget(CameraTarget(manager, assets, value))) return 0;
                 owner = info;
                 mask = bits;
                 camera = value;

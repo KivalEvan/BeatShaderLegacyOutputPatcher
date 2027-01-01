@@ -9,18 +9,21 @@ namespace ShaderConversion
 {
     internal static partial class StereoBlitRule
     {
-        // The private bank contains these fields and the vertex quad VP. V and P
+        // These fields belong to both banks. Only the explicit draw bank includes quad VP. V and P
         // in UnityStereoGlobals have different semantics and are deliberately omitted.
-        internal static bool IsSceneCameraField(string name)
-            => name == "unity_StereoCameraToWorld" || name == "unity_StereoWorldSpaceCameraPos"
+        internal static bool IsSceneMatrix(string name)
+            => name == "unity_StereoCameraToWorld"
                 || name == "unity_StereoCameraProjection" || name == "unity_StereoCameraInvProjection";
 
-        // Stage the complete selector pair before changing either stage. The consumer
-        // supplies both the real per-eye camera and the original quad placement.
-        internal static bool TryBindSceneCamera(AssetTypeValueField pass, List<byte[]> programs)
+        internal static bool IsSceneCameraField(string name)
+            => IsSceneMatrix(name) || name == "unity_StereoWorldSpaceCameraPos";
+
+        // Stage the complete selector pair before changing either stage. Scene-only
+        // bindings leave vertex placement alone and supply only the real eye camera.
+        internal static bool TryBindSceneCamera(AssetTypeValueField pass, List<byte[]> programs, bool sceneOnly = false)
         {
             const string original = "UnityStereoGlobals";
-            const string alias = StereoBlitResult.FullscreenCameraBuffer;
+            string alias = sceneOnly ? StereoBlitResult.SceneCameraBuffer : StereoBlitResult.FullscreenCameraBuffer;
             if (Number(pass, "m_Type") != 0 || Number(pass, "m_ProgramMask") != 6) return false;
             var pairs = Items(pass, "m_NameIndices");
             bool hasCamera = false;
@@ -89,6 +92,13 @@ namespace ShaderConversion
                     var fragment = Partner(row, pixels);
                     var psBank = SceneBank(fragment, false);
                     if (vsBank == null && psBank == null) continue;
+                    // A bundle cannot authorize replacing a vertex transform. A fragment
+                    // reconstructing the scene from an existing stereo image needs no such change.
+                    if (sceneOnly)
+                        Require(vsBank == null && psBank != null &&
+                            Items(psBank, "m_MatrixParams").Any(m => IsSceneMatrix(Semantic(m))) &&
+                            Items(fragment, "m_TextureParams").Any(t => Number(t, "m_Dim") == 5 &&
+                                !ShaderSerializationSchema.MultisampledTexture(t)), "No independent camera reconstruction");
                     Require(Partner(fragment, vertices) == row, "Unpaired fullscreen vertex");
                     var vs = ReadSelector(row, true, programs, Name);
                     var ps = ReadSelector(fragment, false, programs, Name);

@@ -31,18 +31,23 @@ namespace ShaderConversion
         // 128KiB raw/LZ4 blocks with exact physical coverage and bounded disjoint members. It does
         // not replace member/schema checks or catch malformed data/cancellation as a fallback.
         internal static BundleScriptVerificationStream TryForCanonicalSource(byte[] source, AssetBundleFile bundle,
-            long maximumExpandedBytes, CancellationToken token)
-            => TryForSource(source, bundle, maximumExpandedBytes, token, allowFastBlocks: false);
+            long maximumExpandedBytes, CancellationToken token, bool ownedOutput = false)
+            => TryForSource(source, bundle, maximumExpandedBytes, token, allowFastBlocks: false, ownedOutput: ownedOutput);
 
         internal static BundleScriptVerificationStream TryForCatalogSource(byte[] source, AssetBundleFile bundle,
             long maximumExpandedBytes, CancellationToken token)
             => TryForSource(source, bundle, maximumExpandedBytes, token, allowFastBlocks: true);
 
+        // The converter preserves the wrapper version. Only its own repacked v8 output
+        // qualifies here, under the same block and directory checks as v6 and v7.
+        private static bool SupportsVersion(uint version, bool ownedOutput)
+            => version == 6 || version == 7 || (ownedOutput && version == 8);
+
         private static BundleScriptVerificationStream TryForSource(byte[] source, AssetBundleFile bundle,
-            long maximumExpandedBytes, CancellationToken token, bool allowFastBlocks)
+            long maximumExpandedBytes, CancellationToken token, bool allowFastBlocks, bool ownedOutput = false)
         {
             token.ThrowIfCancellationRequested(); var header = bundle.Header;
-            if (header.Signature != "UnityFS" || (header.Version != 6 && header.Version != 7)
+            if (header.Signature != "UnityFS" || !SupportsVersion(header.Version, ownedOutput)
                 || (uint)header.FileStreamHeader.Flags != CanonicalArchiveFlags) return null;
             Require(header.FileStreamHeader.TotalFileSize == source.LongLength, "Invalid owned verification archive convention.");
             long at = header.GetFileDataOffset(), expanded = 0;
@@ -75,18 +80,18 @@ namespace ShaderConversion
                 if (member.DecompressedSize > 0) end = Math.Max(end, member.Offset + member.DecompressedSize);
             }
             // Aliased or noncanonical member/block conventions keep their original source path.
-            return qualified ? new BundleScriptVerificationStream(source, bundle, maximumExpandedBytes, token, allowFastBlocks) : null;
+            return qualified ? new BundleScriptVerificationStream(source, bundle, maximumExpandedBytes, token, allowFastBlocks, ownedOutput) : null;
         }
 
         internal BundleScriptVerificationStream(byte[] source, AssetBundleFile bundle, long maximumExpandedBytes, CancellationToken token)
             : this(source, bundle, maximumExpandedBytes, token, allowFastBlocks: false) { }
 
         private BundleScriptVerificationStream(byte[] source, AssetBundleFile bundle, long maximumExpandedBytes,
-            CancellationToken token, bool allowFastBlocks)
+            CancellationToken token, bool allowFastBlocks, bool ownedOutput = false)
         {
             this.source = source; this.token = token;
             var header = bundle.Header;
-            Require(header.Signature == "UnityFS" && (header.Version == 6 || header.Version == 7)
+            Require(header.Signature == "UnityFS" && SupportsVersion(header.Version, ownedOutput)
                 && (uint)header.FileStreamHeader.Flags == CanonicalArchiveFlags && header.FileStreamHeader.TotalFileSize == source.LongLength,
                 "Invalid owned verification archive convention.");
             long at = header.GetFileDataOffset();

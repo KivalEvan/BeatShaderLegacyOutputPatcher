@@ -830,7 +830,7 @@ namespace ShaderConversion
                 return true;
             }
 
-            internal void RecordMaterial(long id, long materialId, AssetTypeValueField material, bool chartSkybox)
+            internal void RecordMaterial(long id, long materialId, AssetTypeValueField material, bool declaredSkybox)
             {
                 if (!candidates.TryGetValue(id, out var candidate)) return;
                 RecordFeedbackMaterial(candidate, materialId, material);
@@ -844,7 +844,7 @@ namespace ShaderConversion
                         if (candidate.Route == ForwardRoute.PackedMonoUnlit)
                         {
                             (candidate.PackedMaterialsWithoutMesh ??= new HashSet<long>()).Add(materialId);
-                            if (chartSkybox) ++candidate.PackedSkyboxMaterials;
+                            if (declaredSkybox) ++candidate.PackedSkyboxMaterials;
                         }
                     }
                     else Exclude(id);
@@ -971,7 +971,7 @@ namespace ShaderConversion
                 var disabled = Items(material, "disabledShaderPasses");
                 if (candidate.PackedCapture || StandaloneMeshes && candidate.Route == ForwardRoute.Standard)
                 {
-                    if (instanced || chartSkybox || disabled.Count != 0 || Items(material, "stringTagMap").Count != 0)
+                    if (instanced || declaredSkybox || disabled.Count != 0 || Items(material, "stringTagMap").Count != 0)
                     {
                         Exclude(id);
                         return;

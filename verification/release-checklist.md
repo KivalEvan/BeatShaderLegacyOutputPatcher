@@ -13,7 +13,7 @@
 - [ ] Build the [portable projects](../docs/DEVELOPMENT.md#pick-a-build) and run the [managed suite](README.md#managed-regressions) with matching libraries.
 - [ ] For the adapter, prepare the [depth shader](../ShaderConversion.Unity/README.md#preview-depth-utility) and verify its identity. Build the [solution and pass-routing helper](../docs/DEVELOPMENT.md#build-the-game-projects) against the supported references.
 - [ ] For [shared URP inputs](../ShaderConversion.URP/README.md), verify one module identity across two separately built clients. Test both enqueue orders, camera selection, conflicting claims and release in either order. Confirm both eyes and final binding retirement from the actual draw.
-- [ ] For Vivify, check the patch against the [pinned source](../Integrations/Vivify/README.md#build-from-source) without fuzz and build with the intended game and mod references.
+- [ ] For Vivify, check the patch against the [pinned source](../Integrations/Vivify/README.md#build-from-source) without fuzz and build with the intended game and mod references. Confirm the only changed upstream file is `Managers/AssetBundleManager.cs` and the only direct BSLOP call is `CompatibleAssetBundle.LoadFromFile`. Check original CRC handling and unchanged prep across difficulties on the same target.
 - [ ] Review public signatures, default values, target frameworks and plugin manifests. Compile a separate consumer against the intended API.
 - [ ] Check repeatability on the same input. Verify preservation of unchanged data, partial conversion behavior, cancellation and rejection.
 
